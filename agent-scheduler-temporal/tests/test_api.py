@@ -64,7 +64,10 @@ async def test_quota_slot_is_freed_when_a_session_finishes(env, make_api, tmp_pa
 
 # ---------------------------------------------------------------- step 5: human, messages, stop
 
-from agent_scheduler_temporal.models import RejectSignal, ReplySignal
+from temporalio.client import WorkflowUpdateFailedError
+from temporalio.service import RPCError, RPCStatusCode
+
+from agent_scheduler_temporal.models import RejectUpdate, ReplyUpdate
 from tests.helpers import System, start, wait_until
 
 
@@ -80,20 +83,54 @@ async def test_reply_for_the_open_step_wakes_the_session(env, tmp_path):
         assert {"role": "human", "step": 0, "content": "yes"} in result.history
 
 
-async def test_reply_for_another_step_is_refused_and_a_duplicate_is_ignored(env, tmp_path):
+async def refused(call) -> str:
+    """Runs an update that must not be taken. Returns "NotOpenStep" if the workflow's validator refused
+    it, or "ended" if the session had already ended (an earlier answer can end it before this one
+    arrives; both mean "not taken")."""
+    try:
+        await call
+    except WorkflowUpdateFailedError as e:
+        return e.cause.type
+    except RPCError as e:
+        assert e.status == RPCStatusCode.NOT_FOUND, e
+        return "ended"
+    raise AssertionError("the update was taken")
+
+
+async def test_reply_for_another_step_and_a_duplicate_are_refused_by_the_validator(env, tmp_path):
     async with System(env, tmp_path, "q-s5-b") as s:
         sid = await s.start("asker")
         await wait_until(lambda: s._is(sid, 0))
         wrong = await s.post(sid, "replies", {"step": 7, "text": "wrong"})
         assert wrong.status_code == 409
-        # Signals straight to the workflow: the workflow itself drops what is not for the open step.
+        # Straight to the workflow, to see what the validator says.
         h = s.handle(sid)
-        await h.signal(AgentSession.reply, ReplySignal(3, "other step"))
-        await h.signal(AgentSession.reply, ReplySignal(0, "first"))
-        await h.signal(AgentSession.reply, ReplySignal(0, "duplicate"))
+        assert await refused(h.execute_update(AgentSession.reply, ReplyUpdate(3, "other step"))) == "NotOpenStep"
+        await h.execute_update(AgentSession.reply, ReplyUpdate(0, "first"))
+        assert await refused(h.execute_update(AgentSession.reply, ReplyUpdate(0, "duplicate"))) in ("NotOpenStep", "ended")
         result = await h.result()
         humans = [m for m in result.history if m["role"] == "human"]
         assert humans == [{"role": "human", "step": 0, "content": "first"}]
+
+
+async def test_a_second_reply_through_the_api_is_409_not_silently_dropped(env, tmp_path):
+    async with System(env, tmp_path, "q-s5-b2") as s:
+        sid = await s.start("asker")
+        await wait_until(lambda: s._is(sid, 0))
+        assert (await s.post(sid, "replies", {"step": 0, "text": "first"})).status_code == 202
+        assert (await s.post(sid, "replies", {"step": 0, "text": "second"})).status_code == 409
+
+
+async def test_a_refused_reply_is_answered_at_once_even_while_a_tool_call_is_running(env, tmp_path):
+    import time
+
+    async with System(env, tmp_path, "q-s5-b3", tool_delay_s=3.0) as s:
+        sid = await s.start("mailer")  # step 0 is a 3 s tool call
+        await wait_until(lambda: s.tools.state(f"{sid}:0") == "started")
+        t = time.monotonic()
+        assert (await s.post(sid, "replies", {"step": 0, "text": "x"})).status_code == 409  # nothing is waiting
+        assert time.monotonic() - t < 2.0  # not held until the call ends
+        await s.handle(sid).result()
 
 
 async def test_reply_checks_tenant_and_responder(env, tmp_path):
@@ -159,7 +196,7 @@ async def test_stop_while_waiting_for_a_human_ends_the_session(env, tmp_path):
 
 
 async def test_reply_when_no_worker_can_answer_is_503_not_a_hang(env, tmp_path):
-    s = System(env, tmp_path, "q-s5-h", query_timeout_s=0.5)  # note: the worker is never started
+    s = System(env, tmp_path, "q-s5-h", request_timeout_s=0.5)  # note: the worker is never started
     sid = await s.start("asker")
     r = await s.post(sid, "replies", {"step": 0, "text": "x"})
     assert r.status_code == 503
@@ -217,18 +254,18 @@ async def test_reject_for_a_step_that_is_not_open_is_refused(env, tmp_path):
         assert await s.handle(sid).query(AgentSession.open_step) == 0  # still waiting
 
 
-async def test_the_first_of_reply_and_reject_wins_and_the_other_is_ignored(env, tmp_path):
+async def test_the_first_of_reply_and_reject_wins_and_the_other_is_refused(env, tmp_path):
     async with System(env, tmp_path, "q-rej-c") as s:
         replied_first = await s.start("asker")
         rejected_first = await s.start("asker")
         for sid in (replied_first, rejected_first):
             await wait_until(lambda sid=sid: s._is(sid, 0))
         h1, h2 = s.handle(replied_first), s.handle(rejected_first)
-        await h1.signal(AgentSession.reply, ReplySignal(0, "yes"))
-        await h1.signal(AgentSession.reject, RejectSignal(0, "too late"))
-        await h2.signal(AgentSession.reject, RejectSignal(0, "no"))
-        await h2.signal(AgentSession.reject, RejectSignal(0, "no again"))  # a duplicate is ignored
-        await h2.signal(AgentSession.reply, ReplySignal(0, "too late"))
+        await h1.execute_update(AgentSession.reply, ReplyUpdate(0, "yes"))
+        assert await refused(h1.execute_update(AgentSession.reject, RejectUpdate(0, "too late"))) in ("NotOpenStep", "ended")
+        await h2.execute_update(AgentSession.reject, RejectUpdate(0, "no"))
+        assert await refused(h2.execute_update(AgentSession.reject, RejectUpdate(0, "no again"))) in ("NotOpenStep", "ended")
+        assert await refused(h2.execute_update(AgentSession.reply, ReplyUpdate(0, "too late"))) in ("NotOpenStep", "ended")
         assert (await h1.result()).status == "finished"
         result = await h2.result()
         assert result.status == "rejected"
@@ -330,7 +367,7 @@ async def test_counters_are_still_there_for_a_session_that_timed_out(env, tmp_pa
 
 
 async def test_counters_are_null_when_no_worker_can_answer_but_the_status_still_is(env, tmp_path):
-    s = System(env, tmp_path, "q-cnt-d", query_timeout_s=0.5)  # the worker is never started
+    s = System(env, tmp_path, "q-cnt-d", request_timeout_s=0.5)  # the worker is never started
     sid = await s.start("asker")
     r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "acme", "X-User": "u1"})
     assert r.status_code == 200

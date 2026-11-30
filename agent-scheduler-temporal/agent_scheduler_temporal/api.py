@@ -7,10 +7,8 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from agent_scheduler_temporal.agent_store import UnknownAgent
-from agent_scheduler_temporal.engine import SessionStatus
-from agent_scheduler_temporal.session_manager import (
-    NotOpenStep, NotResponder, QuotaExceeded, SessionClosed, SessionManager, Unavailable, UnknownSession,
-)
+from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
+from agent_scheduler_temporal.session_manager import NotResponder, QuotaExceeded, SessionManager, UnknownSession
 
 
 class StartRequest(BaseModel):
@@ -60,11 +58,11 @@ def create_app(manager: SessionManager) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such session")
         except NotResponder:
             raise HTTPException(status_code=403, detail="not the user who started this session")
-        except SessionClosed:
+        except SessionEnded:
             raise HTTPException(status_code=410, detail="session has ended")
         except NotOpenStep as e:
             raise HTTPException(status_code=409, detail=str(e))
-        except Unavailable as e:
+        except EngineUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e))
         return {"accepted": True}
 

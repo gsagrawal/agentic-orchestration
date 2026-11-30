@@ -12,7 +12,7 @@ from pathlib import Path
 
 from agent_scheduler_temporal.agent_store import DEFAULT_PATH, load_agent
 from agent_scheduler_temporal.db import txn
-from agent_scheduler_temporal.engine import EngineUnavailable, SessionEngine, SessionStatus
+from agent_scheduler_temporal.engine import SessionEngine, SessionEnded, SessionStatus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -34,18 +34,6 @@ class UnknownSession(Exception):
 
 class NotResponder(Exception):
     """The caller is in the right tenant but is not the user who started the session."""
-
-
-class SessionClosed(Exception):
-    """The session has ended (finished, expired, stopped, timed out): "gone"."""
-
-
-class NotOpenStep(Exception):
-    """The session is not waiting at the step this reply is for."""
-
-
-class Unavailable(Exception):
-    """The session could not answer in time (for example no worker is running to answer a query)."""
 
 
 @dataclass
@@ -112,41 +100,31 @@ class SessionManager:
     # ---- interaction with a running session ----
 
     async def reply(self, tenant: str, user: str, session_id: str, step: int, text: str) -> None:
-        await self._check_open_step(tenant, user, session_id, step)
-        await self._engine.reply(session_id, step, text)
-        # Between the check and the delivery the step can close. The session is the authority: it
-        # drops a reply that is not for its open step, so a late or duplicate reply is harmless.
+        await self._authorize(tenant, user, session_id)
+        await self._engine.reply(session_id, step, text)  # the session's own validator checks the step
 
     async def reject(self, tenant: str, user: str, session_id: str, step: int, reason: str) -> None:
         """The human says no: the session ends as rejected. Same checks and same guarantees as reply."""
-        await self._check_open_step(tenant, user, session_id, step)
+        await self._authorize(tenant, user, session_id)
         await self._engine.reject(session_id, step, reason)
 
-    async def _check_open_step(self, tenant: str, user: str, session_id: str, step: int) -> None:
-        await self._authorize(tenant, user, session_id)
-        try:
-            open_step = await self._engine.open_step(session_id)
-        except EngineUnavailable as e:
-            raise Unavailable(str(e)) from e
-        if open_step != step:
-            raise NotOpenStep(f"session {session_id} is not waiting at step {step}")
-
     async def message(self, tenant: str, user: str, session_id: str, message_id: str, text: str) -> None:
-        await self._authorize(tenant, user, session_id)
+        await self._authorize(tenant, user, session_id, must_be_running=True)
         await self._engine.message(session_id, message_id, text)
 
     async def stop(self, tenant: str, user: str, session_id: str) -> None:
-        await self._authorize(tenant, user, session_id)
+        await self._authorize(tenant, user, session_id, must_be_running=True)
         await self._engine.stop(session_id)
 
-    async def _authorize(self, tenant: str, user: str, session_id: str) -> None:
-        """Tenant check, then responder check, then 'is it still running'. Order matters: another
-        tenant's session must look like it does not exist."""
+    async def _authorize(self, tenant: str, user: str, session_id: str, must_be_running: bool = False) -> None:
+        """Tenant check, then responder check, then (for fire-and-forget calls) 'is it still running'.
+        Order matters: another tenant's session must look like it does not exist. reply and reject do
+        not need the last check: the engine says SessionEnded itself."""
         with txn(self._db) as c:
             row = c.execute("SELECT tenant, user FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if row is None or row[0] != tenant:
             raise UnknownSession(session_id)
         if row[1] != user:
             raise NotResponder(session_id)
-        if await self._engine.status(session_id) != SessionStatus.RUNNING:
-            raise SessionClosed(session_id)
+        if must_be_running and await self._engine.status(session_id) != SessionStatus.RUNNING:
+            raise SessionEnded(session_id)

@@ -10,12 +10,12 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from agent_scheduler_temporal.harness import WorkerProcesses
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import ReplySignal, SessionInput, SessionResult
+from agent_scheduler_temporal.models import ReplyUpdate, SessionInput, SessionResult
 from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
@@ -60,16 +60,17 @@ class ChaosReport:
 
 
 async def _answer_when_asked(client: Client, sid: str, step: int) -> None:
-    """Replies once the session is waiting at `step`. A query needs a live worker, so it may fail
-    while workers are being killed; just try again."""
+    """Replies once the session is waiting at `step`. The update is refused until the session asks
+    (and needs a live worker, so it can time out while workers are being killed); keep trying."""
     handle = client.get_workflow_handle_for(AgentSession.run, sid)
     while True:
         try:
-            if await handle.query(AgentSession.open_step, rpc_timeout=timedelta(seconds=5)) == step:
-                await handle.signal(AgentSession.reply, ReplySignal(step, "yes"))
-                return
+            await handle.execute_update(AgentSession.reply, ReplyUpdate(step, "yes"), rpc_timeout=timedelta(seconds=5))
+            return
+        except WorkflowUpdateFailedError:
+            pass  # not waiting at that step yet
         except RPCError:
-            pass
+            pass  # no worker answered in time
         await asyncio.sleep(0.3)
 
 

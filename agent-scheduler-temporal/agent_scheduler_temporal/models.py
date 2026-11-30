@@ -86,14 +86,19 @@ class HumanRequest:
 
 
 @dataclass
-class ReplySignal:
-    step: int  # the step that asked; a reply for any other step is ignored
+class ReplyUpdate:
+    """Argument of the `reply` workflow update. The workflow's validator refuses it unless `step` is
+    the step waiting for a human and nothing has answered it yet."""
+
+    step: int
     text: str
 
 
 @dataclass
-class RejectSignal:
-    step: int  # the step that asked; a rejection for any other step is ignored
+class RejectUpdate:
+    """Argument of the `reject` workflow update; same validation as ReplyUpdate."""
+
+    step: int
     reason: str
 
 

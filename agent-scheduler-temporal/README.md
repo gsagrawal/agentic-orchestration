@@ -26,7 +26,7 @@ Temporal has three roles, and this PoC uses each for one component:
 
 | Role | In this PoC | Does |
 |------|-------------|------|
-| **Client** | session manager (`session_manager.py`, via `temporal_engine.py`) | starts workflows; signals, queries and describes them. Runs no workflow code. |
+| **Client** | session manager (`session_manager.py`, via `temporal_engine.py`) | starts workflows; sends them updates and signals; queries and describes them. Runs no workflow code. |
 | **Worker** | agent executor (`worker.py`) | hosts the code of the `AgentSession` workflow and the activities; runs it when Temporal hands it a task. |
 | **Server** | the Temporal dev server | stores every session's history and hands tasks to workers. |
 
@@ -59,7 +59,7 @@ Temporal has three roles, and this PoC uses each for one component:
 ### The engine interface (the manager does not depend on Temporal)
 
 The manager reaches the thing that runs sessions only through `SessionEngine` (`engine.py`): `start`,
-`status`, `open_step`, `reply`, `message`, `stop`. `temporal_engine.py` is the one implementation and
+`status`, `counters`, `reply`, `reject`, `message`, `stop`. `temporal_engine.py` is the one implementation and
 the only file on the manager's side that imports `temporalio`. To replace Temporal with an API call
 or a message queue, write another class with those methods; `session_manager.py` and `api.py` do not
 change. Two tests keep that true: `tests/test_manager_without_temporal.py` runs the whole manager and
@@ -116,7 +116,7 @@ only the user who started it may reply, reject, message or stop (an assumption, 
 ## What is real
 
 - The `AgentSession` workflow and activities (`call_model`, `ensure_sandbox`, `run_tool`, `stop_sandbox`,
-  `request_human`, `mark_expired`); signals for reply, reject, message and stop; step cap; waiting expiry;
+  `request_human`, `mark_expired`); updates for reply and reject (refused at once if not the open step); signals for message and stop; step cap; waiting expiry;
   active-run limit; continue-as-new.
 - Worker processes (`python -m agent_scheduler_temporal.worker`), as separate OS processes. The crash tests use a
   real `SIGKILL`; the zombie tests use a real `SIGSTOP` / `SIGCONT`; a SIGTERM test checks the graceful

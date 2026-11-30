@@ -6,12 +6,15 @@ queries and describes them. It never runs workflow code (that is the worker, wor
 import dataclasses
 from datetime import timedelta
 
-from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.client import (
+    Client, WorkflowExecutionStatus, WorkflowUpdateFailedError, WorkflowUpdateRPCTimeoutOrCancelledError,
+)
+from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
-from agent_scheduler_temporal.engine import EngineUnavailable, SessionStatus
+from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectSignal, ReplySignal, SessionInput
+from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput
 from agent_scheduler_temporal.workflow import AgentSession
 
 
@@ -37,12 +40,12 @@ TEMPORAL_STATUS = {
 
 class TemporalEngine:
     def __init__(
-        self, client: Client, task_queue: str = TASK_QUEUE, query_timeout_s: float = 5.0, continue_after_steps: int = 0
+        self, client: Client, task_queue: str = TASK_QUEUE, request_timeout_s: float = 5.0, continue_after_steps: int = 0
     ):
         self._client = client
         self._continue_after_steps = continue_after_steps  # an executor setting, not part of the agent
         self._task_queue = task_queue
-        self._query_timeout = timedelta(seconds=query_timeout_s)
+        self._request_timeout = timedelta(seconds=request_timeout_s)
 
     async def start(self, session_id: str, tenant: str, agent: AgentVersion, message: str) -> None:
         await self._client.start_workflow(
@@ -68,31 +71,39 @@ class TemporalEngine:
             return RESULT_STATUS[result.status]
         return TEMPORAL_STATUS[desc.status]
 
-    async def open_step(self, session_id: str) -> int | None:
-        # A query is answered by a worker, so with none running it would wait: bound it.
-        try:
-            return await self._client.get_workflow_handle(session_id).query(
-                AgentSession.open_step, rpc_timeout=self._query_timeout
-            )
-        except RPCError as e:
-            raise EngineUnavailable(f"session {session_id} did not answer: {e.message}") from e
-
     async def counters(self, session_id: str) -> dict | None:
         # A query is answered by a worker, by replay if the workflow has already ended. With no worker
         # it would wait, so it is bounded; None means "cannot answer now", not "zero".
         try:
             result = await self._client.get_workflow_handle_for(AgentSession.run, session_id).query(
-                AgentSession.counters, rpc_timeout=self._query_timeout
+                AgentSession.counters, rpc_timeout=self._request_timeout
             )
         except RPCError:
             return None
         return dataclasses.asdict(result)
 
     async def reply(self, session_id: str, step: int, text: str) -> None:
-        await self._client.get_workflow_handle(session_id).signal(AgentSession.reply, ReplySignal(step, text))
+        await self._update(session_id, AgentSession.reply, ReplyUpdate(step, text))
 
     async def reject(self, session_id: str, step: int, reason: str) -> None:
-        await self._client.get_workflow_handle(session_id).signal(AgentSession.reject, RejectSignal(step, reason))
+        await self._update(session_id, AgentSession.reject, RejectUpdate(step, reason))
+
+    async def _update(self, session_id: str, update, payload) -> None:
+        """Send an update and wait for the workflow's verdict. The validator runs in a workflow task,
+        which needs a worker, so the wait is bounded."""
+        handle = self._client.get_workflow_handle(session_id)
+        try:
+            await handle.execute_update(update, payload, rpc_timeout=self._request_timeout)
+        except WorkflowUpdateFailedError as e:
+            if isinstance(e.cause, ApplicationError) and e.cause.type == "NotOpenStep":
+                raise NotOpenStep(e.cause.message) from e
+            raise
+        except WorkflowUpdateRPCTimeoutOrCancelledError as e:  # no worker took it in time
+            raise EngineUnavailable(f"session {session_id} did not answer in time") from e
+        except RPCError as e:
+            if e.status == RPCStatusCode.NOT_FOUND:  # the workflow has already completed
+                raise SessionEnded(session_id) from e
+            raise EngineUnavailable(f"session {session_id} did not answer: {e.message}") from e
 
     async def message(self, session_id: str, message_id: str, text: str) -> None:
         await self._client.get_workflow_handle(session_id).signal(AgentSession.message, MessageSignal(message_id, text))

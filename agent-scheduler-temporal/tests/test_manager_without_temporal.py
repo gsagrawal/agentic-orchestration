@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from agent_scheduler_temporal.api import create_app
-from agent_scheduler_temporal.engine import EngineUnavailable, SessionStatus
+from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
 from agent_scheduler_temporal.session_manager import Quotas, SessionManager
 
 
@@ -27,19 +27,26 @@ class InMemoryEngine:
     async def status(self, session_id):
         return self.sessions[session_id]["status"] if session_id in self.sessions else SessionStatus.NOT_FOUND
 
-    async def open_step(self, session_id):
+    def _answerable(self, session_id, step):
+        """What the real engine's validator and error mapping do, in a dict."""
         if self.unreachable:
             raise EngineUnavailable("no answer")
-        return self.sessions[session_id]["open_step"]
+        session = self.sessions[session_id]
+        if session["status"] != SessionStatus.RUNNING:
+            raise SessionEnded(session_id)
+        if session["open_step"] != step:
+            raise NotOpenStep(f"step {step} is not the open step")
 
     async def reply(self, session_id, step, text):
+        self._answerable(session_id, step)
         self.sessions[session_id]["log"].append(("reply", step, text))
+
+    async def reject(self, session_id, step, reason):
+        self._answerable(session_id, step)
+        self.sessions[session_id]["log"].append(("reject", step, reason))
 
     async def counters(self, session_id):
         return self.sessions[session_id].get("counters")
-
-    async def reject(self, session_id, step, reason):
-        self.sessions[session_id]["log"].append(("reject", step, reason))
 
     async def message(self, session_id, message_id, text):
         self.sessions[session_id]["log"].append(("message", message_id, text))
@@ -119,6 +126,7 @@ async def test_ended_session_is_gone_and_unreachable_engine_is_503(api, engine):
     engine.sessions[sid]["open_step"] = 0
     engine.unreachable = True
     assert (await api.post(f"/sessions/{sid}/replies", json={"step": 0, "text": "x"}, headers=H())).status_code == 503
+    engine.unreachable = False
     engine.sessions[sid]["status"] = SessionStatus.FINISHED
     assert (await api.post(f"/sessions/{sid}/stop", headers=H())).status_code == 410
     assert (await api.post(f"/sessions/{sid}/rejections", json={"step": 0, "reason": "x"}, headers=H())).status_code == 410

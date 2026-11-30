@@ -18,7 +18,7 @@ from temporalio.exceptions import ApplicationError
 with workflow.unsafe.imports_passed_through():
     from agent_scheduler_temporal.activities import Activities
     from agent_scheduler_temporal.models import (
-        HEARTBEAT_TIMEOUT_S, Counters, HumanRequest, MessageSignal, ModelRequest, RejectSignal, ReplySignal,
+        HEARTBEAT_TIMEOUT_S, Counters, HumanRequest, MessageSignal, ModelRequest, RejectUpdate, ReplyUpdate,
         SessionInput, SessionResult, SessionState, ToolCall,
     )
 
@@ -43,19 +43,33 @@ class AgentSession:
         self._stop_requested = False
         self._counters = inp.carry.counters if inp.carry else Counters()
 
-    # ---- signals: handlers only record; the loop acts on them at the boundary ----
+    # ---- reply and reject are updates, so the caller learns at once whether they were taken ----
+    # The validator runs before the update is accepted and writes nothing to the history; if it
+    # raises, the caller gets the error straight away. The first of reply and reject for a step wins.
 
-    @workflow.signal
-    def reply(self, r: ReplySignal) -> None:
-        # Only the open step takes a reply; a reply for another step, a repeat, or one that comes
-        # after a rejection is ignored. The first of reply and reject for a step wins.
-        if r.step == self._open_step and r.step not in self._replies and r.step not in self._rejections:
-            self._replies[r.step] = r.text
+    def _check_answerable(self, step: int) -> None:
+        if step != self._open_step:
+            raise ApplicationError(f"step {step} is not the step waiting for a human", type="NotOpenStep", non_retryable=True)
+        if step in self._replies or step in self._rejections:
+            raise ApplicationError(f"step {step} was already answered", type="NotOpenStep", non_retryable=True)
 
-    @workflow.signal
-    def reject(self, r: RejectSignal) -> None:
-        if r.step == self._open_step and r.step not in self._replies and r.step not in self._rejections:
-            self._rejections[r.step] = r.reason
+    @workflow.update
+    async def reply(self, r: ReplyUpdate) -> None:
+        self._replies[r.step] = r.text
+
+    @reply.validator
+    def validate_reply(self, r: ReplyUpdate) -> None:
+        self._check_answerable(r.step)
+
+    @workflow.update
+    async def reject(self, r: RejectUpdate) -> None:
+        self._rejections[r.step] = r.reason
+
+    @reject.validator
+    def validate_reject(self, r: RejectUpdate) -> None:
+        self._check_answerable(r.step)
+
+    # ---- message and stop stay signals: fire and forget, acted on at the step boundary ----
 
     @workflow.signal
     def message(self, m: MessageSignal) -> None:

@@ -235,3 +235,19 @@ Running list. Each entry: what I chose, what I rejected.
     answer would not come. The status itself comes from the server and is always returned. `null`
     means "cannot answer now", never zero. Counters of a failed or timed-out session are read the
     same way and tested for timed out.
+
+## Review round 4 (the seven items)
+
+67. **Reply and reject are Temporal updates with a validator; message and stop stay signals.** The
+    validator refuses the update unless the step is the one waiting for a human and nothing has
+    answered it, so the API answers at once: accepted (202), wrong step or already answered (409),
+    session over (410), no worker to run the validator (503, bounded wait). A refused update writes
+    nothing to the history. Before, the manager asked the session with a query and then sent a
+    signal: two calls, a gap between them, and a signal the session dropped looked accepted (a
+    duplicate reply got 202 and nothing happened). Rejected: keeping signals and tightening the
+    check (cannot be made atomic); an update without a validator (the refusal would be recorded in
+    every session's history). Two things found by probing, not assumed: with this SDK `start_update`
+    returns before the verdict (the rejection appears when the result is awaited), so the engine uses
+    `execute_update`; and an update to a finished workflow is a NOT_FOUND error on both servers.
+    A duplicate answer now gets 409 (or 410 if the first answer already ended the session).
+    `SessionEngine.open_step` is gone: nothing needs it, and its answer could be stale at once.

@@ -11,14 +11,16 @@ Contract notes, so another implementation behaves the same way:
   the session is accepted, and it raises if it cannot be.
 - status() never raises for an unknown session; it returns NOT_FOUND. For a session that ended it
   says how it ended.
+- reply() and reject() answer the question the session is waiting on. They return only once the
+  session has taken the answer, so the caller knows at once. They raise NotOpenStep if `step` is not
+  the step waiting for a human or was already answered (the first of reply and reject wins),
+  SessionEnded if the session is over, and EngineUnavailable if the session cannot answer in time
+  (for example no worker is running). They must not wait forever.
+- message() and stop() are fire and forget, delivered at-least-once and possibly late or twice: the
+  session drops a repeated message id and acts on stop at its next step boundary.
 - counters() returns the session's call counters as a plain dict (keys: model_calls, tool_calls,
   tool_denied, tool_outcome_unknown, tool_calls_by_tool: {tool name: count}), or None if the session
   cannot answer right now. It never raises for that: a status page must not fail because of it.
-- open_step() asks the running session which step is waiting for a human (None: none). It must not
-  wait forever: if the session cannot answer in time it raises EngineUnavailable.
-- reply / reject / message / stop are delivered at-least-once and may arrive late or twice. The
-  session drops a reply or reject that is not for its open step (the first of the two wins), a
-  repeated message id, and acts on stop at its next step boundary. The engine does not have to filter.
 """
 from enum import Enum
 from typing import Protocol
@@ -44,12 +46,18 @@ class EngineUnavailable(Exception):
     """The session could not be reached or did not answer in time."""
 
 
+class NotOpenStep(Exception):
+    """The session is not waiting for a human at that step, or the step was already answered."""
+
+
+class SessionEnded(Exception):
+    """The session is over (finished, expired, stopped, timed out, failed): "gone"."""
+
+
 class SessionEngine(Protocol):
     async def start(self, session_id: str, tenant: str, agent: AgentVersion, message: str) -> None: ...
 
     async def status(self, session_id: str) -> SessionStatus: ...
-
-    async def open_step(self, session_id: str) -> int | None: ...
 
     async def counters(self, session_id: str) -> dict | None: ...
 
