@@ -11,17 +11,17 @@ import tempfile
 
 from temporalio.testing import WorkflowEnvironment
 
-from agent_scheduler_temporal.agent_store import load_agent
-from agent_scheduler_temporal.models import TASK_QUEUE, SessionInput
-from agent_scheduler_temporal.tool_service import ToolService
-from agent_scheduler_temporal.workflow import AgentSession
+from session_manager.repo.agent_repo import load_agent
+from shared.contract import SessionInput, TASK_QUEUE
+from tool_service.service import ToolService
+from agent_executor.workflow import AgentSession
 
 
 async def main() -> None:
     data_dir = tempfile.mkdtemp(prefix="rt-demo-")
     async with await WorkflowEnvironment.start_local() as env:
         address = env.client.service_client.config.target_host
-        worker = subprocess.Popen([sys.executable, "-m", "agent_scheduler_temporal.worker", "--address", address, "--data-dir", data_dir])
+        worker = subprocess.Popen([sys.executable, "-m", "agent_executor.worker", "--address", address, "--data-dir", data_dir])
         try:
             handle = await env.client.start_workflow(
                 AgentSession.run,

@@ -1,7 +1,7 @@
 import pytest
 from temporalio.testing import WorkflowEnvironment
 
-from agent_scheduler_temporal.temporal_engine import register_search_attributes
+from session_manager.client.temporal_client import register_search_attributes
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ async def dev_env():
 
 @pytest.fixture
 def workers(dev_env, tmp_path):
-    from agent_scheduler_temporal.harness import WorkerProcesses
+    from testkit.harness import WorkerProcesses
 
     w = WorkerProcesses(dev_env.client.service_client.config.target_host, tmp_path)
     yield w

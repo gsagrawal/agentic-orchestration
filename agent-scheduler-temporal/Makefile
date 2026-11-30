@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo bench
+.PHONY: test test-integration demo bench docs
 
 # Unit tests: tool service, workflow and API in the Temporal test environment (time skipping).
 test:
@@ -15,3 +15,7 @@ demo:
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
 	python3 -m scripts.bench
+
+# Refresh the generated OpenAPI file in session_manager/docs (a test fails if it is out of date).
+docs:
+	python3 -m scripts.export_openapi

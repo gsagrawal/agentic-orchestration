@@ -28,9 +28,17 @@ make test               # unit tests, Temporal test environment with time skippi
 make test-integration   # real processes: kill -9, SIGTERM, zombies, chaos, HTTP server (~4 min)
 make demo               # run one session to the end on a worker process
 make bench              # print the measurements below (several minutes)
+make docs               # refresh session_manager/docs/openapi.json from the code
 ```
 
 Install with `pip install -r requirements.txt`, and run the `make` commands from this folder.
+
+To run the two services yourself, against a Temporal server on `localhost:7233`:
+
+```
+python -m agent_executor.worker --address localhost:7233 --data-dir /tmp/rt   # the executor (a worker)
+python -m session_manager.main --address localhost:7233                        # the HTTP API
+```
 
 The Temporal servers (the test server and the dev server) are downloaded by the `temporalio` package
 the first time they are used (`WorkflowEnvironment.start_time_skipping()` and `.start_local()`). You need
@@ -42,8 +50,8 @@ Temporal has three roles. This project uses each one for one part:
 
 | Role | Used for | What it does |
 |------|----------|--------------|
-| Client | the session manager (`session_manager.py`, through `temporal_engine.py`) | starts workflows, sends them updates and signals, and asks about them. It runs no workflow code. |
-| Worker | the agent executor (`worker.py`) | holds the code of the workflow and the activities, and runs it when Temporal hands it a task. |
+| Client | the session manager (`session_manager/`, through `session_manager/client/temporal_client.py`) | starts workflows, sends them updates and signals, and asks about them. It runs no workflow code. |
+| Worker | the agent executor (`agent_executor/`) | holds the code of the workflow and the activities, and runs it when Temporal hands it a task. |
 | Server | the Temporal dev server | stores the history of every session and hands tasks to workers. |
 
 ```
@@ -57,7 +65,7 @@ Temporal has three roles. This project uses each one for one part:
   session's status and owner, and the visibility API for how many sessions a tenant has running.
 - **They share no database, and the manager has none.** Who owns a session, and which tenant it
   belongs to, are stored on the workflow itself as search attributes (`StartedBy`, `TenantId`). The
-  manager reads `agents.json`. The worker uses fake tool, sandbox and notifier files under `--data-dir`.
+  manager reads `session_manager/repo/agents.json`. The worker uses fake tool, sandbox and notifier files under `--data-dir`.
 - **A workflow is not a process.** It is a record of events on the server. When something happens to it
   (it starts, a signal arrives, a timer fires, an activity finishes), the server gives a task to a
   worker. The worker replays the record through the workflow code, decides the next step, and returns.
@@ -68,84 +76,82 @@ Temporal has three roles. This project uses each one for one part:
   workflow puts work on a queue for any live worker. Temporal's retries do the recovery. The attempt
   number of an activity does the job the epoch did.
 - **Who runs Temporal?** Nothing here runs it as a service. The tests, demo and benchmark start a
-  throwaway single-node dev server. `worker.py` and `server.py` take `--address` (default
+  throwaway single-node dev server. `agent_executor/worker.py` and `session_manager/main.py` take `--address` (default
   `localhost:7233`) and expect a server there. In production it would be a Temporal cluster or Temporal
   Cloud, run by whoever owns the platform.
 
 ### The engine interface
 
-The manager talks to the thing that runs sessions only through `SessionEngine` (`engine.py`). It has
-these calls: `start`, `status`, `counters`, `reply`, `reject`, `message`, `stop`, plus `count_running`
-and `owner`. `temporal_engine.py` is the one implementation, and the only file on the manager's side
-that imports `temporalio`.
+The session manager's service talks to the thing that runs sessions only through `SessionEngine`
+(`session_manager/service/engine.py`). It has these calls: `start`, `status`, `counters`, `reply`, `reject`,
+`message`, `stop`, plus `count_running` and `owner`.
 
-To replace Temporal with an API call or a message queue, write another class with those calls.
-`session_manager.py` and `api.py` do not change. Two tests keep this true:
+`TemporalClient` (`session_manager/client/temporal_client.py`) is the one implementation, and the only file in
+the session manager that imports `temporalio`. It does not import the executor either. It knows the executor
+only through `shared/contract.py`: the names of the workflow and of what it accepts, and the data that crosses
+between the two services. The executor's workflow binds its handlers to the same names.
 
-- `tests/test_manager_without_temporal.py` runs the whole manager and API against an in-memory engine.
-- `tests/test_boundaries.py` reads the imports and fails if the manager side (`session_manager`, `api`,
-  `engine`, `agent`, `agent_store`) ever reaches the workflow, the activities, the worker, the
-  executor's data types, or `temporalio`.
+To replace Temporal with an API call or a message queue, write another class with those calls and change one
+line in `session_manager/main.py`. The handler, the service and the repo do not change. Two tests keep this true:
 
-Settings that only the executor cares about, such as `continue_after_steps`, belong to the engine
-(`TemporalEngine(continue_after_steps=...)`), not to the agent definition.
+- `tests/session_manager/test_manager_without_temporal.py` runs the whole manager and API against an in-memory
+  engine.
+- `tests/architecture/test_boundaries.py` reads the imports and fails, naming the import, if any part reaches
+  further than its rule allows (for example the handler importing the client, or the executor importing the
+  session manager).
 
-Only the manager side is behind this interface. The workflow, the activities and the worker are the
+Settings that only the executor cares about, such as `continue_after_steps`, belong to the client
+(`TemporalClient(continue_after_steps=...)`), not to the agent definition.
+
+Only the session manager is behind this interface. The workflow, the activities and the worker are the
 Temporal-specific part, and would be rewritten for another engine.
 
 ## HTTP API
 
-Login is faked. Every call carries `X-Tenant` and `X-User` headers, and they are trusted.
-
-| Call | What it does | Errors |
-|------|--------------|--------|
-| `POST /sessions` `{agent_id, version, message}` | Check the quota, then start a session. Returns `201 {session_id}`. Returns `202 {session_id, status: "unknown"}` if we could not tell whether it started (see below). | 429 over quota, 404 unknown agent, 422 bad tenant or user id |
-| `GET /sessions/{id}` | Returns `{session_id, status, counters}`. | 404 not this tenant's |
-| `POST /sessions/{id}/replies` `{step, text}` | Answer the question the session is waiting on. | 404, 403 not the user who started it, 409 not the open step, 410 ended, 503 no answer |
-| `POST /sessions/{id}/rejections` `{step, reason}` | Say no to that question. The session ends as `rejected`. | same as replies |
-| `POST /sessions/{id}/messages` `{message_id, text}` | Queue a message. The model sees it at the next step boundary. A repeated id is dropped. | 404, 403, 410 |
-| `POST /sessions/{id}/stop` | Stop at the next step boundary. | 404, 403, 410 |
-
-**Status** is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out` or
-`step_cap`. `step_cap` means the session hit its step limit. It is neither finished nor failed.
-`timed_out` means the session ran out of time (it stopped itself, or the hard backstop fired).
-`failed` also covers a session an operator terminated.
-
-**Counters** are `model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_errors` and
-`tool_calls_by_tool`. They count calls, not attempts: a tool call retried on another worker counts once.
-They do not count retries, tokens or cost. If no worker can answer in time, `counters` is `null`.
-
-**A 202 on start** means the session may exist. `GET /sessions/{id}` then says `running` (it exists and
-counts against the quota) or `404` (it never started). The manager keeps nothing, so there is nothing to
-clean up either way.
-
-**Who may do what:** any user of the session's tenant can read its status. Only the user who started it
-can reply, reject, message or stop. This is an assumption (see `DESIGN_CHOICES.md`).
+Six calls: start a session, read its status, and reply, reject, message or stop it. The full guide is in
+`session_manager/docs/api.md`. A machine-readable copy, `session_manager/docs/openapi.json`, is generated from
+the code, and a test fails if it is out of date (`make docs` refreshes it).
 
 ## Code layout
 
-| Module | What it is |
-|--------|-----------|
-| `api.py`, `session_manager.py` | The session manager: HTTP API (FastAPI), admission, per-tenant quotas, reply, reject, message, stop. No Temporal imports. |
-| `engine.py`, `temporal_engine.py` | The interface the manager uses to reach the runner, and its Temporal version. |
-| `agent.py` | The agent definition (`AgentVersion`) and tool details (`ToolSpec`): what the manager knows about an agent. |
-| `workflow.py`, `activities.py`, `models.py` | The agent executor: the `AgentSession` workflow and its activities. `models.py` holds the executor's own data. |
-| `worker.py` | The agent executor as a process: `python -m agent_scheduler_temporal.worker`. |
-| `server.py` | Runs the HTTP API: `python -m agent_scheduler_temporal.server`. |
-| `tool_service.py`, `tools.py` | The tool service: results by key, started markers, attempt fencing, the effects ledger, and the fake tools. |
-| `fault.py`, `harness.py`, `chaos.py`, `invariants.py` | Test support: crash injection, worker processes, the chaos run, and the end-of-run checks. |
+One folder for each service. The session manager is split into layers.
+
+```
+session_manager/              service 1: the HTTP API (FastAPI)
+  handler/                      HTTP in and out: routes.py, schemas.py
+  service/                      the rules: manager.py (admission, quotas, who may act), engine.py (the interface)
+  repo/                         agent definitions: agent_repo.py, agents.json
+  client/                       temporal_client.py: TemporalClient, how the service reaches the executor
+  docs/                         api.md, layers.md, openapi.json
+  main.py                       starts the server and wires the layers together
+agent_executor/               service 2: the workflow and the worker
+  workflow.py, activities.py, worker.py, models.py (its own settings and data)
+tool_service/                 service 3: results by key, started markers, fencing, effects ledger
+  service.py, tools.py (the fake tools), fault.py (crash hooks used by tests)
+shared/                       what the services have to agree on
+  contract.py (workflow names, input and result), agent.py (agent and tool types),
+  tool_catalog.py (tool details), db.py (SQLite helper)
+fakes/                        stand-ins for services that are not built: scripted_model.py, sandbox.py, notifier.py
+testkit/                      test support: harness.py (worker processes), chaos.py, invariants.py
+scripts/                      demo.py, bench.py, export_openapi.py
+tests/                        one folder per service, plus architecture/ (the import rules)
+```
+
+Which folder may import which is a table in `tests/architecture/test_boundaries.py`. In short: the handler
+imports only the service; the service imports the repo and the agent types; only `client/` and `main.py` import
+`temporalio`; the executor, the tool service and the fakes never import the session manager.
 
 ## How the promise is kept
 
 | Mechanism | Where |
 |-----------|-------|
-| **One workflow per session**, with the session id as its id. The workflow only decides. Every call to the outside is an activity. A test replays a recorded run to check the workflow is deterministic. | `workflow.py` |
-| **Idempotency key** = session id + step. The tool service stores the result for each key. A retry gets the stored result back. | `tool_service.py` |
-| **Fencing.** Every call carries Temporal's attempt number. The tool service keeps the highest one per key and rejects lower ones, both at the start of a call and when a result is saved. | `tool_service.py` |
-| **Outcome unknown.** A "started" marker is saved before a tool runs. On a retry that finds a marker but no result: an idempotent tool runs again, and a non-idempotent tool is not called. The model is told "outcome unknown". With no marker, running is safe. | `tool_service.py` |
-| **Heartbeats**, so a dead worker is noticed in seconds, not after the tool's whole timeout. | `activities.py`, `models.py` |
-| **Retries.** A tool error (bad arguments, or the tool itself) goes back to the model as an `error` result and is never retried. Only infrastructure errors are retried, at most 5 attempts in all. After that, an idempotent tool is reported as `error` and a non-idempotent one as `outcome unknown`. | `tools.py`, `tool_service.py`, `workflow.py` |
-| **Waiting costs no worker.** A waiting session is just a timer and a signal. It holds nothing. | `workflow.py` |
+| **One workflow per session**, with the session id as its id. The workflow only decides. Every call to the outside is an activity. A test replays a recorded run to check the workflow is deterministic. | `agent_executor/workflow.py` |
+| **Idempotency key** = session id + step. The tool service stores the result for each key. A retry gets the stored result back. | `tool_service/service.py` |
+| **Fencing.** Every call carries Temporal's attempt number. The tool service keeps the highest one per key and rejects lower ones, both at the start of a call and when a result is saved. | `tool_service/service.py` |
+| **Outcome unknown.** A "started" marker is saved before a tool runs. On a retry that finds a marker but no result: an idempotent tool runs again, and a non-idempotent tool is not called. The model is told "outcome unknown". With no marker, running is safe. | `tool_service/service.py` |
+| **Heartbeats**, so a dead worker is noticed in seconds, not after the tool's whole timeout. | `agent_executor/activities.py`, `agent_executor/models.py` |
+| **Retries.** A tool error (bad arguments, or the tool itself) goes back to the model as an `error` result and is never retried. Only infrastructure errors are retried, at most 5 attempts in all. After that, an idempotent tool is reported as `error` and a non-idempotent one as `outcome unknown`. | `tool_service/tools.py`, `tool_service/service.py`, `agent_executor/workflow.py` |
+| **Waiting costs no worker.** A waiting session is just a timer and a signal. It holds nothing. | `agent_executor/workflow.py` |
 
 ## What is real
 
@@ -165,14 +171,14 @@ can reply, reject, message or stop. This is an assumption (see `DESIGN_CHOICES.m
 
 | Fake | Stands in for |
 |------|---------------|
-| `scripted_model.py`: a fixed script per agent, including a looping "poison" script | the model and llm-gateway |
-| `tools.py`: `lookup` and `set_value` (idempotent), `send_email` and `run_code` (not), with an optional delay | outside APIs and the network proxy |
-| `tool_service.py` as a whole | agent-network-proxy and the APIs behind it |
-| `sandbox.py`: records calls and says whether a sandbox is new | sandbox-controller |
-| `notifier.py`: notifications sent once per key, expiry marks | the notification service, and the manager's expiry callback |
-| `agents.json` and `agent_store.py` | agent-crud-service |
+| `fakes/scripted_model.py`: a fixed script per agent, including a looping "poison" script | the model and llm-gateway |
+| `tool_service/tools.py`: `lookup` and `set_value` (idempotent), `send_email` and `run_code` (not), with an optional delay | outside APIs and the network proxy |
+| `tool_service/service.py` as a whole | agent-network-proxy and the APIs behind it |
+| `fakes/sandbox.py`: records calls and says whether a sandbox is new | sandbox-controller |
+| `fakes/notifier.py`: notifications sent once per key, expiry marks | the notification service, and the manager's expiry callback |
+| `session_manager/repo/agents.json` and `session_manager/repo/agent_repo.py` | agent-crud-service |
 | Trusting the `X-Tenant` and `X-User` headers | ingress and auth |
-| `fault.py`: a process kills or freezes itself on request | nothing real; test support only |
+| `tool_service/fault.py`: a process kills or freezes itself on request | nothing real; test support only |
 
 ## What is not built (gaps)
 
@@ -183,7 +189,7 @@ can reply, reject, message or stop. This is an assumption (see `DESIGN_CHOICES.m
   effect still happens when the worker wakes up. A real outside API cannot be fenced from our side.
 
   A test freezes a worker at exactly that point, for both kinds of tool
-  (`test_crash.py::test_a_worker_frozen_after_the_fence_check_...`). It finds exactly one effect and no
+  (`tests/agent_executor/test_crash.py::test_a_worker_frozen_after_the_fence_check_...`). It finds exactly one effect and no
   duplicate. For `send_email`, the only effect is the frozen worker's. It appears after the session has
   already finished with "outcome unknown": 0 effects while frozen, 1 after it wakes up.
 
@@ -250,7 +256,7 @@ can reply, reject, message or stop. This is an assumption (see `DESIGN_CHOICES.m
   Not tested: two processes, or a slow store. The dev server's store lags by milliseconds, so the 5 s
   wait never ran out.
 - **The search attributes must be registered.** `TenantId` and `StartedBy` must exist as Keyword search
-  attributes. `server.py` and the test fixtures register them (safe to repeat). On a real cluster an
+  attributes. `session_manager/main.py` and the test fixtures register them (safe to repeat). On a real cluster an
   operator must do it once, and the visibility store must support custom search attributes. The
   time-skipping test server does not, so the manager and API tests run on the dev server, in real time.
 - **No idempotency key on `POST /sessions`.** After a `202`, a client that simply posts again could start
@@ -308,21 +314,21 @@ compete for the same CPU. They are not capacity numbers.
 
 | Property | Tests |
 |----------|-------|
-| Fencing: a lower attempt is rejected, and a late zombie cannot save a result | `test_tool_service.py` |
-| Fencing: a frozen worker that wakes after another worker finished is rejected and causes no second effect | `test_crash.py::test_a_frozen_worker_...` |
-| Fencing, further: a worker frozen after the check and before its effect gives exactly one effect, no duplicate (it lands late) | `test_crash.py::test_a_worker_frozen_after_the_fence_check_...` |
-| Crash recovery: `kill -9` at four points (before the marker, before the effect, after the effect, after the result), for idempotent and non-idempotent tools; and `kill -9` from outside during a call | `test_crash.py` |
-| "Outcome unknown" reaches the model and the call is not repeated; with no marker, the call runs | `test_crash.py`, `test_tool_service.py` |
-| Graceful stop: SIGTERM during a tool call lets the call finish (one attempt, status ok, clean exit). A call longer than the grace period is cancelled and still not duplicated. | `test_crash.py::test_sigterm_...` |
-| Humans: reply or reject is an update and is refused at once if not the open step (409). A duplicate is refused. The first of reply and reject wins. Ended is 410, no worker is 503. Tenant and user checks. A message during a tool call. Stop. The agent version stays pinned. | `test_api.py` |
-| Quota: tenants are isolated. Concurrent starts cannot squeeze past it. A slot is freed after finish, stop, expiry and failure. A tenant id that could change the query is refused (422). | `test_api.py` |
-| A start that fails in an unclear way (lost response, timeout, cancelled request): the session still counts and can still be reached. Errors are sorted correctly (checked with a stub client). | `test_api.py`, `test_engine_errors.py` |
-| Active-run limit: enforced inside the workflow (sandbox stopped, waits capped, deadline kept across continue-as-new). The backstop is set longer and ends a session that nothing runs. | `test_limits.py`, `test_api.py` |
-| Timers and caps: the poison script and the step cap, the waiting timer, waiting holds no worker, a multi-day wait works with the defaults, continue-as-new | `test_workflow.py`, `test_limits.py` |
-| Status endpoint for every ending, counters (calls, carried through continue-as-new), and status of a session with a large history | `test_api.py`, `test_workflow.py` |
-| Retries: a tool error goes to the model and is not retried. Infrastructure errors are retried up to a maximum, then `error` or `outcome unknown` depending on the tool. | `test_workflow.py` |
-| The manager and API run without Temporal, against an in-memory engine. The manager side imports no executor or Temporal code. | `test_manager_without_temporal.py`, `test_boundaries.py` |
-| Invariant under chaos: 24 sessions, 4 workers, random SIGKILLs, no duplicate effect | `test_chaos.py` (and `test_invariants.py` shows the checker can fail) |
+| Fencing: a lower attempt is rejected, and a late zombie cannot save a result | `tests/tool_service/test_tool_service.py` |
+| Fencing: a frozen worker that wakes after another worker finished is rejected and causes no second effect | `tests/agent_executor/test_crash.py::test_a_frozen_worker_...` |
+| Fencing, further: a worker frozen after the check and before its effect gives exactly one effect, no duplicate (it lands late) | `tests/agent_executor/test_crash.py::test_a_worker_frozen_after_the_fence_check_...` |
+| Crash recovery: `kill -9` at four points (before the marker, before the effect, after the effect, after the result), for idempotent and non-idempotent tools; and `kill -9` from outside during a call | `tests/agent_executor/test_crash.py` |
+| "Outcome unknown" reaches the model and the call is not repeated; with no marker, the call runs | `tests/agent_executor/test_crash.py`, `tests/tool_service/test_tool_service.py` |
+| Graceful stop: SIGTERM during a tool call lets the call finish (one attempt, status ok, clean exit). A call longer than the grace period is cancelled and still not duplicated. | `tests/agent_executor/test_crash.py::test_sigterm_...` |
+| Humans: reply or reject is an update and is refused at once if not the open step (409). A duplicate is refused. The first of reply and reject wins. Ended is 410, no worker is 503. Tenant and user checks. A message during a tool call. Stop. The agent version stays pinned. | `tests/session_manager/test_api.py` |
+| Quota: tenants are isolated. Concurrent starts cannot squeeze past it. A slot is freed after finish, stop, expiry and failure. A tenant id that could change the query is refused (422). | `tests/session_manager/test_api.py` |
+| A start that fails in an unclear way (lost response, timeout, cancelled request): the session still counts and can still be reached. Errors are sorted correctly (checked with a stub client). | `tests/session_manager/test_api.py`, `tests/session_manager/test_temporal_client_errors.py` |
+| Active-run limit: enforced inside the workflow (sandbox stopped, waits capped, deadline kept across continue-as-new). The backstop is set longer and ends a session that nothing runs. | `tests/agent_executor/test_limits.py`, `tests/session_manager/test_api.py` |
+| Timers and caps: the poison script and the step cap, the waiting timer, waiting holds no worker, a multi-day wait works with the defaults, continue-as-new | `tests/agent_executor/test_workflow.py`, `tests/agent_executor/test_limits.py` |
+| Status endpoint for every ending, counters (calls, carried through continue-as-new), and status of a session with a large history | `tests/session_manager/test_api.py`, `tests/agent_executor/test_workflow.py` |
+| Retries: a tool error goes to the model and is not retried. Infrastructure errors are retried up to a maximum, then `error` or `outcome unknown` depending on the tool. | `tests/agent_executor/test_workflow.py` |
+| The manager and API run without Temporal, against an in-memory engine. The manager side imports no executor or Temporal code. | `tests/session_manager/test_manager_without_temporal.py`, `tests/architecture/test_boundaries.py` |
+| Invariant under chaos: 24 sessions, 4 workers, random SIGKILLs, no duplicate effect | `tests/agent_executor/test_chaos.py` (and `tests/testkit/test_invariants.py` shows the checker can fail) |
 
 ## Measurements
 

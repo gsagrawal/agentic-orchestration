@@ -20,19 +20,20 @@ import time
 
 from temporalio.testing import WorkflowEnvironment
 
-from agent_scheduler_temporal.agent_store import load_agent
-from agent_scheduler_temporal.harness import WorkerProcesses
-from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import HEARTBEAT_INTERVAL_S, HEARTBEAT_TIMEOUT_S, SessionInput
-from agent_scheduler_temporal.tool_service import ToolService
-from agent_scheduler_temporal.tools import FakeTools
-from agent_scheduler_temporal.worker import STICKY_TIMEOUT
-from agent_scheduler_temporal.workflow import AgentSession
+from session_manager.repo.agent_repo import load_agent
+from testkit.harness import WorkerProcesses
+from shared.agent import AgentVersion
+from shared.contract import SessionInput
+from agent_executor.models import HEARTBEAT_INTERVAL_S, HEARTBEAT_TIMEOUT_S
+from tool_service.service import ToolService
+from agent_executor.worker import STICKY_TIMEOUT
+from agent_executor.workflow import AgentSession
+from shared.tool_catalog import TOOL_CATALOG
 
 
 def trivial_agent() -> AgentVersion:
     script = [{"do": "tool", "tool": "lookup", "args": {}}] * 3 + [{"do": "finish"}]
-    return AgentVersion("bench", 1, list(FakeTools.SPECS.values()), ["read"], 20, script)
+    return AgentVersion("bench", 1, list(TOOL_CATALOG.values()), ["read"], 20, script)
 
 
 async def throughput(env, address, n_sessions: int, n_workers: int) -> float:

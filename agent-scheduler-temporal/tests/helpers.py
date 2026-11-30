@@ -6,18 +6,18 @@ from datetime import timedelta
 import httpx
 from temporalio.worker import Worker
 
-from agent_scheduler_temporal.activities import Activities
-from agent_scheduler_temporal.agent_store import DEFAULT_PATH, load_agent
-from agent_scheduler_temporal.api import create_app
-from agent_scheduler_temporal.models import ReplyUpdate, SessionInput
-from agent_scheduler_temporal.notifier import FakeNotifier
-from agent_scheduler_temporal.sandbox import FakeSandboxController
-from agent_scheduler_temporal.scripted_model import ScriptedModel
-from agent_scheduler_temporal.session_manager import Quotas, SessionManager
-from agent_scheduler_temporal.temporal_engine import BACKSTOP_MARGIN_S, TemporalEngine
-from agent_scheduler_temporal.tool_service import ToolService
-from agent_scheduler_temporal.tools import FakeTools
-from agent_scheduler_temporal.workflow import AgentSession
+from agent_executor.activities import Activities
+from session_manager.repo.agent_repo import DEFAULT_PATH, AgentRepo, load_agent
+from session_manager.handler.routes import create_app
+from shared.contract import ReplyUpdate, SessionInput
+from fakes.notifier import FakeNotifier
+from fakes.sandbox import FakeSandboxController
+from fakes.scripted_model import ScriptedModel
+from session_manager.service.manager import Quotas, SessionManager
+from session_manager.client.temporal_client import BACKSTOP_MARGIN_S, TemporalClient
+from tool_service.service import ToolService
+from tool_service.tools import FakeTools
+from agent_executor.workflow import AgentSession
 
 
 @dataclass
@@ -88,8 +88,8 @@ class System:
         self.tenant = f"t-{uuid.uuid4().hex[:8]}"  # unique: the dev server is shared by many tests
         self.other_tenant = self.tenant + "-other"
         self.agents_path = agents_path or DEFAULT_PATH
-        engine = TemporalEngine(env.client, task_queue, request_timeout_s)
-        manager = SessionManager(engine, quotas or Quotas(default_max_active=50), agents_path=self.agents_path)
+        engine = TemporalClient(env.client, task_queue, request_timeout_s)
+        manager = SessionManager(engine, quotas or Quotas(default_max_active=50), AgentRepo(self.agents_path))
         self.api = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://api")
 
     async def __aenter__(self):

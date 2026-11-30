@@ -4,9 +4,10 @@ Running list. Each entry: what I chose, what I rejected.
 
 ## Step 1: tool service
 
-1. **Everything lives in `agent-scheduler-temporal/`, a self-contained folder** (package
-   `agent_scheduler_temporal`, own Makefile, pyproject and tests). Rejected: spreading it over the
-   repository root (the repository is about to hold other components and docs).
+1. **Everything lives in `agent-scheduler-temporal/`, a self-contained folder** (own Makefile, pyproject
+   and tests; it first had one package, `agent_scheduler_temporal`, which decision 78 split into a folder per
+   service). Rejected: spreading it over the repository root (the repository is about to hold other
+   components and docs).
 2. **Plain Python class over a SQLite file, not an HTTP service yet.** Several worker processes
    share the file. Rejected: HTTP now (no step needs it before the activities exist).
 3. **Check-and-write inside `BEGIN IMMEDIATE`, one connection per call.** Makes fencing and the
@@ -76,7 +77,7 @@ Running list. Each entry: what I chose, what I rejected.
 27. **Heartbeats from the event loop while the tool runs in a thread.** Heartbeat timeout 3 s,
     interval 1 s: ASSUMPTIONS for tests, not tuned. Rejected: no heartbeats (a dead worker would be
     noticed only at the tool's start-to-close timeout, 10-30 s here).
-28. **Fault injection through environment variables** (`fault.py`): the worker process kills or
+28. **Fault injection through environment variables** (`tool_service/fault.py`): the worker process kills or
     freezes itself at a named point, once. Rejected: only killing from outside (cannot hit "after the
     effect, before the result" reliably). Both are tested: the outside `kill -9` while the tool service
     shows the call started, and the hooks for the exact points.
@@ -136,7 +137,7 @@ Running list. Each entry: what I chose, what I rejected.
     connections).
 46. **The scripted model records what it was shown only on request** (`record=True`, tests). A
     long-lived worker would otherwise keep every request in memory.
-47. **The HTTP server is a runnable module** (`server.py`) and has an integration test. Before, the
+47. **The HTTP server is a runnable module** (`session_manager/main.py`) and has an integration test. Before, the
     API was only reachable through the test client.
 48. **Worker handles SIGTERM and SIGINT.** (Corrected in 59: this first version stopped polling but
     cancelled the running tool call at once, which was not a clean shutdown.) `kill -9` is still what
@@ -145,8 +146,8 @@ Running list. Each entry: what I chose, what I rejected.
 
 ## Engine interface
 
-50. **The session manager reaches Temporal only through `SessionEngine`** (`engine.py`, six methods),
-    implemented by `TemporalEngine`. You may later replace Temporal with an API call or a message
+50. **The session manager reaches Temporal only through `SessionEngine`** (`session_manager/service/engine.py`, six methods),
+    implemented by `TemporalClient`. You may later replace Temporal with an API call or a message
     queue on the manager side. Rejected: using the Temporal client directly in the manager (every
     quota and authorisation path would carry Temporal types and errors). Temporal-only details moved
     into the adapter: the active-run limit as the workflow execution timeout, the query timeout, the
@@ -159,16 +160,16 @@ Running list. Each entry: what I chose, what I rejected.
     is at-least-once and may be late or repeated; the session, not the engine, drops what is not
     for its open step. Another engine must behave the same way.
 53. **`session_id` is the only handle the manager keeps.** It does not hold workflow objects.
-54. **The manager-facing agent type is in its own module (`agent.py`), apart from the executor's data
-    (`models.py`).** `AgentVersion` and `ToolSpec` moved there; `models.py` keeps only what the
-    workflow and activities pass around. Rejected: one shared `models.py` (the manager would import a
-    module that also defines workflow inputs, signals and state).
+54. **The manager-facing agent type is in its own module (`shared/agent.py`), apart from the executor's data
+    (`agent_executor/models.py`).** `AgentVersion` and `ToolSpec` moved there; the executor's `models.py` keeps
+    only what the workflow and activities pass around. Rejected: one shared `models.py` (the manager would
+    import a module that also defines workflow inputs, signals and state). Decision 80 goes one step further.
 55. **`continue_after_steps` moved from the agent to the engine.** It tunes how the executor manages
-    history, not what the agent is, so `TemporalEngine(continue_after_steps=...)` supplies it in the
+    history, not what the agent is, so `TemporalClient(continue_after_steps=...)` supplies it in the
     workflow input. Limits the manager enforces at admission (`step_cap`, `wait_expiry_s`,
     `active_limit_s`) stay on the agent, as in the architecture doc. The faked model's `script` and
     `loop` stay on the agent too: they stand in for the agent's model definition.
-56. **An import-graph test enforces the boundary** (`test_boundaries.py`), rather than a convention.
+56. **An import-graph test enforces the boundary** (`tests/architecture/test_boundaries.py`), rather than a convention.
     It parses imports, not text, follows chains inside the package, and reports the chain that leaks.
     It was checked by adding a forbidden import and seeing it fail. Rejected: a code-review rule only.
 
@@ -259,7 +260,7 @@ Running list. Each entry: what I chose, what I rejected.
     disagree after a failed or ambiguous start, which was exactly the bug class item 3 is about);
     counting with a Temporal query (needs a worker per workflow).
 69. **Admission is one step per tenant inside a process, and `start` waits for visibility.** A lock per
-    tenant covers "count, then start". `TemporalEngine.start` then waits (up to 5 s, polling every
+    tenant covers "count, then start". `TemporalClient.start` then waits (up to 5 s, polling every
     20 ms) until a count by workflow id finds the new session, because visibility is asynchronous:
     without that wait a sequential second start counted 0 and was admitted past the limit (seen in a
     flaky test, not assumed). Cross-process admission and a slower store remain open, in the README.
@@ -331,3 +332,50 @@ Running list. Each entry: what I chose, what I rejected.
     no effect, the session goes on); a transient failure that recovers; a failure after the marker; and
     a service that cannot be reached at all, for both tool kinds. 5 is an ASSUMPTION; attempts lost to a
     dead worker count against it (README gap).
+
+## Folder structure (one folder per service)
+
+78. **One top-level folder per service: `session_manager/`, `agent_executor/`, `tool_service/`,** plus
+    `shared/` (what they must agree on), `fakes/` (stand-ins for services that are not built) and `testkit/`
+    (test support). Before, one flat package held everything, so the services were only a convention.
+    The folders are the deployable units: each can move to its own repository or image with only `shared/`
+    to bring along. Rejected: keeping one flat package; nesting the folders inside one namespace package
+    (longer imports and the service boundary is less visible). The generic names `shared` and `fakes` could
+    clash with an installed package; the project runs from its own folder, so its modules win.
+79. **The session manager has layers: `handler/`, `service/`, `repo/`, `client/`, `docs/`.** The handler turns
+    HTTP into service calls and service errors into status codes, and holds no rules. The service holds the
+    rules (admission, quota, who may act). The repo is where agent definitions come from (`AgentRepo`, a JSON
+    file standing in for the agent-crud-service). The client is `TemporalClient`, the only code that touches
+    Temporal. The manager has no database, so the repo is about agent definitions, not sessions: the engine
+    is the one source of truth for sessions (decision 68). Rejected: a session repository (it would be a
+    second copy that can disagree with Temporal).
+80. **A shared contract, `shared/contract.py`, so the client never imports the executor.** It holds the
+    workflow, update, signal and query names, the task queue, and the data that crosses (`SessionInput`,
+    `SessionResult`, `Counters`, the update and signal payloads). The workflow binds its handlers to these
+    names (`@workflow.update(name=UPDATE_REPLY)`), and `TemporalClient` calls by name. Before, the client
+    imported the executor's `AgentSession` class, so a service that should be independent depended on the
+    other's code. The cost: calls by name lose static checking, so a typo shows up at run time. The whole
+    API test suite goes through these names, and the contract is the only place they are written.
+    Rejected: the client importing the workflow class (simple, but couples the services).
+81. **The tool metadata is a shared catalog, `shared/tool_catalog.py`.** The session manager's agent repo
+    needs each tool's type, idempotent flag, timeout and grant to build an agent, and the tool service needs
+    the same to treat a call. Rejected: the manager importing the tool service's fake tools (a dependency on
+    another service's internals); copying the table (it would drift).
+82. **`TemporalEngine` is now `TemporalClient`** and lives in `session_manager/client/`. The interface it
+    implements is still `SessionEngine`, in `session_manager/service/`: the service depends on the
+    interface, and only `client/` and `main.py` know the Temporal version.
+83. **The boundary test is a table of what each layer may import,** not a list of forbidden modules. A new
+    import outside the table fails and names the module and the import; a second test fails if a module
+    has no rule at all, so new folders cannot slip through. Checked by adding three deliberate violations
+    (the handler importing the contract, the service importing `temporalio`, the executor importing the
+    session manager); each failed. The fake model also had to change: it imported an executor type only
+    for a type hint, which the table would have refused.
+84. **The executor still imports the tool service in-process.** The tool service stands in for the network
+    proxy, which a real executor would call over HTTP, so this is allowed in the table with that reason. It
+    is the one place where a service reaches into another. The session manager and the executor do not.
+85. **`docs/` has a hand-written guide and a generated file.** `api.md` is for people; `openapi.json` is
+    produced from the routes (`make docs`). Tests fail if the generated file is stale, if a route is missing
+    from the guide, or if the guide names a route that does not exist (each checked by breaking it).
+    Rejected: a hand-written guide alone (it drifts silently).
+86. **Tests are in a folder per service,** with `architecture/` for the import rules. The test folders are
+    packages, so two files may share a name without clashing.

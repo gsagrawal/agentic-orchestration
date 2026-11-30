@@ -1,0 +1,77 @@
+"""Worker process (agent-executor): hosts the AgentSession workflow and its activities.
+
+Run as its own OS process so that `kill -9` is real:
+    python -m agent_executor.worker --address localhost:7233 --data-dir /tmp/rt
+The tool service and sandbox controller are FAKED and live in SQLite files under --data-dir,
+shared by every worker process pointed at the same directory.
+"""
+import argparse
+import asyncio
+import signal
+from datetime import timedelta
+from pathlib import Path
+
+from temporalio.client import Client
+from temporalio.worker import Worker
+
+from agent_executor.activities import Activities
+from shared.contract import TASK_QUEUE
+from fakes.notifier import FakeNotifier
+from fakes.sandbox import FakeSandboxController
+from tool_service.service import ToolService
+from tool_service.tools import FakeTools
+from agent_executor.workflow import AgentSession
+
+
+# After a worker dies, the next workflow task for a session it was running is first offered to that
+# worker's own ("sticky") queue and only falls back to the shared queue after this timeout. The SDK
+# default is 10 s, which dominated recovery time in our first measurement. 2 s is an ASSUMPTION for
+# tests; a shorter value makes a briefly slow worker lose its cached workflow sooner.
+STICKY_TIMEOUT = timedelta(seconds=2)
+
+
+# On SIGTERM the worker stops taking new tasks and gives running activities this long to finish before
+# it cancels them. Cancelled work is retried elsewhere, which for a non-idempotent tool means "outcome
+# unknown", so the value should cover the slowest tool (run_code's timeout is 30 s). ASSUMPTION for
+# the PoC, not tuned; a deployment manager's own kill deadline (for example a pod's termination
+# grace period) must be longer than this.
+GRACEFUL_SHUTDOWN = timedelta(seconds=30)
+
+
+def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
+    root = Path(data_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    return Activities(
+        ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
+        FakeSandboxController(str(root / "sandbox.db")),
+        FakeNotifier(str(root / "notifier.db")),
+    )
+
+
+async def run_worker(
+    address: str, data_dir: str, tool_delay_s: float = 0.0, task_queue: str = TASK_QUEUE,
+    graceful_shutdown: timedelta = GRACEFUL_SHUTDOWN,
+) -> None:
+    client = await Client.connect(address)
+    acts = build_activities(data_dir, tool_delay_s)
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):  # a polite stop; kill -9 is the case the tests use
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    async with Worker(
+        client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all,
+        sticky_queue_schedule_to_start_timeout=STICKY_TIMEOUT,
+        graceful_shutdown_timeout=graceful_shutdown,
+    ):
+        await stop.wait()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--address", default="localhost:7233")
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--tool-delay", type=float, default=0.0, help="seconds each fake tool sleeps (lets a kill land mid-call)")
+    p.add_argument("--task-queue", default=TASK_QUEUE)
+    p.add_argument("--graceful-shutdown", type=float, default=GRACEFUL_SHUTDOWN.total_seconds(),
+                   help="seconds a running tool call may keep going after SIGTERM before it is cancelled")
+    args = p.parse_args()
+    asyncio.run(run_worker(args.address, args.data_dir, args.tool_delay, args.task_queue, timedelta(seconds=args.graceful_shutdown)))
