@@ -41,7 +41,7 @@ class SessionInput:
 
 @dataclass
 class SessionResult:
-    status: str  # "finished", "step_cap", "stopped" or "expired"
+    status: str  # "finished", "step_cap", "stopped", "expired" or "rejected"
     steps: int
     history: list[dict] = field(default_factory=list)
     continued: int = 0
@@ -75,6 +75,12 @@ class HumanRequest:
 class ReplySignal:
     step: int  # the step that asked; a reply for any other step is ignored
     text: str
+
+
+@dataclass
+class RejectSignal:
+    step: int  # the step that asked; a rejection for any other step is ignored
+    reason: str
 
 
 @dataclass

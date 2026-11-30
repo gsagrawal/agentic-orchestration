@@ -35,6 +35,9 @@ class InMemoryEngine:
     async def reply(self, session_id, step, text):
         self.sessions[session_id]["log"].append(("reply", step, text))
 
+    async def reject(self, session_id, step, reason):
+        self.sessions[session_id]["log"].append(("reject", step, reason))
+
     async def message(self, session_id, message_id, text):
         self.sessions[session_id]["log"].append(("message", message_id, text))
 
@@ -95,12 +98,17 @@ async def test_reply_message_and_stop_reach_the_engine_only_when_allowed(api, en
     assert (await post("replies", body, tenant="globex", user="alice")).status_code == 404
     assert (await post("replies", body, user="mallory")).status_code == 403
     assert (await post("replies", {"step": 9, "text": "x"}, user="alice")).status_code == 409
+    reject = {"step": 3, "reason": "no"}
+    assert (await post("rejections", reject, tenant="globex", user="alice")).status_code == 404
+    assert (await post("rejections", reject, user="mallory")).status_code == 403
+    assert (await post("rejections", {"step": 9, "reason": "no"}, user="alice")).status_code == 409
     assert engine.sessions[sid]["log"] == []  # nothing got through
 
     assert (await post("replies", body, user="alice")).status_code == 202
     assert (await post("messages", {"message_id": "m1", "text": "hi"}, user="alice")).status_code == 202
+    assert (await post("rejections", reject, user="alice")).status_code == 202
     assert (await post("stop", None, user="alice")).status_code == 202
-    assert engine.sessions[sid]["log"] == [("reply", 3, "yes"), ("message", "m1", "hi"), ("stop",)]
+    assert engine.sessions[sid]["log"] == [("reply", 3, "yes"), ("message", "m1", "hi"), ("reject", 3, "no"), ("stop",)]
 
 
 async def test_ended_session_is_gone_and_unreachable_engine_is_503(api, engine):
@@ -110,6 +118,7 @@ async def test_ended_session_is_gone_and_unreachable_engine_is_503(api, engine):
     assert (await api.post(f"/sessions/{sid}/replies", json={"step": 0, "text": "x"}, headers=H())).status_code == 503
     engine.sessions[sid]["status"] = SessionStatus.ENDED
     assert (await api.post(f"/sessions/{sid}/stop", headers=H())).status_code == 410
+    assert (await api.post(f"/sessions/{sid}/rejections", json={"step": 0, "reason": "x"}, headers=H())).status_code == 410
 
 
 async def test_a_session_the_engine_never_heard_of_does_not_block_the_tenant(api, engine, tmp_path):

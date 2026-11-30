@@ -74,7 +74,7 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
 
 | Module | Component |
 |--------|-----------|
-| `api.py`, `session_manager.py` | session-manager: HTTP API (FastAPI), admission, per-tenant quotas, reply / message / stop. No Temporal imports. |
+| `api.py`, `session_manager.py` | session-manager: HTTP API (FastAPI), admission, per-tenant quotas, reply / reject / message / stop. No Temporal imports. |
 | `engine.py`, `temporal_engine.py` | the interface the manager uses to reach the runner, and its Temporal implementation |
 | `agent.py` | the agent definition (`AgentVersion`) and tool metadata (`ToolSpec`): what the manager knows about an agent. Engine-neutral. |
 | `workflow.py`, `activities.py`, `models.py` | agent-executor: the `AgentSession` workflow and its activities; `models.py` is the executor's own data (inputs, signals, state) |
@@ -97,7 +97,7 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
 ## What is real
 
 - The `AgentSession` workflow and activities (`call_model`, `ensure_sandbox`, `run_tool`, `stop_sandbox`,
-  `request_human`, `mark_expired`); signals for reply, message and stop; step cap; waiting expiry;
+  `request_human`, `mark_expired`); signals for reply, reject, message and stop; step cap; waiting expiry;
   active-run limit; continue-as-new.
 - Worker processes (`python -m agent_scheduler_temporal.worker`), as separate OS processes. The crash tests use a
   real `SIGKILL`; the zombie tests use a real `SIGSTOP` / `SIGCONT`; a SIGTERM test checks the graceful
@@ -144,7 +144,7 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
   agent whose waiting timer is not shorter than its limit is refused; see DESIGN_CHOICES 32 and 60.
   A true "active time only" limit (not counting waits) is not built.
 - No real agent-crud-service, ingress/auth, sandbox, model, secret-manager or network proxy.
-  No `reject` response, no cancel of a human wait other than stop, no per-tenant worker pools.
+  No cancel of a human wait other than stop or reject, no per-tenant worker pools.
 - No metrics, tracing or audit store. Usage and cost totals are not tracked.
 - Each tool call holds a thread for its whole duration (Python's default pool, a few per core), which
   caps concurrent tool calls per worker. Not tuned or measured.
@@ -175,7 +175,7 @@ server, the workers and the client all compete; they are not capacity numbers.
 | Crash recovery: `kill -9` at four points (before marker, before effect, after effect, after result), idempotent and non-idempotent; `kill -9` from outside mid-call | `test_crash.py` |
 | "Outcome unknown" appears in the model's input and the call is not repeated; no marker means run | `test_crash.py`, `test_tool_service.py` |
 | Manager and API without Temporal, against an in-memory engine; the manager side imports no executor or Temporal code | `test_manager_without_temporal.py`, `test_boundaries.py` |
-| Humans: reply for the open step, wrong step, duplicate, after the session ended or expired (410), no worker to answer (503), tenant and responder checks, message during a tool call, stop, agent version pinned for the session | `test_api.py` |
+| Humans: reply or reject for the open step, wrong step, duplicate, first of reply and reject wins, after the session ended or expired (410), no worker to answer (503), tenant and responder checks, message during a tool call, stop, agent version pinned for the session | `test_api.py` |
 | Limits: tenant quota isolation; poison script and step cap; waiting expiry; waiting holds no worker; execution timeout; continue-as-new | `test_api.py`, `test_workflow.py`, `test_limits.py` |
 | Invariant under chaos: 24 sessions, 4 workers, random SIGKILLs, no duplicate effect | `test_chaos.py` (+ `test_invariants.py` proves the checker can fail) |
 

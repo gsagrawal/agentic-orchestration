@@ -99,6 +99,17 @@ class SessionManager:
     # ---- interaction with a running session ----
 
     async def reply(self, tenant: str, user: str, session_id: str, step: int, text: str) -> None:
+        await self._check_open_step(tenant, user, session_id, step)
+        await self._engine.reply(session_id, step, text)
+        # Between the check and the delivery the step can close. The session is the authority: it
+        # drops a reply that is not for its open step, so a late or duplicate reply is harmless.
+
+    async def reject(self, tenant: str, user: str, session_id: str, step: int, reason: str) -> None:
+        """The human says no: the session ends as rejected. Same checks and same guarantees as reply."""
+        await self._check_open_step(tenant, user, session_id, step)
+        await self._engine.reject(session_id, step, reason)
+
+    async def _check_open_step(self, tenant: str, user: str, session_id: str, step: int) -> None:
         await self._authorize(tenant, user, session_id)
         try:
             open_step = await self._engine.open_step(session_id)
@@ -106,9 +117,6 @@ class SessionManager:
             raise Unavailable(str(e)) from e
         if open_step != step:
             raise NotOpenStep(f"session {session_id} is not waiting at step {step}")
-        await self._engine.reply(session_id, step, text)
-        # Between the check and the delivery the step can close. The session is the authority: it
-        # drops a reply that is not for its open step, so a late or duplicate reply is harmless.
 
     async def message(self, tenant: str, user: str, session_id: str, message_id: str, text: str) -> None:
         await self._authorize(tenant, user, session_id)

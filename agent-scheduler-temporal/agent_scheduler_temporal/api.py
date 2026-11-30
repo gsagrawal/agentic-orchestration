@@ -23,6 +23,11 @@ class ReplyRequest(BaseModel):
     text: str
 
 
+class RejectRequest(BaseModel):
+    step: int
+    reason: str = ""
+
+
 class MessageRequest(BaseModel):
     message_id: str  # the client picks it; a repeated id is dropped by the workflow
     text: str
@@ -65,6 +70,10 @@ def create_app(manager: SessionManager) -> FastAPI:
     @app.post("/sessions/{session_id}/replies", status_code=202)
     async def post_reply(session_id: str, body: ReplyRequest, x_tenant: str = Header(), x_user: str = Header()):
         return await call(manager.reply(x_tenant, x_user, session_id, body.step, body.text))
+
+    @app.post("/sessions/{session_id}/rejections", status_code=202)
+    async def post_rejection(session_id: str, body: RejectRequest, x_tenant: str = Header(), x_user: str = Header()):
+        return await call(manager.reject(x_tenant, x_user, session_id, body.step, body.reason))
 
     @app.post("/sessions/{session_id}/messages", status_code=202)
     async def post_message(session_id: str, body: MessageRequest, x_tenant: str = Header(), x_user: str = Header()):

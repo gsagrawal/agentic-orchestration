@@ -10,7 +10,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from agent_scheduler_temporal.engine import EngineUnavailable, SessionStatus
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, ReplySignal, SessionInput
+from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectSignal, ReplySignal, SessionInput
 from agent_scheduler_temporal.workflow import AgentSession
 
 
@@ -53,6 +53,9 @@ class TemporalEngine:
 
     async def reply(self, session_id: str, step: int, text: str) -> None:
         await self._client.get_workflow_handle(session_id).signal(AgentSession.reply, ReplySignal(step, text))
+
+    async def reject(self, session_id: str, step: int, reason: str) -> None:
+        await self._client.get_workflow_handle(session_id).signal(AgentSession.reject, RejectSignal(step, reason))
 
     async def message(self, session_id: str, message_id: str, text: str) -> None:
         await self._client.get_workflow_handle(session_id).signal(AgentSession.message, MessageSignal(message_id, text))

@@ -64,7 +64,7 @@ async def test_quota_slot_is_freed_when_a_session_finishes(env, make_api, tmp_pa
 
 # ---------------------------------------------------------------- step 5: human, messages, stop
 
-from agent_scheduler_temporal.models import ReplySignal
+from agent_scheduler_temporal.models import RejectSignal, ReplySignal
 from tests.helpers import System, start, wait_until
 
 
@@ -192,3 +192,44 @@ async def test_the_agent_version_is_pinned_for_the_session(env, tmp_path):
         result = await s.handle(sid).result()
         assert [m["tool"] for m in result.history if m["role"] == "tool"] == ["lookup"]  # the old version
 
+
+
+# ---------------------------------------------------------------- human reject
+
+async def test_reject_for_the_open_step_ends_the_session_as_rejected(env, tmp_path):
+    async with System(env, tmp_path, "q-rej-a") as s:
+        sid = await s.start("asker")
+        await wait_until(lambda: s._is(sid, 0))
+        r = await s.post(sid, "rejections", {"step": 0, "reason": "not allowed"})
+        assert r.status_code == 202
+        result = await s.handle(sid).result()
+        assert result.status == "rejected"
+        assert {"role": "human", "step": 0, "rejected": True, "content": "not allowed"} in result.history
+        assert [m for m in result.history if m["role"] == "tool"] == []  # it did not go on to its next step
+        assert (await s.post(sid, "rejections", {"step": 0, "reason": "again"})).status_code == 410  # ended
+
+
+async def test_reject_for_a_step_that_is_not_open_is_refused(env, tmp_path):
+    async with System(env, tmp_path, "q-rej-b") as s:
+        sid = await s.start("asker")
+        await wait_until(lambda: s._is(sid, 0))
+        assert (await s.post(sid, "rejections", {"step": 4, "reason": "x"})).status_code == 409
+        assert await s.handle(sid).query(AgentSession.open_step) == 0  # still waiting
+
+
+async def test_the_first_of_reply_and_reject_wins_and_the_other_is_ignored(env, tmp_path):
+    async with System(env, tmp_path, "q-rej-c") as s:
+        replied_first = await s.start("asker")
+        rejected_first = await s.start("asker")
+        for sid in (replied_first, rejected_first):
+            await wait_until(lambda sid=sid: s._is(sid, 0))
+        h1, h2 = s.handle(replied_first), s.handle(rejected_first)
+        await h1.signal(AgentSession.reply, ReplySignal(0, "yes"))
+        await h1.signal(AgentSession.reject, RejectSignal(0, "too late"))
+        await h2.signal(AgentSession.reject, RejectSignal(0, "no"))
+        await h2.signal(AgentSession.reject, RejectSignal(0, "no again"))  # a duplicate is ignored
+        await h2.signal(AgentSession.reply, ReplySignal(0, "too late"))
+        assert (await h1.result()).status == "finished"
+        result = await h2.result()
+        assert result.status == "rejected"
+        assert [m["content"] for m in result.history if m.get("rejected")] == ["no"]

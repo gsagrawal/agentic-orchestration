@@ -204,3 +204,10 @@ Running list. Each entry: what I chose, what I rejected.
     of "active-run limit", but decision 9 names the execution timeout and a second, parallel clock is
     more to maintain; the lifetime semantics are documented instead. The agent store no longer repeats
     the defaults (it had its own copy, which kept the old values after the change).
+61. **Human reject ends the session as `rejected`** (`POST /sessions/{id}/rejections`, a `reject`
+    signal). The architecture doc says an explicit reject ends it. It has the same rules as a reply:
+    only the open step, same tenant and responder checks, 409 / 410 / 503. The first of reply and
+    reject for a step wins and the other is ignored inside the workflow, because both can be in
+    flight at once. Rejected: reject as a kind of stop (stop is checked at any step boundary and has
+    no step; a rejection answers one specific question and is recorded in the history with its
+    reason). A reject is not retried or turned into a model-visible message: the session is over.

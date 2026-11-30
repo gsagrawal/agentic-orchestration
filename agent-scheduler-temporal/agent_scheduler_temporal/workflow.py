@@ -18,8 +18,8 @@ from temporalio.exceptions import ApplicationError
 with workflow.unsafe.imports_passed_through():
     from agent_scheduler_temporal.activities import Activities
     from agent_scheduler_temporal.models import (
-        HEARTBEAT_TIMEOUT_S, HumanRequest, MessageSignal, ModelRequest, ReplySignal, SessionInput, SessionResult,
-        SessionState, ToolCall,
+        HEARTBEAT_TIMEOUT_S, HumanRequest, MessageSignal, ModelRequest, RejectSignal, ReplySignal, SessionInput,
+        SessionResult, SessionState, ToolCall,
     )
 
 # Retries are unbounded by design (tool calls are at-least-once); only the backoff is capped.
@@ -38,6 +38,7 @@ class AgentSession:
         self._inbox: list[dict] = []  # messages not yet shown to the model
         self._seen_message_ids: set[str] = set(inp.carry.seen_message_ids) if inp.carry else set()
         self._replies: dict[int, str] = {}  # step -> the first reply received for it
+        self._rejections: dict[int, str] = {}  # step -> the reason, if a human rejected it first
         self._open_step: int | None = None  # the step currently waiting for a human
         self._stop_requested = False
 
@@ -45,9 +46,15 @@ class AgentSession:
 
     @workflow.signal
     def reply(self, r: ReplySignal) -> None:
-        # Only the open step takes a reply; a reply for another step or a repeat is ignored.
-        if r.step == self._open_step and r.step not in self._replies:
+        # Only the open step takes a reply; a reply for another step, a repeat, or one that comes
+        # after a rejection is ignored. The first of reply and reject for a step wins.
+        if r.step == self._open_step and r.step not in self._replies and r.step not in self._rejections:
             self._replies[r.step] = r.text
+
+    @workflow.signal
+    def reject(self, r: RejectSignal) -> None:
+        if r.step == self._open_step and r.step not in self._replies and r.step not in self._rejections:
+            self._rejections[r.step] = r.reason
 
     @workflow.signal
     def message(self, m: MessageSignal) -> None:
@@ -110,11 +117,14 @@ class AgentSession:
                 if action["do"] == "finish":
                     break
                 if action["do"] == "ask_human":
-                    answered = await self._ask_human(inp.session_id, step, action["question"], agent.wait_expiry_s, history)
-                    if answered:
+                    outcome = await self._ask_human(inp.session_id, step, action["question"], agent.wait_expiry_s, history)
+                    if outcome == "answered":
                         step += 1
                         continue
-                    if not self._stop_requested:
+                    if outcome == "rejected":
+                        status = "rejected"
+                        break
+                    if outcome == "expired":
                         status = "expired"
                         break
                     continue  # stopped while waiting: the boundary above ends the session
@@ -153,8 +163,11 @@ class AgentSession:
                 )
         return SessionResult(status=status, steps=step, history=history, continued=carry.continued)
 
-    async def _ask_human(self, session_id: str, step: int, question: str, wait_expiry_s: float, history: list[dict]) -> bool:
-        """Notify once, then wait on a signal with no worker held. True if a reply arrived."""
+    async def _ask_human(
+        self, session_id: str, step: int, question: str, wait_expiry_s: float, history: list[dict]
+    ) -> str:
+        """Notify once, then wait on a signal with no worker held.
+        Returns "answered", "rejected", "expired" or "stopped"."""
         self._open_step = step
         await workflow.execute_activity_method(
             Activities.request_human, HumanRequest(session_id, step, question),
@@ -162,7 +175,7 @@ class AgentSession:
         )
         try:
             await workflow.wait_condition(
-                lambda: step in self._replies or self._stop_requested,
+                lambda: step in self._replies or step in self._rejections or self._stop_requested,
                 timeout=timedelta(seconds=wait_expiry_s),
             )
         except asyncio.TimeoutError:
@@ -171,9 +184,12 @@ class AgentSession:
                 start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
             )
             self._open_step = None
-            return False
+            return "expired"
         self._open_step = None
-        if step not in self._replies:
-            return False
-        history.append({"role": "human", "step": step, "content": self._replies[step]})
-        return True
+        if step in self._rejections:
+            history.append({"role": "human", "step": step, "rejected": True, "content": self._rejections[step]})
+            return "rejected"
+        if step in self._replies:
+            history.append({"role": "human", "step": step, "content": self._replies[step]})
+            return "answered"
+        return "stopped"

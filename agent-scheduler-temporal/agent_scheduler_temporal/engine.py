@@ -12,9 +12,9 @@ Contract notes, so another implementation behaves the same way:
 - status() never raises for an unknown session; it returns NOT_FOUND.
 - open_step() asks the running session which step is waiting for a human (None: none). It must not
   wait forever: if the session cannot answer in time it raises EngineUnavailable.
-- reply / message / stop are delivered at-least-once and may arrive late or twice. The session
-  drops a reply that is not for its open step, a repeated message id, and acts on stop at its next
-  step boundary. The engine does not have to filter.
+- reply / reject / message / stop are delivered at-least-once and may arrive late or twice. The
+  session drops a reply or reject that is not for its open step (the first of the two wins), a
+  repeated message id, and acts on stop at its next step boundary. The engine does not have to filter.
 """
 from enum import Enum
 from typing import Protocol
@@ -40,6 +40,8 @@ class SessionEngine(Protocol):
     async def open_step(self, session_id: str) -> int | None: ...
 
     async def reply(self, session_id: str, step: int, text: str) -> None: ...
+
+    async def reject(self, session_id: str, step: int, reason: str) -> None: ...
 
     async def message(self, session_id: str, message_id: str, text: str) -> None: ...
 
