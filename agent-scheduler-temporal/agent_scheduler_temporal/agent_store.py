@@ -21,6 +21,8 @@ def load_agent(agent_id: str, version: int, path: Path = DEFAULT_PATH) -> AgentV
         data = json.loads(path.read_text())[agent_id][str(version)]
     except KeyError:
         raise UnknownAgent(f"{agent_id} version {version}") from None
+    # Timers are only passed when the file sets them, so the defaults live in one place (agent.py).
+    timers = {k: data[k] for k in ("wait_expiry_s", "active_limit_s") if k in data}
     return AgentVersion(
         agent_id=agent_id,
         version=version,
@@ -29,6 +31,5 @@ def load_agent(agent_id: str, version: int, path: Path = DEFAULT_PATH) -> AgentV
         step_cap=data["step_cap"],
         script=data["script"],
         loop=data.get("loop", False),
-        wait_expiry_s=data.get("wait_expiry_s", 86400.0),
-        active_limit_s=data.get("active_limit_s", 3600.0),
+        **timers,
     )

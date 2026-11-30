@@ -153,7 +153,7 @@
       ]
     }
   },
-  "asker-limited": {
+  "patient": {
     "1": {
       "tools": [
         "lookup"
@@ -162,11 +162,10 @@
         "read"
       ],
       "step_cap": 20,
-      "wait_expiry_s": 7200,
       "script": [
         {
           "do": "ask_human",
-          "question": "Proceed?"
+          "question": "Take your time?"
         },
         {
           "do": "tool",
@@ -176,8 +175,33 @@
         {
           "do": "finish"
         }
+      ]
+    }
+  },
+  "asker-twice": {
+    "1": {
+      "tools": [
+        "lookup"
       ],
-      "active_limit_s": 3600
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 3000,
+      "active_limit_s": 3600,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "First?"
+        },
+        {
+          "do": "ask_human",
+          "question": "Second?"
+        },
+        {
+          "do": "finish"
+        }
+      ]
     }
   }
 }

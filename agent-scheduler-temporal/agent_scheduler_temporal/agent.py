@@ -31,8 +31,18 @@ class AgentVersion:
     # repeats forever (the "poison" agent). A real definition holds the model name and instructions.
     script: list[dict]
     loop: bool = False
-    wait_expiry_s: float = 86400.0  # how long a session may wait for a human (the waiting timer)
-    # The active-run limit. How an engine enforces it is its own business; Temporal uses the
-    # workflow execution timeout, which counts from the start of the session, waiting included, so
-    # it is really a lifetime limit: keep wait_expiry_s below it or the wait can never expire.
-    active_limit_s: float = 3600.0
+    # Timers (defaults are ASSUMPTIONS, chosen so a multi-day human wait works; not tuned):
+    # - wait_expiry_s: how long one wait for a human may last before the session expires.
+    # - active_limit_s: the active-run limit. How an engine enforces it is its own business; Temporal
+    #   uses the workflow execution timeout, which counts from the start of the session, waiting
+    #   included, so it is really a lifetime limit. A session with several waits can still hit it.
+    # A wait can only expire if the lifetime limit is longer than it, so that is enforced below.
+    wait_expiry_s: float = 3 * 24 * 3600.0
+    active_limit_s: float = 7 * 24 * 3600.0
+
+    def __post_init__(self) -> None:
+        if self.active_limit_s <= self.wait_expiry_s:
+            raise ValueError(
+                f"wait_expiry_s ({self.wait_expiry_s}) must be shorter than active_limit_s "
+                f"({self.active_limit_s}): the limit counts waiting time, so a longer wait could never expire"
+            )

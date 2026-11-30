@@ -196,3 +196,11 @@ Running list. Each entry: what I chose, what I rejected.
     "outcome unknown" with exactly one effect (the cancelled thread cannot be interrupted, so it still
     lands before the process exits). 30 s is an ASSUMPTION matching the slowest fake tool (`run_code`);
     whatever stops the process (a pod's termination grace period) must allow at least that long.
+60. **Timer defaults: a wait may last 3 days, the session 7 days, and the relation is enforced.** The
+    old defaults (wait 1 day, limit 1 hour) meant any human wait over an hour ended as TIMED_OUT, found
+    by a test that waited two days. `AgentVersion` now refuses `wait_expiry_s >= active_limit_s`, so
+    the footgun cannot be configured. The numbers are ASSUMPTIONS. Rejected: implementing the limit as
+    "active time only" (accumulating non-waiting time in the workflow): it would be the truer meaning
+    of "active-run limit", but decision 9 names the execution timeout and a second, parallel clock is
+    more to maintain; the lifetime semantics are documented instead. The agent store no longer repeats
+    the defaults (it had its own copy, which kept the old values after the change).

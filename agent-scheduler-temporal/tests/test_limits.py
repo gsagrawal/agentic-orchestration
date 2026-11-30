@@ -1,4 +1,5 @@
 """Step 7: the two timers, the step cap, and continue-as-new (Temporal test env, time skipping)."""
+import dataclasses
 from datetime import timedelta
 
 import pytest
@@ -10,6 +11,10 @@ from agent_scheduler_temporal.models import MessageSignal, SessionInput
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
 from tests.helpers import System, wait_until
+
+
+def default_of(field_name: str) -> float:
+    return next(f.default for f in dataclasses.fields(AgentVersion) if f.name == field_name)
 
 
 def tool(name, **args):
@@ -59,11 +64,44 @@ async def test_waiting_sessions_hold_no_worker(env, tmp_path):
 
 # ---------------------------------------------------------------- active-run limit
 
-async def test_session_past_the_active_run_limit_is_stopped_by_the_execution_timeout(env, tmp_path):
-    async with System(env, tmp_path, "q-s7-c") as s:
-        sid = await s.start("asker-limited")  # limit 3600 s, wait expiry 7200 s: the limit hits first
+async def test_a_multi_day_human_wait_works_with_the_default_timers(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-h") as s:
+        sid = await s.start("patient")  # no explicit timers: the defaults
         await wait_until(lambda: s._is(sid, 0))
-        await s.skip(3601)
+        await s.skip(2 * 24 * 3600)  # two days with nobody answering
+        assert (await s.handle(sid).describe()).status == WorkflowExecutionStatus.RUNNING
+        r = await s.post(sid, "replies", {"step": 0, "text": "yes"})
+        assert r.status_code == 202
+        assert (await s.handle(sid).result()).status == "finished"
+
+
+async def test_a_wait_still_expires_at_the_default_waiting_timer_not_the_lifetime_limit(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-i") as s:
+        sid = await s.start("patient")
+        await wait_until(lambda: s._is(sid, 0))
+        await s.skip(default_of('wait_expiry_s') + 1)  # past the default waiting timer
+        assert (await s.handle(sid).result()).status == "expired"  # not TIMED_OUT
+
+
+def test_the_default_timers_leave_room_for_a_multi_day_wait():
+    assert default_of('wait_expiry_s') >= 2 * 24 * 3600
+    assert default_of('active_limit_s') > default_of('wait_expiry_s')
+
+
+@pytest.mark.parametrize("wait,limit", [(3600.0, 3600.0), (7200.0, 3600.0)])
+def test_a_waiting_timer_that_cannot_fit_inside_the_lifetime_limit_is_refused(wait, limit):
+    with pytest.raises(ValueError, match="wait_expiry_s"):
+        build([{"do": "finish"}], wait_expiry_s=wait, active_limit_s=limit)
+
+
+async def test_the_lifetime_limit_stops_a_session_that_keeps_waiting_even_if_no_single_wait_expired(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-c") as s:
+        sid = await s.start("asker-twice")  # each wait may last 3000 s; the whole session may last 3600 s
+        await wait_until(lambda: s._is(sid, 0))
+        await s.skip(2000)
+        assert (await s.post(sid, "replies", {"step": 0, "text": "one"})).status_code == 202
+        await wait_until(lambda: s._is(sid, 1))
+        await s.skip(2000)  # 4000 s since the start: past the limit, but this wait (2000 s old) has not expired
         with pytest.raises(WorkflowFailureError) as e:
             await s.handle(sid).result()
         assert isinstance(e.value.cause, TemporalTimeoutError)

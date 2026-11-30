@@ -138,7 +138,11 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
   reached or measured here.
 - **A session stopped by the active-run limit gets no cleanup**, so its sandbox is not stopped by
   the workflow (the real sandbox controller has its own deadline; the fake would leak).
-- **The active-run limit is a lifetime limit** (it includes waiting); see DESIGN_CHOICES 32.
+- **The active-run limit is still a lifetime limit** (Temporal's execution timeout counts waiting), so
+  a session with many human waits can hit it even if no single wait expired. Defaults now leave room
+  for a multi-day wait (one wait may last 3 days, the session 7 days; ASSUMPTIONS, not tuned), and an
+  agent whose waiting timer is not shorter than its limit is refused; see DESIGN_CHOICES 32 and 60.
+  A true "active time only" limit (not counting waits) is not built.
 - No real agent-crud-service, ingress/auth, sandbox, model, secret-manager or network proxy.
   No `reject` response, no cancel of a human wait other than stop, no per-tenant worker pools.
 - No metrics, tracing or audit store. Usage and cost totals are not tracked.
