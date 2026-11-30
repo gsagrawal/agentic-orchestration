@@ -121,12 +121,14 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
 ## What is not built (gaps)
 
 - **Fencing does not stop a zombie that is frozen *after* it passed the check and *before* its
-  effect.** The tool service rejects stale attempts when they call it and when they record a result,
-  but an effect already on its way (a real external API cannot be fenced) still lands, late. For the
-  same key that is not a duplicate: an idempotent backend dedupes by key, and a non-idempotent retry
-  reports "outcome unknown" instead of running. The hazard is that the effect can land after the
-  session has moved on, and the model may act on "unknown" (for instance by trying again under a new
-  step, a new key). Not tested: the chaos run uses SIGKILL, which cannot act after dying.
+  effect; it lands late.** The tool service rejects stale attempts when they call it and when they
+  record a result, but an effect already on its way (a real external API cannot be fenced) still
+  happens. `test_crash.py::test_a_worker_frozen_after_the_fence_check_...` freezes a worker with
+  SIGSTOP at that point and checks, for both tool kinds, that there is exactly one effect and no
+  duplicate. For `send_email` the only effect is the zombie's, and it appears after the session has
+  finished with "outcome unknown" (count 0 while frozen, 1 after SIGCONT). The remaining hazard is
+  that late landing: a model that acts on "unknown" (for example by trying again under a new step,
+  a new key) could still cause a second real effect, which this PoC does not prevent.
 - **History is carried whole through continue-as-new.** That bounds the number of Temporal events,
   not the size of the payload; a long session with real model output would hit Temporal's payload
   size limit. A real design keeps the history in the session log (object store) and carries a

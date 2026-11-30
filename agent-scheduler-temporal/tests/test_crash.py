@@ -114,3 +114,33 @@ async def test_a_frozen_worker_cannot_cause_a_second_effect_when_it_wakes(dev_en
     assert 1 in [n for _, n in tools.fenced()]
     assert tools.ledger.count("zombie-1:0") == 1  # still exactly one
     assert tools.ledger.duplicates() == []
+
+
+@pytest.mark.parametrize("agent_id,step0_status,effects_while_frozen", [("mailer", "outcome_unknown", 0), ("setter", "ok", 1)])
+async def test_a_worker_frozen_after_the_fence_check_causes_no_duplicate_effect(
+    dev_env, workers, agent_id, step0_status, effects_while_frozen
+):
+    """Worker A passes the fence check and writes its started marker, then freezes (SIGSTOP) just
+    before the effect. Another worker finishes the session. When A is resumed it runs its effect
+    anyway (nothing can stop an effect already on its way) and then fails to record its result.
+    - send_email (not idempotent): B sees the marker and answers "outcome unknown", so the only
+      effect is A's, and it lands late, after the session has moved on.
+    - set_value (idempotent): B runs it; A's later run is deduplicated by the backend."""
+    sid = f"frozen-after-fence-{agent_id}"
+    key = f"{sid}:0"
+    a = workers.spawn(fault="before_effect:stop")
+    handle = await start_session(dev_env, workers, agent_id, sid)
+    await wait_until(lambda: os.path.exists(a.fault_file), timeout=30)
+    workers.spawn()  # worker B
+    result = await asyncio.wait_for(handle.result(), timeout=60)
+    tools = ToolService(f"{workers.data_dir}/tools.db")
+    assert result.status == "finished"
+    assert [m["status"] for m in result.history if m["role"] == "tool"][0] == step0_status
+    assert tools.ledger.count(key) == effects_while_frozen  # while A is still frozen
+
+    a.send_signal(18)  # SIGCONT
+    await wait_until(lambda: (key, 1) in tools.fenced(), timeout=30)  # A tried to record its result: rejected
+    assert tools.ledger.count(key) == 1  # exactly one effect in the end
+    assert tools.ledger.duplicates() == []
+    if agent_id == "mailer":
+        assert tools.state(key) == "started"  # A's result was not recorded; B never ran the tool

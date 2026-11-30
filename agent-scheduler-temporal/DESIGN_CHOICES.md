@@ -178,3 +178,12 @@ Running list. Each entry: what I chose, what I rejected.
     replace the message-id set, forgetting an id a signal had just recorded, so a repeat of that
     message got through. Found by reading the code; a test with signal-with-start failed before the
     fix and passes after.
+
+## Gap closing (after review round 3)
+
+58. **A worker frozen after the fence check is tested, and needed no fix.** Both tool kinds end
+    with exactly one effect. The test pins the late landing as well (effect count 0 while the
+    worker is frozen, 1 after it resumes), so the behaviour is documented, not just allowed.
+    Rejected: re-checking the attempt inside the effect's own transaction (the fake ledger could do
+    it, but a real external API cannot be fenced, so the test would pass for a reason that does not
+    hold in production).
