@@ -311,3 +311,23 @@ Running list. Each entry: what I chose, what I rejected.
     server has no custom search attributes); a Temporal query for status (needs a worker per session).
     Consequence for tests: they read the history with `outcome(handle)` while a worker runs, and the
     chaos harness reads each history before it stops its workers.
+76. **A tool error is a result; only infrastructure errors are retried.** A tool that fails because of its
+    arguments or because the tool itself broke raises `ToolFailure`; the tool service stores it as the
+    call's result (`status: error`, with the reason) and the model reads it like any result. It is not
+    an exception, so Temporal does not retry it, and a retry after a crash gets the same stored answer
+    instead of running the tool again. Any other exception out of a tool is infrastructure and is
+    retried. Before, every failure was retried without limit, including a call that could never
+    succeed. Rejected: retrying everything (a call with bad arguments retries forever); retrying
+    nothing (a locked database would end a session); letting the model see the exception text of
+    infrastructure errors (it cannot act on it).
+77. **Infrastructure retries stop at 5 attempts, and what the model is told depends on the tool.** When
+    the attempts run out the workflow cannot tell whether any of them got through. An idempotent tool is
+    reported as `error` ("not run, the infrastructure failed after 5 attempts"): trying again later is
+    safe. A non-idempotent tool is reported as `outcome unknown`, the safe answer when it cannot know,
+    even if nothing was ever recorded. There is a second path to the same answer: if the failure came
+    after the started marker, the next attempt of a non-idempotent tool already says "outcome unknown"
+    (decision 5) without using the whole budget. A non-retryable error (an unknown tool) still fails the
+    session. Tested: tool errors of both kinds for an idempotent and a non-idempotent tool (one attempt,
+    no effect, the session goes on); a transient failure that recovers; a failure after the marker; and
+    a service that cannot be reached at all, for both tool kinds. 5 is an ASSUMPTION; attempts lost to a
+    dead worker count against it (README gap).

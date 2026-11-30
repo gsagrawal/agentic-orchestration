@@ -79,7 +79,7 @@ Ingress and auth are faked: every call carries `X-Tenant` and `X-User` headers, 
 | Call | What it does | Errors |
 |------|--------------|--------|
 | `POST /sessions` `{agent_id, version, message}` | admit and start a session (quota checked first); `201 {session_id}`, or `202 {session_id, status: "unknown"}` if it could not be told whether the session started (see below) | 429 over quota, 404 unknown agent, 422 bad tenant or user id |
-| `GET /sessions/{id}` | `{session_id, status, counters}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap`; counters are `model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_calls_by_tool`, or `null` if no worker can answer in time | 404 not this tenant's |
+| `GET /sessions/{id}` | `{session_id, status, counters}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap`; counters are `model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_errors`, `tool_calls_by_tool`, or `null` if no worker can answer in time | 404 not this tenant's |
 | `POST /sessions/{id}/replies` `{step, text}` | answer the question the session is waiting on | 404, 403 not the starting user, 409 not the open step, 410 ended, 503 no answer |
 | `POST /sessions/{id}/rejections` `{step, reason}` | say no to that question; the session ends as `rejected` | as replies |
 | `POST /sessions/{id}/messages` `{message_id, text}` | queue a message, shown to the model at the next step boundary; a repeated id is dropped | 404, 403, 410 |
@@ -116,6 +116,7 @@ only the user who started it may reply, reject, message or stop (an assumption, 
 | **Fencing.** Temporal's activity attempt number goes with every call; the tool service keeps the highest per key and rejects lower ones, at the start and when recording a result. | `tool_service.py` |
 | **Outcome unknown.** A "started" marker is committed before the tool runs. Retry finds marker and no result: idempotent tool runs again; non-idempotent tool returns "outcome unknown" to the model and is not called. No marker: safe to run. | `tool_service.py` |
 | **Heartbeats** so a dead worker is noticed in seconds, not at the tool's timeout. | `activities.py`, `models.py` |
+| **Retries.** A tool error (bad arguments, the tool itself) comes back to the model as an `error` result and is never retried. Only infrastructure errors are retried, at most 5 attempts in all; then an idempotent tool is reported as `error` and a non-idempotent one as `outcome unknown`. | `tools.py`, `tool_service.py`, `workflow.py` |
 | **Waiting costs no worker:** a timer plus a signal; the session holds nothing while it waits. | `workflow.py` |
 
 ## What is real
@@ -183,6 +184,13 @@ only the user who started it may reply, reject, message or stop (an assumption, 
 - No metrics, tracing or audit store. Per-session model and tool call counters exist (workflow state,
   read through the status endpoint), but no tokens, cost, retries or sandbox time, and nothing rolls
   them up per tenant or day.
+- **The retry budget (5 attempts, ASSUMPTION) is shared with attempts lost to a dead worker**: Temporal counts
+  a heartbeat timeout as an attempt, so a call that outlives five dying workers is reported as `error`
+  or `outcome unknown` even though its tool never failed. The other activities (model, sandbox,
+  notification) still retry without a maximum, because only the tool call has an effect to protect.
+- A tool error is decided by the tool: only `ToolFailure` counts. A real tool backend would need a
+  classification of its errors (a 400 is a tool error, a 503 is infrastructure); the fake tools raise
+  the right type on purpose.
 - Each tool call holds a thread for its whole duration (Python's default pool, a few per core), which
   caps concurrent tool calls per worker. Not tuned or measured.
 - **No idempotency key on `POST /sessions`.** After a `202` (outcome unknown) a client that simply

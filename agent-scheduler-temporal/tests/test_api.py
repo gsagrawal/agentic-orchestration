@@ -400,7 +400,7 @@ async def test_status_includes_the_call_counters_while_running_and_after(env, tm
         await s.handle(sid).result()
         done = await counters_of(s, sid)
         assert done == {"model_calls": 3, "tool_calls": 1, "tool_denied": 0, "tool_outcome_unknown": 0,
-                        "tool_calls_by_tool": {"lookup": 1}}
+                        "tool_errors": 0, "tool_calls_by_tool": {"lookup": 1}}
 
 
 async def test_counters_are_still_there_for_a_session_that_timed_out(env, tmp_path):

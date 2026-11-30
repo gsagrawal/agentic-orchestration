@@ -15,6 +15,11 @@ TASK_QUEUE = "agent-executor"
 HEARTBEAT_INTERVAL_S = 1.0
 HEARTBEAT_TIMEOUT_S = 3.0
 
+# A tool call that fails because of infrastructure (not because of the tool or its arguments) is retried
+# this many times in all, counting the first. Attempts lost to a dead worker count too. ASSUMPTION: 5, not
+# tuned.
+TOOL_MAX_ATTEMPTS = 5
+
 
 @dataclass
 class Counters:
@@ -25,6 +30,7 @@ class Counters:
     tool_calls: int = 0  # tool calls that were sent to the tool service (not the denied ones)
     tool_denied: int = 0  # refused by the agent's grants; nothing was sent
     tool_outcome_unknown: int = 0  # sent, but the answer was "outcome unknown" (also counted in tool_calls)
+    tool_errors: int = 0  # the tool refused or failed (also counted in tool_calls); the model was told why
     tool_calls_by_tool: dict[str, int] = field(default_factory=dict)
 
 

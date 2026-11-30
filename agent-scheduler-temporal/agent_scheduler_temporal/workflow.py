@@ -13,17 +13,20 @@ from datetime import datetime, timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from agent_scheduler_temporal.activities import Activities
     from agent_scheduler_temporal.models import (
-        HEARTBEAT_TIMEOUT_S, Counters, HumanRequest, MessageSignal, ModelRequest, RejectUpdate, ReplyUpdate,
+        HEARTBEAT_TIMEOUT_S, TOOL_MAX_ATTEMPTS, Counters, HumanRequest, MessageSignal, ModelRequest, RejectUpdate, ReplyUpdate,
         SessionInput, SessionResult, SessionState, ToolCall,
     )
 
 # Retries are unbounded by design (tool calls are at-least-once); only the backoff is capped.
 RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10))
+# A tool call retries infrastructure errors only, a bounded number of times (see models.TOOL_MAX_ATTEMPTS).
+# A tool error (bad arguments, the tool itself) is not an exception here: the activity returns it as a result.
+TOOL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10), maximum_attempts=TOOL_MAX_ATTEMPTS)
 MODEL_TIMEOUT = timedelta(seconds=60)
 SHORT_TIMEOUT = timedelta(seconds=30)
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
@@ -184,18 +187,25 @@ class AgentSession:
                             # We had one and it is gone: tell the model, so it does not assume its files exist.
                             history.append({"role": "system", "step": step, "content": SANDBOX_RECREATED})
                         sandbox_used = sandbox_created_before = True
-                    result = await workflow.execute_activity_method(
-                        Activities.run_tool,
-                        ToolCall(inp.session_id, step, spec.name, action.get("args", {})),
-                        start_to_close_timeout=timedelta(seconds=spec.timeout_s),
-                        heartbeat_timeout=timedelta(seconds=HEARTBEAT_TIMEOUT_S),
-                        retry_policy=RETRY,
-                    )
+                    try:
+                        result = await workflow.execute_activity_method(
+                            Activities.run_tool,
+                            ToolCall(inp.session_id, step, spec.name, action.get("args", {})),
+                            start_to_close_timeout=timedelta(seconds=spec.timeout_s),
+                            heartbeat_timeout=timedelta(seconds=HEARTBEAT_TIMEOUT_S),
+                            retry_policy=TOOL_RETRY,
+                        )
+                    except ActivityError as e:
+                        if isinstance(e.cause, ApplicationError) and e.cause.non_retryable:
+                            raise  # a data error such as an unknown tool: the session fails, as before
+                        result = self._gave_up(spec)  # the retries ran out
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
                     if result["status"] == "outcome_unknown":
                         self._counters.tool_outcome_unknown += 1
+                    if result["status"] == "error":
+                        self._counters.tool_errors += 1
                     history.append({"role": "tool", "step": step, "tool": spec.name, **result})
                 step += 1
         finally:
@@ -205,6 +215,15 @@ class AgentSession:
                     start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
                 )
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
+
+    @staticmethod
+    def _gave_up(spec) -> dict:
+        """The tool infrastructure kept failing until the retries ran out, so the workflow cannot tell
+        whether any attempt got through. An idempotent tool is safe to try again later, so the model is
+        told "error". For one that is not, the honest and safe answer is "outcome unknown"."""
+        if spec.idempotent:
+            return {"status": "error", "value": {"error": f"{spec.name} was not run: the tool infrastructure failed after {TOOL_MAX_ATTEMPTS} attempts"}}
+        return {"status": "outcome_unknown", "value": None}
 
     async def _ask_human(
         self, session_id: str, step: int, question: str, wait_expiry_s: float, deadline: datetime, history: list[dict]

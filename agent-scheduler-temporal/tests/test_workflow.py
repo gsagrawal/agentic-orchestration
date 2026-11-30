@@ -6,7 +6,7 @@ from temporalio.worker import Replayer, Worker
 
 from agent_scheduler_temporal.activities import Activities
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import TASK_QUEUE, SessionInput
+from agent_scheduler_temporal.models import TASK_QUEUE, TOOL_MAX_ATTEMPTS, SessionInput
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.tools import FakeTools
@@ -163,3 +163,91 @@ async def test_counters_can_be_queried_while_the_session_runs(env, tmp_path):
         assert (live.model_calls, live.tool_calls) == (1, 0)  # only the question so far
         await s.reply_direct(sid, 0, "yes")
         assert (await s.handle(sid).result()).counters.tool_calls == 1
+
+
+# ---------------------------------------------------------------- retries: tool errors versus infrastructure errors
+
+class UnreachableService(ToolService):
+    """The tool service cannot be reached at all (as if its database were locked): every call fails
+    before anything is recorded, so there is no started marker. `calls` counts the attempts."""
+
+    calls = 0
+
+    def _begin(self, *args):
+        UnreachableService.calls += 1
+        raise ConnectionError("tool service unreachable")
+
+
+@pytest.fixture
+def run_with_tools(env, sandbox, tmp_path):
+    """Like run_session, but with a tool service that fails on purpose."""
+
+    async def run(agent_version, service_class=ToolService, **tool_options):
+        service = service_class(str(tmp_path / f"flaky-{uuid.uuid4().hex[:6]}.db"), tools=FakeTools(**tool_options))
+        session_id = f"s-{uuid.uuid4().hex[:8]}"
+        acts = Activities(service, sandbox)
+        async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+            handle = await env.client.start_workflow(
+                AgentSession.run, SessionInput(session_id, "tenant-1", agent_version, "hello"),
+                id=session_id, task_queue=TASK_QUEUE + session_id,
+            )
+            return session_id, await outcome(handle), service
+
+    return run
+
+
+@pytest.mark.parametrize("tool_name", ["lookup", "send_email"])
+@pytest.mark.parametrize("fail,message", [("args", "invalid arguments"), ("tool", "the tool failed")])
+async def test_a_tool_error_goes_to_the_model_and_is_not_retried(run_with_tools, tool_name, fail, message):
+    script = [tool(tool_name, fail=fail), tool("lookup"), {"do": "finish"}]
+    sid, result, service = await run_with_tools(agent(script))
+
+    first = [h for h in result.history if h["role"] == "tool"][0]
+    assert first["status"] == "error" and message in first["value"]["error"]  # the model sees what went wrong
+    assert [attempt for attempt, _ in service.attempts(f"{sid}:0")] == [1]  # one attempt: no retry
+    assert service.ledger.count(f"{sid}:0") == 0  # nothing was done
+    assert result.status == "finished"  # and the session carries on
+    assert (result.counters.tool_calls, result.counters.tool_errors) == (2, 1)
+
+
+async def test_an_infrastructure_error_is_retried_and_an_idempotent_call_then_succeeds(run_with_tools):
+    sid, result, service = await run_with_tools(agent([tool("set_value", k="a"), {"do": "finish"}]), infra_failures=2)
+
+    assert [attempt for attempt, _ in service.attempts(f"{sid}:0")] == [1, 2, 3]  # two failures, then it worked
+    assert [h["status"] for h in result.history if h["role"] == "tool"] == ["ok"]
+    assert service.ledger.count(f"{sid}:0") == 1
+
+
+async def test_after_an_infrastructure_error_a_non_idempotent_retry_says_outcome_unknown(run_with_tools):
+    """The failure happened after the started marker was written, so attempt 2 cannot know whether the
+    tool got through, and does not run it again: the other half of the retry rule."""
+    sid, result, service = await run_with_tools(agent([tool("send_email", to="x"), {"do": "finish"}]), infra_failures=2)
+
+    assert [attempt for attempt, _ in service.attempts(f"{sid}:0")] == [1, 2]
+    assert [h["status"] for h in result.history if h["role"] == "tool"] == ["outcome_unknown"]
+    assert service.ledger.count(f"{sid}:0") == 0  # and it was not run again
+
+
+async def test_an_idempotent_call_that_keeps_failing_is_retried_up_to_the_maximum_then_reported_as_an_error(run_with_tools):
+    sid, result, service = await run_with_tools(
+        agent([tool("set_value", k="a"), tool("lookup"), {"do": "finish"}]), infra_failures=10**6
+    )
+    first = [h for h in result.history if h["role"] == "tool"][0]
+    assert first["status"] == "error" and "after" in first["value"]["error"]  # safe to try again later
+    assert [attempt for attempt, _ in service.attempts(f"{sid}:0")] == list(range(1, TOOL_MAX_ATTEMPTS + 1))  # bounded
+    assert result.status == "finished"  # the session goes on without that call
+
+
+@pytest.mark.parametrize("tool_name,status", [("set_value", "error"), ("send_email", "outcome_unknown")])
+async def test_when_the_tool_service_cannot_be_reached_the_retries_stop_at_the_maximum(run_with_tools, tool_name, status):
+    """No marker is ever written, so the workflow cannot tell whether anything ran. It stops after the
+    maximum number of attempts and says "error" for an idempotent tool (safe to try again) and "outcome
+    unknown" for one that is not (the safe answer when it cannot know)."""
+    UnreachableService.calls = 0
+    sid, result, service = await run_with_tools(
+        agent([tool(tool_name, to="x", k="a"), tool("lookup"), {"do": "finish"}]), service_class=UnreachableService
+    )
+    assert UnreachableService.calls == 2 * TOOL_MAX_ATTEMPTS  # both tool calls in the script stop at the maximum
+    first = [h for h in result.history if h["role"] == "tool"][0]
+    assert first["status"] == status
+    assert result.status == "finished"

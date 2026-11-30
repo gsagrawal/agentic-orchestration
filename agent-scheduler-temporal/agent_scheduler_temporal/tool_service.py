@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from agent_scheduler_temporal.db import txn
 from agent_scheduler_temporal.fault import maybe_fault
 from agent_scheduler_temporal.agent import ToolSpec
-from agent_scheduler_temporal.tools import FakeTools
+from agent_scheduler_temporal.tools import FakeTools, ToolFailure
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS effects (              -- the ledger; append-only
 
 OK = "ok"
 OUTCOME_UNKNOWN = "outcome_unknown"
+ERROR = "error"  # the tool refused or failed; the value says why. A definite answer, stored like a result.
 
 
 class UnknownTool(Exception):
@@ -58,7 +59,7 @@ class StaleAttempt(Exception):
 
 @dataclass(frozen=True)
 class ToolResult:
-    status: str  # OK or OUTCOME_UNKNOWN
+    status: str  # OK, ERROR or OUTCOME_UNKNOWN
     value: dict | None = None
 
 
@@ -116,13 +117,19 @@ class ToolService:
         if decision == "stale":
             self._reject(key, attempt, "at start")
         if decision == "done":
-            return ToolResult(OK, stored)
+            return ToolResult(stored["status"], stored["value"])
         if decision == "unknown":
             return ToolResult(OUTCOME_UNKNOWN)
 
         # Run outside any transaction: it can be slow, and a kill can land here.
         maybe_fault("before_effect")
-        value = self._tools.run(self.ledger, spec, key, attempt, args)
+        try:
+            value, status = self._tools.run(self.ledger, spec, key, attempt, args), OK
+        except ToolFailure as e:
+            # A tool error is the tool's answer for this call: store it like a result, so a retry (after a
+            # crash) gets the same answer and the tool is not run again. Any other exception is
+            # infrastructure: it propagates and the call is retried.
+            value, status = {"error": str(e)}, ERROR
         maybe_fault("after_effect")
 
         # Transaction 2: record the result, unless a newer attempt has taken over.
@@ -130,14 +137,14 @@ class ToolService:
             highest = c.execute("SELECT highest_attempt FROM calls WHERE key = ?", (key,)).fetchone()[0]
             stale = attempt < highest
             if not stale:
-                c.execute("UPDATE calls SET result = ? WHERE key = ?", (json.dumps(value), key))
+                c.execute("UPDATE calls SET result = ? WHERE key = ?", (json.dumps({"status": status, "value": value}), key))
         if stale:
             self._reject(key, attempt, "when recording the result")
         maybe_fault("after_result")
-        return ToolResult(OK, value)
+        return ToolResult(status, value)
 
     def _begin(self, key: str, attempt: int, spec: ToolSpec) -> tuple[str, dict | None]:
-        """Returns ('run'|'done'|'unknown'|'stale', stored_result)."""
+        """Returns ('run'|'done'|'unknown'|'stale', stored) where stored is {status, value} for 'done'."""
         with txn(self.path) as c:
             row = c.execute("SELECT highest_attempt, started, result FROM calls WHERE key = ?", (key,)).fetchone()
             if row is None:
