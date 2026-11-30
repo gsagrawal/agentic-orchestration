@@ -267,5 +267,40 @@
         }
       ]
     }
+  },
+  "coder-asker": {
+    "1": {
+      "tools": [
+        "run_code",
+        "lookup"
+      ],
+      "grants": [
+        "code",
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 3000,
+      "active_limit_s": 3600,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Ready?"
+        },
+        {
+          "do": "tool",
+          "tool": "run_code",
+          "args": {
+            "cmd": "ls"
+          }
+        },
+        {
+          "do": "ask_human",
+          "question": "Continue?"
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
   }
 }

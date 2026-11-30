@@ -56,8 +56,9 @@ RESULT_STATUS = {
     "stopped": SessionStatus.STOPPED,
     "expired": SessionStatus.EXPIRED,
     "rejected": SessionStatus.REJECTED,
+    "timed_out": SessionStatus.TIMED_OUT,  # the workflow ended itself at its active-run limit
 }
-# Temporal's own end states for a workflow that did not return. TERMINATED (an operator killed it) is
+# Temporal's own end states for a workflow that did not return (TIMED_OUT here is the hard backstop). TERMINATED (an operator killed it) is
 # reported as failed; CONTINUED_AS_NEW cannot be seen by id (that is the latest run) but is still running.
 TEMPORAL_STATUS = {
     WorkflowExecutionStatus.RUNNING: SessionStatus.RUNNING,
@@ -68,6 +69,11 @@ TEMPORAL_STATUS = {
     WorkflowExecutionStatus.TERMINATED: SessionStatus.FAILED,
 }
 
+
+# The active-run limit is enforced by the workflow itself (so it can clean up). Temporal's execution
+# timeout is only a hard backstop for a workflow that cannot enforce it (no worker running, or stuck),
+# so it is this much longer than the limit. ASSUMPTION: one hour, not tuned.
+BACKSTOP_MARGIN_S = 3600.0
 
 # RPC errors after which a request may or may not have been applied by the server.
 AMBIGUOUS_STATUSES = {
@@ -83,10 +89,12 @@ VISIBILITY_POLL_S = 0.02
 
 class TemporalEngine:
     def __init__(
-        self, client: Client, task_queue: str = TASK_QUEUE, request_timeout_s: float = 5.0, continue_after_steps: int = 0
+        self, client: Client, task_queue: str = TASK_QUEUE, request_timeout_s: float = 5.0, continue_after_steps: int = 0,
+        backstop_margin_s: float = BACKSTOP_MARGIN_S,
     ):
         self._client = client
         self._continue_after_steps = continue_after_steps  # an executor setting, not part of the agent
+        self._backstop_margin_s = backstop_margin_s
         self._task_queue = task_queue
         self._request_timeout = timedelta(seconds=request_timeout_s)
 
@@ -103,8 +111,8 @@ class TemporalEngine:
                     SearchAttributePair(TENANT_ID, tenant),
                     SearchAttributePair(STARTED_BY, user),
                 ]),
-                # The active-run limit is Temporal's workflow execution timeout (see models.AgentVersion).
-                execution_timeout=timedelta(seconds=agent.active_limit_s),
+                # The workflow enforces the active-run limit itself; this is the longer hard backstop.
+                execution_timeout=timedelta(seconds=agent.active_limit_s + self._backstop_margin_s),
             )
         except RPCError as e:
             if e.status in AMBIGUOUS_STATUSES:  # the request may have reached the server before it failed

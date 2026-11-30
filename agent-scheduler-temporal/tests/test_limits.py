@@ -1,15 +1,14 @@
 """Step 7: the two timers, the step cap, and continue-as-new (Temporal test env, time skipping)."""
 import dataclasses
-from datetime import timedelta
 
 import pytest
-from temporalio.client import WorkflowExecutionStatus, WorkflowFailureError
-from temporalio.exceptions import TimeoutError as TemporalTimeoutError
+from temporalio.client import WorkflowExecutionStatus
 
 from agent_scheduler_temporal.agent import AgentVersion
 from agent_scheduler_temporal.models import MessageSignal, SessionInput
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
+from agent_scheduler_temporal.temporal_engine import BACKSTOP_MARGIN_S
 from tests.helpers import System, wait_until
 
 
@@ -101,22 +100,61 @@ async def test_the_lifetime_limit_stops_a_session_that_keeps_waiting_even_if_no_
         await s.reply_direct(sid, 0, "one")
         await wait_until(lambda: s._is(sid, 1))
         await s.skip(2000)  # 4000 s since the start: past the limit, but this wait (2000 s old) has not expired
-        with pytest.raises(WorkflowFailureError) as e:
-            await s.handle(sid).result()
-        assert isinstance(e.value.cause, TemporalTimeoutError)
-        assert (await s.handle(sid).describe()).status == WorkflowExecutionStatus.TIMED_OUT
-        assert s.notifier.expired() == []  # it was the other timer
+        result = await s.handle(sid).result()
+        assert result.status == "timed_out"  # a result, not a failure: the workflow ended itself
+        assert s.notifier.expired() == []  # it was the limit, not the waiting timer
+        assert (await s.handle(sid).describe()).status == WorkflowExecutionStatus.COMPLETED
 
 
-async def test_runaway_active_session_is_stopped_by_the_execution_timeout(env, tmp_path):
-    # An active loop that the step cap would not stop in time: cap is huge, limit is 5 s. Each tool
-    # call takes real time (0.5 s), so the session is busy, not waiting, when the limit hits.
+async def test_the_sandbox_is_stopped_when_the_limit_hits_during_a_human_wait(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-j") as s:
+        sid = await s.start_direct("coder-asker")  # waits, runs code (needs a sandbox), waits again; limit 3600 s
+        await wait_until(lambda: s._is(sid, 0))
+        await s.skip(2000)
+        await s.reply_direct(sid, 0, "go")
+        await wait_until(lambda: s._is(sid, 2))  # the code ran; now waiting for the second answer
+        assert s.sandbox.live_sessions() == [sid]  # the sandbox exists while it waits
+        await s.skip(1601)  # 3601 s since the start: past the limit (this wait is 1601 s old, under its 3000 s timer)
+        result = await s.handle(sid).result()
+        assert result.status == "timed_out"
+        assert s.sandbox.live_sessions() == []  # stopped by the workflow's own cleanup
+        assert s.sandbox.calls(sid)[-1] == ("stop", False)
+
+
+async def test_a_wait_is_capped_at_the_time_left_so_the_limit_wins_over_the_waiting_timer(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-k") as s:
+        sid = await s.start_direct("asker-twice")  # waits up to 3000 s per question, 3600 s in all
+        await wait_until(lambda: s._is(sid, 0))
+        await s.skip(2000)
+        await s.reply_direct(sid, 0, "one")
+        await wait_until(lambda: s._is(sid, 1))  # 1600 s left, less than the 3000 s waiting timer
+        await s.skip(1601)  # the cap fires at 1600 s, long before the 3000 s timer would
+        assert (await s.handle(sid).result()).status == "timed_out"
+
+
+async def test_the_execution_timeout_is_set_longer_than_the_limit_as_a_backstop(env, tmp_path):
+    s = System(env, tmp_path, "q-s7-l")  # no worker is needed to look at how the workflow was started
+    sid = await s.start_direct("asker-twice")  # limit 3600 s
+    config = (await s.handle(sid).describe()).raw_description.execution_config
+    assert config.workflow_execution_timeout.seconds == 3600 + BACKSTOP_MARGIN_S
+
+
+async def test_an_active_runaway_session_stops_itself_at_a_step_boundary_when_the_limit_passes(env, tmp_path):
+    # Each tool call takes real time (0.5 s), so the session is busy, not waiting, when the 5 s limit passes.
     async with System(env, tmp_path, "q-s7-d", tool_delay_s=0.5) as s:
-        handle = await start_direct(s, build([tool("lookup")], loop=True, step_cap=10**9), "runaway-1",
-                                    execution_timeout=timedelta(seconds=5))
-        with pytest.raises(WorkflowFailureError) as e:
-            await handle.result()
-        assert isinstance(e.value.cause, TemporalTimeoutError)
+        sid = await s.start_direct("runaway")  # loops forever; limit 5 s
+        result = await s.handle(sid).result()
+        assert result.status == "timed_out"
+        assert 2 <= result.steps < 1000  # it ran for a while, then stopped itself, long before its step cap
+
+
+async def test_the_deadline_is_not_reset_by_continue_as_new(env, tmp_path):
+    async with System(env, tmp_path, "q-s7-m", tool_delay_s=0.3) as s:
+        agent = build([tool("lookup")], loop=True, step_cap=10**6, wait_expiry_s=1, active_limit_s=5)
+        handle = await start_direct(s, agent, "can-deadline", continue_after_steps=3)
+        result = await handle.result()
+        assert result.status == "timed_out"
+        assert result.continued >= 1  # it did continue as new, and the limit still counted from the first start
 
 
 # ---------------------------------------------------------------- continue-as-new

@@ -287,3 +287,16 @@ Running list. Each entry: what I chose, what I rejected.
     error (it removes the record of a session that exists); retrying the start inside the manager
     (without an idempotency key it could start two). Tested for a lost response, a timeout and a
     cancelled request against the real server, and for the error classification with a stub client.
+74. **The active-run limit is enforced inside the workflow; the execution timeout is a longer backstop.**
+    The workflow records its start time once (carried through continue-as-new, so a new run does not get
+    a new limit), checks the deadline at every step boundary, and caps each human wait at the time left;
+    when the limit is what ends a wait the session is `timed_out`, not `expired`, and no expiry is
+    recorded. It ends through the normal `finally`, so the sandbox is stopped. Before, Temporal's
+    execution timeout was the limit: it killed the workflow without running anything, leaving the
+    sandbox behind. The engine now sets the execution timeout to the limit plus one hour
+    (`backstop_margin_s`, an ASSUMPTION), so it only fires when the workflow cannot run its own check.
+    Waiting time still counts toward the limit (decision 9 asked for a lifetime-style limit; making it
+    "active time only" would need a second clock). A tool call in flight is not interrupted (decision 8),
+    so a session can end slightly after its deadline. The pair check from 60 stays: a wait longer than
+    the whole session could never expire. Rejected: a Temporal timer that cancels the workflow
+    (cancellation has to be handled everywhere, and an in-flight tool call would be cut off).

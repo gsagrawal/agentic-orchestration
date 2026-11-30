@@ -89,7 +89,7 @@ A `202` on start means the session may exist: `GET /sessions/{id}` says `running
 against the quota) or `404` (it never started). The manager keeps nothing to clean up either way.
 
 `step_cap` is a seventh ending beyond the six asked for: a session stopped by its step cap is
-neither finished nor failed. `timed_out` means the active-run (lifetime) limit passed, and `failed`
+neither finished nor failed. `timed_out` means the active-run (lifetime) limit passed (the workflow ended itself, or the hard backstop fired), and `failed`
 also covers a session an operator terminated. Counters count logical calls: a tool call retried on
 another worker is one call. They do not count retries, tokens or cost. Any user of the session's tenant may read its status;
 only the user who started it may reply, reject, message or stop (an assumption, see DESIGN_CHOICES).
@@ -160,13 +160,20 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   pointer. Measured: one fake step adds about 230 bytes of JSON to the history (102 for the model
   action, 128 for the tool result); real model output would be far larger, and the limit itself was not
   reached or measured here.
-- **A session stopped by the active-run limit gets no cleanup**, so its sandbox is not stopped by
-  the workflow (the real sandbox controller has its own deadline; the fake would leak).
-- **The active-run limit is still a lifetime limit** (Temporal's execution timeout counts waiting), so
-  a session with many human waits can hit it even if no single wait expired. Defaults now leave room
-  for a multi-day wait (one wait may last 3 days, the session 7 days; ASSUMPTIONS, not tuned), and an
-  agent whose waiting timer is not shorter than its limit is refused; see DESIGN_CHOICES 32 and 60.
-  A true "active time only" limit (not counting waits) is not built.
+- **The active-run limit still counts waiting time.** It is measured from the session's start, so a
+  session with several human waits can reach it even if no single wait expired (a "lifetime" limit).
+  It is now enforced inside the workflow: checked at every step boundary, used to cap each human wait
+  at the time left, carried through continue-as-new, and ending the session as `timed_out` through the
+  normal cleanup, so the sandbox is stopped (tested). A tool call already running is not cut off: it
+  can finish after the deadline, bounded by its own timeout. Defaults leave room for a multi-day wait
+  (one wait may last 3 days, the session 7 days; ASSUMPTIONS, not tuned), and an agent whose waiting
+  timer is not shorter than its limit is refused. A true "active time only" limit (not counting waits)
+  is not built.
+- **The hard backstop does no cleanup.** Temporal's execution timeout (the limit plus one hour,
+  ASSUMPTION) is only there for a workflow that cannot enforce its own limit, for example when no
+  worker is running. When it fires the workflow stops without running any code, so a sandbox it had
+  would be left to the real sandbox controller's own deadline (the fake would leak). Tested: it is set,
+  and it ends a session nothing is running (as `timed_out`).
 - No real agent-crud-service, ingress/auth, sandbox, model, secret-manager or network proxy.
   No cancel of a human wait other than stop or reject, no per-tenant worker pools.
 - No metrics, tracing or audit store. Per-session model and tool call counters exist (workflow state,

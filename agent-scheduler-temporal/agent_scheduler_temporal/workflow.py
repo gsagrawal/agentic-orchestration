@@ -9,7 +9,7 @@ queued messages are added to the history and where a stop request is acted on, s
 tool call that is in flight is never interrupted.
 """
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -97,6 +97,10 @@ class AgentSession:
         agent = inp.agent
         specs = {t.name: t for t in agent.tools}
         carry = inp.carry or SessionState([{"role": "user", "content": inp.message}], 0, [], False, False, 0)
+        # The active-run limit, enforced here so that the cleanup in `finally` runs. Temporal's execution
+        # timeout (set by the engine, longer than this) is only the hard backstop.
+        started_at = carry.started_at or workflow.now()
+        deadline = started_at + timedelta(seconds=agent.active_limit_s)
         history = carry.history
         sandbox_used = carry.sandbox_used
         sandbox_created_before = carry.sandbox_created_before
@@ -111,6 +115,9 @@ class AgentSession:
                 if self._stop_requested:
                     status = "stopped"
                     break
+                if workflow.now() >= deadline:  # checked at the boundary: a tool call in flight is not cut off
+                    status = "timed_out"
+                    break
                 if step >= agent.step_cap:
                     status = "step_cap"
                     break
@@ -123,7 +130,7 @@ class AgentSession:
                     workflow.continue_as_new(SessionInput(
                         inp.session_id, inp.tenant, agent, inp.message,
                         SessionState(history, step, sorted(self._seen_message_ids), sandbox_created_before,
-                                     sandbox_used, carry.continued + 1, self._counters),
+                                     sandbox_used, carry.continued + 1, self._counters, started_at),
                         continue_after_steps=inp.continue_after_steps,
                     ))
                 action = await workflow.execute_activity_method(
@@ -137,15 +144,17 @@ class AgentSession:
                 if action["do"] == "finish":
                     break
                 if action["do"] == "ask_human":
-                    outcome = await self._ask_human(inp.session_id, step, action["question"], agent.wait_expiry_s, history)
+                    outcome = await self._ask_human(
+                        inp.session_id, step, action["question"], agent.wait_expiry_s, deadline, history
+                    )
                     if outcome == "answered":
                         step += 1
                         continue
                     if outcome == "rejected":
                         status = "rejected"
                         break
-                    if outcome == "expired":
-                        status = "expired"
+                    if outcome in ("expired", "timed_out"):
+                        status = outcome
                         break
                     continue  # stopped while waiting: the boundary above ends the session
                 if action["do"] != "tool":
@@ -190,21 +199,27 @@ class AgentSession:
         return SessionResult(status=status, steps=step, history=history, continued=carry.continued, counters=self._counters)
 
     async def _ask_human(
-        self, session_id: str, step: int, question: str, wait_expiry_s: float, history: list[dict]
+        self, session_id: str, step: int, question: str, wait_expiry_s: float, deadline: datetime, history: list[dict]
     ) -> str:
-        """Notify once, then wait on a signal with no worker held.
-        Returns "answered", "rejected", "expired" or "stopped"."""
+        """Notify once, then wait for the human with no worker held. The wait ends at the waiting timer
+        or at the session's deadline, whichever is first.
+        Returns "answered", "rejected", "expired", "timed_out" or "stopped"."""
         self._open_step = step
         await workflow.execute_activity_method(
             Activities.request_human, HumanRequest(session_id, step, question),
             start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
         )
+        remaining_s = (deadline - workflow.now()).total_seconds()
+        limit_comes_first = remaining_s <= wait_expiry_s  # on a tie the limit wins
         try:
             await workflow.wait_condition(
                 lambda: step in self._replies or step in self._rejections or self._stop_requested,
-                timeout=timedelta(seconds=wait_expiry_s),
+                timeout=timedelta(seconds=max(0.0, min(wait_expiry_s, remaining_s))),
             )
         except asyncio.TimeoutError:
+            if limit_comes_first:  # the session ran out of time while waiting; the wait did not expire
+                self._open_step = None
+                return "timed_out"
             await workflow.execute_activity_method(
                 Activities.mark_expired, session_id,
                 start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,

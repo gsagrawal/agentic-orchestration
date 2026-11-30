@@ -2,6 +2,7 @@
 
 The session manager must not import this module; its types live in agent.py."""
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from agent_scheduler_temporal.agent import AgentVersion
 
@@ -38,6 +39,9 @@ class SessionState:
     sandbox_used: bool
     continued: int  # how many times this session has continued as new
     counters: Counters = field(default_factory=Counters)
+    # When the session first started (workflow time). The active-run limit counts from here, so it
+    # must survive continue-as-new: a fresh run must not get a fresh limit.
+    started_at: datetime | None = None
 
 
 @dataclass
@@ -54,7 +58,7 @@ class SessionInput:
 
 @dataclass
 class SessionResult:
-    status: str  # "finished", "step_cap", "stopped", "expired" or "rejected"
+    status: str  # "finished", "step_cap", "stopped", "expired", "rejected" or "timed_out"
     steps: int
     history: list[dict] = field(default_factory=list)
     continued: int = 0

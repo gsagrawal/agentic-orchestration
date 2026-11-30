@@ -478,3 +478,20 @@ async def test_a_start_that_succeeded_on_the_server_but_failed_for_the_client_st
 async def _ids(env, tenant):
     async for w in env.client.list_workflows(f'TenantId = "{tenant}"'):
         yield w.id
+
+
+async def test_the_hard_backstop_ends_a_session_that_nothing_is_running(env):
+    """No worker runs, so the workflow cannot enforce its own limit. Temporal's execution timeout, set
+    a little longer than the limit (here 5 s + 1 s), still ends it, and the status says so."""
+    queue, tenant = uniq("q"), uniq("acme")
+    engine = TemporalEngine(env.client, queue, request_timeout_s=0.5, backstop_margin_s=1.0)
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(SessionManager(engine, Quotas(default_max_active=5)))), base_url="http://api")
+    headers = {"X-Tenant": tenant, "X-User": "u1"}
+    r = await api.post("/sessions", json={"agent_id": "runaway", "message": "x"}, headers=headers)  # limit 5 s
+    sid = r.json()["session_id"]
+
+    async def ended():
+        return (await api.get(f"/sessions/{sid}", headers=headers)).json()["status"] != "running"
+
+    await wait_until(ended, timeout=30)
+    assert (await api.get(f"/sessions/{sid}", headers=headers)).json()["status"] == "timed_out"

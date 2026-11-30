@@ -33,10 +33,12 @@ class AgentVersion:
     loop: bool = False
     # Timers (defaults are ASSUMPTIONS, chosen so a multi-day human wait works; not tuned):
     # - wait_expiry_s: how long one wait for a human may last before the session expires.
-    # - active_limit_s: the active-run limit. How an engine enforces it is its own business; Temporal
-    #   uses the workflow execution timeout, which counts from the start of the session, waiting
-    #   included, so it is really a lifetime limit. A session with several waits can still hit it.
-    # A wait can only expire if the lifetime limit is longer than it, so that is enforced below.
+    # - active_limit_s: the active-run limit. The session counts it from its start, waiting included
+    #   (so it is a lifetime limit: a session with several waits can reach it), checks it at each
+    #   step boundary, and caps every wait at the time left. A session that reaches it ends as
+    #   timed out and still cleans up. An engine may add a longer hard backstop of its own.
+    # A wait longer than the whole session could never expire (the limit would always come first),
+    # so the pair is refused below.
     wait_expiry_s: float = 3 * 24 * 3600.0
     active_limit_s: float = 7 * 24 * 3600.0
 

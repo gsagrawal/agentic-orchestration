@@ -13,7 +13,7 @@ from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.scripted_model import ScriptedModel
 from agent_scheduler_temporal.session_manager import Quotas, SessionManager
-from agent_scheduler_temporal.temporal_engine import TemporalEngine
+from agent_scheduler_temporal.temporal_engine import BACKSTOP_MARGIN_S, TemporalEngine
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
@@ -94,7 +94,7 @@ class System:
         agent = load_agent(agent_name, version, self.agents_path)
         await self.env.client.start_workflow(
             AgentSession.run, SessionInput(sid, self.tenant, agent, "go"), id=sid, task_queue=self.task_queue,
-            execution_timeout=timedelta(seconds=agent.active_limit_s),
+            execution_timeout=timedelta(seconds=agent.active_limit_s + BACKSTOP_MARGIN_S),  # as the engine sets it
         )
         return sid
 
