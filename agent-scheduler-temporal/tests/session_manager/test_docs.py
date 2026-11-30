@@ -2,7 +2,6 @@
 import json
 
 from scripts.export_openapi import OUTPUT, openapi_text
-from session_manager.handler.routes import create_app
 
 DOCS = OUTPUT.parent
 
