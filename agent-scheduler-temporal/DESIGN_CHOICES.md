@@ -275,3 +275,15 @@ Running list. Each entry: what I chose, what I rejected.
 72. **"Ends by crash" means a workflow that fails** (its model asks for an action that does not
     exist), reported as `failed`. A worker crash does not end a session, it resumes elsewhere (that is
     what the crash tests show). The slot test covers finish, stop, expiry and failure.
+73. **An ambiguous start failure leaves everything in place and tells the client.** The Temporal adapter
+    raises `StartOutcomeUnknown(session_id)` for errors after which the server may have applied the
+    request (deadline exceeded, unavailable, cancelled, unknown, internal, aborted, or a timeout), and a
+    plain error for definite refusals (invalid argument, permission denied). The API answers `202` with
+    the session id and `status: unknown`; `GET /sessions/{id}` then says `running` or `404`. Because
+    quota and ownership are on the workflow (68), a session that did start counts and is reachable with
+    no record to repair. A failure after the server accepted the start (the wait for visibility) cannot
+    make `start` fail. Cancellation of the request (a client that gives up) is not swallowed: it
+    propagates, the lock is released, and the session stays. Rejected: deleting or rolling back on any
+    error (it removes the record of a session that exists); retrying the start inside the manager
+    (without an idempotency key it could start two). Tested for a lost response, a timeout and a
+    cancelled request against the real server, and for the error classification with a stub client.

@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from agent_scheduler_temporal.api import create_app
-from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
+from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, StartOutcomeUnknown
 from agent_scheduler_temporal.session_manager import Quotas, SessionManager
 
 
@@ -161,3 +161,19 @@ async def test_a_session_the_engine_no_longer_knows_is_simply_unknown(api, engin
     sid = (await start(api)).json()["session_id"]
     del engine.sessions[sid]  # the manager keeps no record, so there is nothing left to disagree
     assert (await api.get(f"/sessions/{sid}", headers=H())).status_code == 404
+
+
+async def test_an_unknown_start_outcome_is_202_with_the_session_id_and_the_session_is_reachable(api, engine):
+    real_start = engine.start
+
+    async def lost_response(session_id, *args):
+        await real_start(session_id, *args)  # the session is started ...
+        raise StartOutcomeUnknown(session_id)  # ... but the caller is told it could not tell
+
+    engine.start = lost_response
+    r = await start(api)
+    assert r.status_code == 202
+    sid = r.json()["session_id"]
+    assert r.json()["status"] == "unknown"
+    assert (await api.get(f"/sessions/{sid}", headers=H())).json()["status"] == "running"
+    assert (await start(api)).status_code == 202 and (await start(api)).status_code == 429  # it counted

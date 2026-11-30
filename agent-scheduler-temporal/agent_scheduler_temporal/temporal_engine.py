@@ -18,7 +18,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from agent_scheduler_temporal.engine import (
-    EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, check_identifier,
+    EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, StartOutcomeUnknown, check_identifier,
 )
 from agent_scheduler_temporal.agent import AgentVersion
 from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput
@@ -69,6 +69,12 @@ TEMPORAL_STATUS = {
 }
 
 
+# RPC errors after which a request may or may not have been applied by the server.
+AMBIGUOUS_STATUSES = {
+    RPCStatusCode.DEADLINE_EXCEEDED, RPCStatusCode.UNAVAILABLE, RPCStatusCode.CANCELLED,
+    RPCStatusCode.UNKNOWN, RPCStatusCode.INTERNAL, RPCStatusCode.ABORTED,
+}
+
 # Visibility (the store that count_workflows reads) is updated a moment after a workflow starts or ends.
 # start() waits up to this long for the new session to show up, so the next quota check sees it.
 VISIBILITY_WAIT_S = 5.0
@@ -87,19 +93,30 @@ class TemporalEngine:
     async def start(self, session_id: str, tenant: str, user: str, agent: AgentVersion, message: str) -> None:
         check_identifier(tenant, "tenant")
         check_identifier(user, "user")
-        await self._client.start_workflow(
-            AgentSession.run,
-            SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps),
-            id=session_id,
-            task_queue=self._task_queue,
-            search_attributes=TypedSearchAttributes([
-                SearchAttributePair(TENANT_ID, tenant),
-                SearchAttributePair(STARTED_BY, user),
-            ]),
-            # The active-run limit is Temporal's workflow execution timeout (see models.AgentVersion).
-            execution_timeout=timedelta(seconds=agent.active_limit_s),
-        )
-        await self._wait_until_visible(session_id)
+        try:
+            await self._client.start_workflow(
+                AgentSession.run,
+                SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps),
+                id=session_id,
+                task_queue=self._task_queue,
+                search_attributes=TypedSearchAttributes([
+                    SearchAttributePair(TENANT_ID, tenant),
+                    SearchAttributePair(STARTED_BY, user),
+                ]),
+                # The active-run limit is Temporal's workflow execution timeout (see models.AgentVersion).
+                execution_timeout=timedelta(seconds=agent.active_limit_s),
+            )
+        except RPCError as e:
+            if e.status in AMBIGUOUS_STATUSES:  # the request may have reached the server before it failed
+                raise StartOutcomeUnknown(session_id) from e
+            raise  # a definite refusal (bad argument, no permission): nothing was started
+        except asyncio.TimeoutError as e:
+            raise StartOutcomeUnknown(session_id) from e
+        # From here on the session exists. Nothing below may make start() look like it failed.
+        try:
+            await self._wait_until_visible(session_id)
+        except (RPCError, asyncio.TimeoutError):
+            pass  # visibility is only for the quota count; it will catch up
 
     async def _wait_until_visible(self, session_id: str) -> None:
         """Read-your-writes for the quota: return once a count by workflow id finds the new session.

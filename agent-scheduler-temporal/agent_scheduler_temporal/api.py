@@ -4,11 +4,12 @@ Ingress and auth are FAKED: the caller's tenant and user arrive in the X-Tenant 
 headers, and are trusted. A real ingress would set them after authenticating.
 """
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from agent_scheduler_temporal.agent_store import UnknownAgent
 from agent_scheduler_temporal.engine import (
-    IDENTIFIER_PATTERN, EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus,
+    IDENTIFIER_PATTERN, EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, StartOutcomeUnknown,
 )
 from agent_scheduler_temporal.session_manager import NotResponder, QuotaExceeded, SessionManager, UnknownSession
 
@@ -54,6 +55,13 @@ def create_app(manager: SessionManager) -> FastAPI:
             raise HTTPException(status_code=429, detail=str(e))
         except UnknownAgent:
             raise HTTPException(status_code=404, detail="unknown agent or version")
+        except StartOutcomeUnknown as e:
+            # The session may exist. Say so and give its id: GET /sessions/{id} answers 404 if it never
+            # started. Nothing is cleaned up on our side, because nothing is kept on our side.
+            return JSONResponse(status_code=202, content={
+                "session_id": e.session_id, "status": "unknown",
+                "detail": "could not tell whether the session started; GET /sessions/{id} to check (404: it did not)",
+            })
         return {"session_id": session_id}
 
     # Error mapping: unknown/other tenant -> 404, wrong user -> 403, ended -> 410, wrong step -> 409,

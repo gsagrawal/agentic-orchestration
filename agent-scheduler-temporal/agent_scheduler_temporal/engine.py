@@ -63,7 +63,12 @@ def check_identifier(value: str, what: str) -> str:
 
 
 class StartOutcomeUnknown(Exception):
-    """start() could not tell whether the session was started; it may exist."""
+    """start() could not tell whether the session was started; it may exist. Carries its id, so the
+    caller can look it up (a session that is not found afterwards did not start)."""
+
+    def __init__(self, session_id: str):
+        super().__init__(f"could not tell whether session {session_id} was started")
+        self.session_id = session_id
 
 
 class EngineUnavailable(Exception):

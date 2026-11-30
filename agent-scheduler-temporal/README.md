@@ -78,12 +78,15 @@ Ingress and auth are faked: every call carries `X-Tenant` and `X-User` headers, 
 
 | Call | What it does | Errors |
 |------|--------------|--------|
-| `POST /sessions` `{agent_id, version, message}` | admit and start a session (quota checked first); `201 {session_id}` | 429 over quota, 404 unknown agent |
+| `POST /sessions` `{agent_id, version, message}` | admit and start a session (quota checked first); `201 {session_id}`, or `202 {session_id, status: "unknown"}` if it could not be told whether the session started (see below) | 429 over quota, 404 unknown agent, 422 bad tenant or user id |
 | `GET /sessions/{id}` | `{session_id, status, counters}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap`; counters are `model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_calls_by_tool`, or `null` if no worker can answer in time | 404 not this tenant's |
 | `POST /sessions/{id}/replies` `{step, text}` | answer the question the session is waiting on | 404, 403 not the starting user, 409 not the open step, 410 ended, 503 no answer |
 | `POST /sessions/{id}/rejections` `{step, reason}` | say no to that question; the session ends as `rejected` | as replies |
 | `POST /sessions/{id}/messages` `{message_id, text}` | queue a message, shown to the model at the next step boundary; a repeated id is dropped | 404, 403, 410 |
 | `POST /sessions/{id}/stop` | stop at the next step boundary | 404, 403, 410 |
+
+A `202` on start means the session may exist: `GET /sessions/{id}` says `running` (it does, and it counts
+against the quota) or `404` (it never started). The manager keeps nothing to clean up either way.
 
 `step_cap` is a seventh ending beyond the six asked for: a session stopped by its step cap is
 neither finished nor failed. `timed_out` means the active-run (lifetime) limit passed, and `failed`
@@ -171,6 +174,9 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   them up per tenant or day.
 - Each tool call holds a thread for its whole duration (Python's default pool, a few per core), which
   caps concurrent tool calls per worker. Not tuned or measured.
+- **No idempotency key on `POST /sessions`.** After a `202` (outcome unknown) a client that simply
+  posts again could start a second session. It should `GET` the id first. Deriving the workflow id
+  from a client-supplied key would make a retry safe; not built.
 - There is no list endpoint: a caller needs the session id (`GET /sessions/{id}` gives one session's status).
 - **The quota is counted, not transacted.** The count comes from Temporal's visibility store, which
   is updated a moment after a session starts or ends. Within one manager process admission is safe

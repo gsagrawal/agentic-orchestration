@@ -9,6 +9,7 @@ from temporalio.worker import Worker
 from agent_scheduler_temporal.activities import Activities
 from agent_scheduler_temporal.api import create_app
 from agent_scheduler_temporal.sandbox import FakeSandboxController
+from agent_scheduler_temporal.engine import StartOutcomeUnknown
 from agent_scheduler_temporal.session_manager import Quotas, SessionManager
 from agent_scheduler_temporal.temporal_engine import TemporalEngine
 from agent_scheduler_temporal.tool_service import ToolService
@@ -416,3 +417,64 @@ async def test_counters_are_null_when_no_worker_can_answer_but_the_status_still_
     r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": s.tenant, "X-User": "u1"})
     assert r.status_code == 200
     assert r.json() == {"session_id": sid, "status": "running", "counters": None}
+
+
+# ---------------------------------------------------------------- start fails ambiguously
+
+class StartsThenFails:
+    """The engine under test, wrapped so that the server starts the session but the caller sees a failure:
+    the response was lost (`error`), or the request was cancelled while waiting for it (`stall`)."""
+
+    def __init__(self, real, how: str):
+        self._real, self._how = real, how
+
+    async def start(self, session_id, tenant, user, agent, message):
+        await self._real.start(session_id, tenant, user, agent, message)  # it really started on the server
+        if self._how == "unknown":
+            raise StartOutcomeUnknown(session_id)
+        if self._how == "timeout":
+            raise asyncio.TimeoutError()
+        await asyncio.sleep(30)  # "stall": the caller gives up and cancels before this ends
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize("how", ["unknown", "timeout", "cancelled"])
+async def test_a_start_that_succeeded_on_the_server_but_failed_for_the_client_still_counts_and_is_reachable(env, tmp_path, how):
+    queue, tenant = uniq("q"), uniq("acme")
+    engine = TemporalEngine(env.client, queue, request_timeout_s=0.5)  # no worker runs: counters time out fast
+    manager = SessionManager(StartsThenFails(engine, "stall" if how == "cancelled" else how), Quotas(default_max_active=1))
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://api")
+    headers = {"X-Tenant": tenant, "X-User": "u1"}
+    body = {"agent_id": "asker", "message": "x"}
+
+    session_id = None
+    if how == "unknown":
+        r = await api.post("/sessions", json=body, headers=headers)
+        assert r.status_code == 202  # accepted, outcome unknown: not an error the client must retry blindly
+        assert r.json()["status"] == "unknown"
+        session_id = r.json()["session_id"]
+    elif how == "timeout":
+        with pytest.raises(asyncio.TimeoutError):  # an unclassified failure: the API has no session id to give
+            await api.post("/sessions", json=body, headers=headers)
+    else:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(api.post("/sessions", json=body, headers=headers), timeout=1.0)
+
+    # The session exists on the server whatever the client saw, so it counts against the quota ...
+    assert await engine.count_running(tenant) == 1
+    assert (await api.post("/sessions", json=body, headers=headers)).status_code == 429  # the slot is taken
+    # ... and it is reachable: ownership is on the workflow, so the manager can find it.
+    found = [wid async for wid in _ids(env, tenant)]
+    assert len(found) >= 1
+    if session_id is None:
+        session_id = found[0]
+    r = await api.get(f"/sessions/{session_id}", headers=headers)
+    assert r.status_code == 200 and r.json()["status"] == "running"
+    assert (await api.post(f"/sessions/{session_id}/stop", headers=headers)).status_code == 202
+
+
+async def _ids(env, tenant):
+    async for w in env.client.list_workflows(f'TenantId = "{tenant}"'):
+        yield w.id
