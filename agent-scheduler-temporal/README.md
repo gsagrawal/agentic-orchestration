@@ -210,8 +210,17 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   `server.py` and the test fixtures register them (idempotent). A real cluster needs an operator to
   do it once, and a visibility store that supports custom search attributes. The time-skipping test
   server does not, so the manager and API tests run on the dev server, in real time.
-- Retention, history size limits and workflow versioning (changing workflow code under running
-  sessions) are not addressed.
+- **Workflow versioning is not handled.** Temporal rebuilds a running session by replaying its recorded
+  history through the *current* workflow code, so changing that code (adding a step, a timer, a new
+  check) can make replay take a different path from the history and fail with a non-determinism
+  error, which stalls every session that started before the change. This PoC changes the workflow
+  code freely and assumes no session outlives a deploy: there is no `workflow.patched` branching, no
+  versioned workflow type, and no worker versioning, and nothing tests that code still replays
+  histories recorded by an older version (the replay test only replays a history recorded by the same
+  code). A real deployment needs a policy, for example patching, or routing old sessions to workers
+  that still run the old code. The agent version pinned in each session's input is a different
+  thing: it pins the agent definition, not the workflow code.
+- Retention and history size limits are not addressed.
 
 ## Caveat: SQLite and a single-node dev server
 
