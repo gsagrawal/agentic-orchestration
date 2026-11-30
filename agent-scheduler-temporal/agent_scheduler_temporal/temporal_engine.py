@@ -3,6 +3,7 @@
 Session id = workflow id. The manager is a Temporal *client*: it starts workflows and signals,
 queries and describes them. It never runs workflow code (that is the worker, worker.py).
 """
+import dataclasses
 from datetime import timedelta
 
 from temporalio.client import Client, WorkflowExecutionStatus
@@ -75,6 +76,17 @@ class TemporalEngine:
             )
         except RPCError as e:
             raise EngineUnavailable(f"session {session_id} did not answer: {e.message}") from e
+
+    async def counters(self, session_id: str) -> dict | None:
+        # A query is answered by a worker, by replay if the workflow has already ended. With no worker
+        # it would wait, so it is bounded; None means "cannot answer now", not "zero".
+        try:
+            result = await self._client.get_workflow_handle_for(AgentSession.run, session_id).query(
+                AgentSession.counters, rpc_timeout=self._query_timeout
+            )
+        except RPCError:
+            return None
+        return dataclasses.asdict(result)
 
     async def reply(self, session_id: str, step: int, text: str) -> None:
         await self._client.get_workflow_handle(session_id).signal(AgentSession.reply, ReplySignal(step, text))

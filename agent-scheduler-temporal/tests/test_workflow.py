@@ -138,3 +138,26 @@ async def test_a_tool_the_service_has_no_metadata_for_fails_the_session_instead_
     broken = AgentVersion("a", 1, [ghost], ["read"], 5, [tool("ghost"), {"do": "finish"}])
     with pytest.raises(WorkflowFailureError):
         await run_session(broken)
+
+
+async def test_counters_count_logical_model_and_tool_calls(run_session):
+    script = [tool("lookup"), tool("run_code"), tool("send_email", to="x"), {"do": "finish"}]
+    _, result, _ = await run_session(agent(script, grants=("read", "code")))  # send_email is not granted
+    c = result.counters
+    assert c.model_calls == 4  # three actions and the finish
+    assert c.tool_calls == 2  # lookup and run_code ran; the denied call did not
+    assert c.tool_denied == 1
+    assert c.tool_outcome_unknown == 0
+    assert c.tool_calls_by_tool == {"lookup": 1, "run_code": 1}
+
+
+async def test_counters_can_be_queried_while_the_session_runs(env, tmp_path):
+    from tests.helpers import System, wait_until
+
+    async with System(env, tmp_path, "q-cnt-a") as s:
+        sid = await s.start("asker")  # ask_human, then lookup, then finish
+        await wait_until(lambda: s._is(sid, 0))
+        live = await s.handle(sid).query(AgentSession.counters)
+        assert (live.model_calls, live.tool_calls) == (1, 0)  # only the question so far
+        await s.post(sid, "replies", {"step": 0, "text": "yes"})
+        assert (await s.handle(sid).result()).counters.tool_calls == 1

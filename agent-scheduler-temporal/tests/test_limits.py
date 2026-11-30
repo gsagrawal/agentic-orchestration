@@ -132,6 +132,7 @@ async def test_continue_as_new_carries_history_and_keeps_each_step_exactly_once(
         assert [m["step"] for m in result.history if m["role"] == "tool"] == list(range(8))  # history carried whole
         assert [s_.step for s_ in s.model.seen] == list(range(9))  # no step asked of the model twice
         assert [s.tools.ledger.count(f"can-1:{i}") for i in range(8)] == [1] * 8
+        assert (result.counters.model_calls, result.counters.tool_calls) == (9, 8)  # carried across both hops
 
 
 async def test_continue_as_new_keeps_the_sandbox_and_the_message_dedupe(env, tmp_path):

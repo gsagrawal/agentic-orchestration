@@ -11,6 +11,9 @@ Contract notes, so another implementation behaves the same way:
   the session is accepted, and it raises if it cannot be.
 - status() never raises for an unknown session; it returns NOT_FOUND. For a session that ended it
   says how it ended.
+- counters() returns the session's call counters as a plain dict (keys: model_calls, tool_calls,
+  tool_denied, tool_outcome_unknown, tool_calls_by_tool: {tool name: count}), or None if the session
+  cannot answer right now. It never raises for that: a status page must not fail because of it.
 - open_step() asks the running session which step is waiting for a human (None: none). It must not
   wait forever: if the session cannot answer in time it raises EngineUnavailable.
 - reply / reject / message / stop are delivered at-least-once and may arrive late or twice. The
@@ -47,6 +50,8 @@ class SessionEngine(Protocol):
     async def status(self, session_id: str) -> SessionStatus: ...
 
     async def open_step(self, session_id: str) -> int | None: ...
+
+    async def counters(self, session_id: str) -> dict | None: ...
 
     async def reply(self, session_id: str, step: int, text: str) -> None: ...
 

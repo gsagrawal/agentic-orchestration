@@ -77,7 +77,7 @@ Ingress and auth are faked: every call carries `X-Tenant` and `X-User` headers, 
 | Call | What it does | Errors |
 |------|--------------|--------|
 | `POST /sessions` `{agent_id, version, message}` | admit and start a session (quota checked first); `201 {session_id}` | 429 over quota, 404 unknown agent |
-| `GET /sessions/{id}` | `{session_id, status}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap` | 404 not this tenant's |
+| `GET /sessions/{id}` | `{session_id, status, counters}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap`; counters are `model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_calls_by_tool`, or `null` if no worker can answer in time | 404 not this tenant's |
 | `POST /sessions/{id}/replies` `{step, text}` | answer the question the session is waiting on | 404, 403 not the starting user, 409 not the open step, 410 ended, 503 no answer |
 | `POST /sessions/{id}/rejections` `{step, reason}` | say no to that question; the session ends as `rejected` | as replies |
 | `POST /sessions/{id}/messages` `{message_id, text}` | queue a message, shown to the model at the next step boundary; a repeated id is dropped | 404, 403, 410 |
@@ -85,7 +85,8 @@ Ingress and auth are faked: every call carries `X-Tenant` and `X-User` headers, 
 
 `step_cap` is a seventh ending beyond the six asked for: a session stopped by its step cap is
 neither finished nor failed. `timed_out` means the active-run (lifetime) limit passed, and `failed`
-also covers a session an operator terminated. Any user of the session's tenant may read its status;
+also covers a session an operator terminated. Counters count logical calls: a tool call retried on
+another worker is one call. They do not count retries, tokens or cost. Any user of the session's tenant may read its status;
 only the user who started it may reply, reject, message or stop (an assumption, see DESIGN_CHOICES).
 
 ## Layout (one module per component)
@@ -163,7 +164,9 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   A true "active time only" limit (not counting waits) is not built.
 - No real agent-crud-service, ingress/auth, sandbox, model, secret-manager or network proxy.
   No cancel of a human wait other than stop or reject, no per-tenant worker pools.
-- No metrics, tracing or audit store. Usage and cost totals are not tracked.
+- No metrics, tracing or audit store. Per-session model and tool call counters exist (workflow state,
+  read through the status endpoint), but no tokens, cost, retries or sandbox time, and nothing rolls
+  them up per tenant or day.
 - Each tool call holds a thread for its whole duration (Python's default pool, a few per core), which
   caps concurrent tool calls per worker. Not tuned or measured.
 - The reply/message/stop API takes a session id the caller already knows; there is no status or list endpoint.

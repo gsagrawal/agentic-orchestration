@@ -35,6 +35,9 @@ class InMemoryEngine:
     async def reply(self, session_id, step, text):
         self.sessions[session_id]["log"].append(("reply", step, text))
 
+    async def counters(self, session_id):
+        return self.sessions[session_id].get("counters")
+
     async def reject(self, session_id, step, reason):
         self.sessions[session_id]["log"].append(("reject", step, reason))
 
@@ -138,7 +141,9 @@ async def test_status_endpoint_reports_what_the_engine_says_to_the_sessions_tena
     def get(**who):
         return api.get(f"/sessions/{sid}", headers=H(**who))
 
-    assert (await get(user="alice")).json() == {"session_id": sid, "status": "running"}
+    assert (await get(user="alice")).json() == {"session_id": sid, "status": "running", "counters": None}
+    engine.sessions[sid]["counters"] = {"model_calls": 2, "tool_calls": 1}
+    assert (await get(user="alice")).json()["counters"] == {"model_calls": 2, "tool_calls": 1}
     for status in (SessionStatus.REJECTED, SessionStatus.TIMED_OUT, SessionStatus.FAILED):
         engine.sessions[sid]["status"] = status
         assert (await get(user="bob")).json()["status"] == status.value  # any user of the tenant may look

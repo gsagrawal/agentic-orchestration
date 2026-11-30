@@ -59,6 +59,8 @@ async def test_idempotent_tool_gives_exactly_one_effect_whenever_the_worker_dies
     assert tools.ledger.count(key) == 1
     assert tools.ledger.duplicates() == []
     assert max(a for a, _ in tools.attempts(key)) >= 2  # it really was retried
+    # Counters count logical calls, not attempts: the retried call is still one tool call.
+    assert (result.counters.model_calls, result.counters.tool_calls, result.counters.tool_outcome_unknown) == (3, 2, 0)
 
 
 @pytest.mark.parametrize("point", NON_IDEMPOTENT)
@@ -70,6 +72,8 @@ async def test_non_idempotent_tool_is_never_run_twice(dev_env, workers, point):
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == status
     assert tools.ledger.count(f"{handle.id}:0") == effects
     assert tools.ledger.duplicates() == []
+    assert (result.counters.model_calls, result.counters.tool_calls) == (3, 2)
+    assert result.counters.tool_outcome_unknown == (1 if status == "outcome_unknown" else 0)
     if status == "outcome_unknown":
         # The model's next input carries the "outcome unknown" result for step 0.
         step1 = [r for r in await model_inputs(handle) if r["step"] == 1][0]

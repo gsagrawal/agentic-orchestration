@@ -96,14 +96,18 @@ class SessionManager:
                 with txn(self._db) as c:
                     c.execute("UPDATE sessions SET active = 0 WHERE session_id = ?", (session_id,))
 
-    async def status(self, tenant: str, session_id: str) -> SessionStatus:
-        """Any user of the session's tenant may look at it (ASSUMPTION); another tenant's session does
-        not exist as far as the caller can tell."""
+    async def status(self, tenant: str, session_id: str) -> tuple[SessionStatus, dict | None]:
+        """Status and call counters (None when the session cannot answer right now). Any user of the
+        session's tenant may look at it (ASSUMPTION); another tenant's session does not exist as far as
+        the caller can tell."""
         with txn(self._db) as c:
             row = c.execute("SELECT tenant FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if row is None or row[0] != tenant:
             raise UnknownSession(session_id)
-        return await self._engine.status(session_id)
+        status = await self._engine.status(session_id)
+        if status == SessionStatus.NOT_FOUND:
+            return status, None
+        return status, await self._engine.counters(session_id)
 
     # ---- interaction with a running session ----
 

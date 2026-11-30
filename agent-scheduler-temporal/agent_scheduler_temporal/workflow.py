@@ -18,8 +18,8 @@ from temporalio.exceptions import ApplicationError
 with workflow.unsafe.imports_passed_through():
     from agent_scheduler_temporal.activities import Activities
     from agent_scheduler_temporal.models import (
-        HEARTBEAT_TIMEOUT_S, HumanRequest, MessageSignal, ModelRequest, RejectSignal, ReplySignal, SessionInput,
-        SessionResult, SessionState, ToolCall,
+        HEARTBEAT_TIMEOUT_S, Counters, HumanRequest, MessageSignal, ModelRequest, RejectSignal, ReplySignal,
+        SessionInput, SessionResult, SessionState, ToolCall,
     )
 
 # Retries are unbounded by design (tool calls are at-least-once); only the backoff is capped.
@@ -41,6 +41,7 @@ class AgentSession:
         self._rejections: dict[int, str] = {}  # step -> the reason, if a human rejected it first
         self._open_step: int | None = None  # the step currently waiting for a human
         self._stop_requested = False
+        self._counters = inp.carry.counters if inp.carry else Counters()
 
     # ---- signals: handlers only record; the loop acts on them at the boundary ----
 
@@ -70,6 +71,10 @@ class AgentSession:
     @workflow.query
     def open_step(self) -> int | None:
         return self._open_step
+
+    @workflow.query
+    def counters(self) -> Counters:
+        return self._counters
 
     # ---- the loop ----
 
@@ -104,7 +109,7 @@ class AgentSession:
                     workflow.continue_as_new(SessionInput(
                         inp.session_id, inp.tenant, agent, inp.message,
                         SessionState(history, step, sorted(self._seen_message_ids), sandbox_created_before,
-                                     sandbox_used, carry.continued + 1),
+                                     sandbox_used, carry.continued + 1, self._counters),
                         continue_after_steps=inp.continue_after_steps,
                     ))
                 action = await workflow.execute_activity_method(
@@ -113,6 +118,7 @@ class AgentSession:
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
                 )
+                self._counters.model_calls += 1
                 history.append({"role": "assistant", "step": step, "action": action})
                 if action["do"] == "finish":
                     break
@@ -135,6 +141,7 @@ class AgentSession:
                 spec = specs.get(action["tool"])
                 if spec is None or spec.grant not in agent.grants:
                     # Grant check is data-driven and needs no activity: the agent version is input.
+                    self._counters.tool_denied += 1
                     history.append({"role": "tool", "step": step, "tool": action["tool"], "status": "denied"})
                 else:
                     if spec.type == "code":
@@ -153,6 +160,11 @@ class AgentSession:
                         heartbeat_timeout=timedelta(seconds=HEARTBEAT_TIMEOUT_S),
                         retry_policy=RETRY,
                     )
+                    self._counters.tool_calls += 1
+                    by_tool = self._counters.tool_calls_by_tool
+                    by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
+                    if result["status"] == "outcome_unknown":
+                        self._counters.tool_outcome_unknown += 1
                     history.append({"role": "tool", "step": step, "tool": spec.name, **result})
                 step += 1
         finally:
@@ -161,7 +173,7 @@ class AgentSession:
                     Activities.stop_sandbox, inp.session_id,
                     start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
                 )
-        return SessionResult(status=status, steps=step, history=history, continued=carry.continued)
+        return SessionResult(status=status, steps=step, history=history, continued=carry.continued, counters=self._counters)
 
     async def _ask_human(
         self, session_id: str, step: int, question: str, wait_expiry_s: float, history: list[dict]

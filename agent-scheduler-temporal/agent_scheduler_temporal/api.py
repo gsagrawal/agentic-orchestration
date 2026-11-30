@@ -71,12 +71,12 @@ def create_app(manager: SessionManager) -> FastAPI:
     @app.get("/sessions/{session_id}")
     async def get_session(session_id: str, x_tenant: str = Header(), x_user: str = Header()):
         try:
-            status = await manager.status(x_tenant, session_id)
+            status, counters = await manager.status(x_tenant, session_id)
         except UnknownSession:
             raise HTTPException(status_code=404, detail="no such session")
         if status == SessionStatus.NOT_FOUND:  # we recorded it but the engine lost it: not a client error
             raise HTTPException(status_code=502, detail="the session engine does not know this session")
-        return {"session_id": session_id, "status": status.value}
+        return {"session_id": session_id, "status": status.value, "counters": counters}
 
     @app.post("/sessions/{session_id}/replies", status_code=202)
     async def post_reply(session_id: str, body: ReplyRequest, x_tenant: str = Header(), x_user: str = Header()):

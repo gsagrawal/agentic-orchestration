@@ -16,6 +16,18 @@ HEARTBEAT_TIMEOUT_S = 3.0
 
 
 @dataclass
+class Counters:
+    """Per-session call counters, kept in the workflow. They count logical calls: a tool call that was
+    retried on another worker is still one call (retries are Temporal's business, not the session's)."""
+
+    model_calls: int = 0  # one per step, including the step where the agent finishes
+    tool_calls: int = 0  # tool calls that were sent to the tool service (not the denied ones)
+    tool_denied: int = 0  # refused by the agent's grants; nothing was sent
+    tool_outcome_unknown: int = 0  # sent, but the answer was "outcome unknown" (also counted in tool_calls)
+    tool_calls_by_tool: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
 class SessionState:
     """Everything the loop needs to carry into the next run after continue-as-new."""
 
@@ -25,6 +37,7 @@ class SessionState:
     sandbox_created_before: bool
     sandbox_used: bool
     continued: int  # how many times this session has continued as new
+    counters: Counters = field(default_factory=Counters)
 
 
 @dataclass
@@ -45,6 +58,7 @@ class SessionResult:
     steps: int
     history: list[dict] = field(default_factory=list)
     continued: int = 0
+    counters: Counters = field(default_factory=Counters)
 
 
 @dataclass

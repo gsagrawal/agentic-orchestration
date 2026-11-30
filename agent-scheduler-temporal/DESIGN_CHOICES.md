@@ -222,3 +222,16 @@ Running list. Each entry: what I chose, what I rejected.
 64. **Any user of the tenant may read a session's status; only the starting user may act on it.**
     ASSUMPTION: reading is low risk inside one tenant. Another tenant's session answers 404, never 403.
     If the manager has a record but the engine lost the session the API says 502 (not the caller's fault).
+65. **Counters live in the workflow and count logical calls.** `model_calls` (one per step), `tool_calls`
+    (sent to the tool service), `tool_denied`, `tool_outcome_unknown`, and `tool_calls_by_tool`. A call
+    retried on another worker is still one call, so the number matches what the model experienced, and
+    the crash tests assert it (a retried tool call counts once). They are carried through
+    continue-as-new, readable by a query while the session runs, and returned in the final result.
+    Rejected: counting attempts inside the tool service (that mixes "what the agent did" with "what
+    Temporal had to redo", and cannot count a denied call, which never reaches the service) and
+    search attributes (a second copy to keep in step).
+66. **The status endpoint reads counters with a bounded query and returns `null` if it times out.** A
+    query is answered by a worker (by replay if the session already ended), so with none running the
+    answer would not come. The status itself comes from the server and is always returned. `null`
+    means "cannot answer now", never zero. Counters of a failed or timed-out session are read the
+    same way and tested for timed out.

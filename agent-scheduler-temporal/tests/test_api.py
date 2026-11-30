@@ -244,6 +244,11 @@ async def status_of(s, sid, tenant="acme", user="u1"):
     return r.json()["status"]
 
 
+async def counters_of(s, sid):
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "acme", "X-User": "u1"})
+    return r.json()["counters"]
+
+
 async def has_ended(s, sid) -> bool:
     return await status_of(s, sid) != "running"
 
@@ -301,3 +306,32 @@ async def test_status_is_for_the_sessions_tenant_only(env, tmp_path):
         assert other.status_code == 404
         missing = await s.api.get("/sessions/nope", headers={"X-Tenant": "acme", "X-User": "alice"})
         assert missing.status_code == 404
+
+
+async def test_status_includes_the_call_counters_while_running_and_after(env, tmp_path):
+    async with System(env, tmp_path, "q-cnt-b") as s:
+        sid = await s.start("asker")  # ask_human, lookup, finish
+        await wait_until(lambda: s._is(sid, 0))
+        running = await counters_of(s, sid)
+        assert (running["model_calls"], running["tool_calls"]) == (1, 0)
+        await s.post(sid, "replies", {"step": 0, "text": "yes"})
+        await s.handle(sid).result()
+        done = await counters_of(s, sid)
+        assert done == {"model_calls": 3, "tool_calls": 1, "tool_denied": 0, "tool_outcome_unknown": 0,
+                        "tool_calls_by_tool": {"lookup": 1}}
+
+
+async def test_counters_are_still_there_for_a_session_that_timed_out(env, tmp_path):
+    async with System(env, tmp_path, "q-cnt-c", tool_delay_s=0.5) as s:
+        sid = await s.start("runaway")  # killed by its lifetime limit
+        await wait_until(lambda: has_ended(s, sid), timeout=60)
+        assert await status_of(s, sid) == "timed_out"
+        assert (await counters_of(s, sid))["model_calls"] >= 2  # it ran for a while first
+
+
+async def test_counters_are_null_when_no_worker_can_answer_but_the_status_still_is(env, tmp_path):
+    s = System(env, tmp_path, "q-cnt-d", query_timeout_s=0.5)  # the worker is never started
+    sid = await s.start("asker")
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "acme", "X-User": "u1"})
+    assert r.status_code == 200
+    assert r.json() == {"session_id": sid, "status": "running", "counters": None}
