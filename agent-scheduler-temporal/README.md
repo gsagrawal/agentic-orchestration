@@ -37,8 +37,9 @@ Temporal has three roles, and this PoC uses each for one component:
 ```
 
 - **The manager and the executor never talk to each other.** The only channel is Temporal. The
-  executor never calls the manager; the manager learns a session ended by asking (`describe`) when
-  it checks a quota or serves a request. They share no database, and the manager has none of its own:
+  executor never calls the manager; the manager learns about sessions by asking Temporal (`describe`
+  for a session's status and owner, the visibility API for a tenant's running count) whenever it needs
+  to. They share no database, and the manager has none of its own:
   who owns a session and how many a tenant has running are kept on the workflows themselves, as
   search attributes (`TenantId`, `StartedBy`), and counted through Temporal's visibility API. The
   manager reads `agents.json`; the worker uses the fake tool, sandbox and notifier files under
@@ -232,8 +233,16 @@ server, the workers and the client all compete; they are not capacity numbers.
 | Crash recovery: `kill -9` at four points (before marker, before effect, after effect, after result), idempotent and non-idempotent; `kill -9` from outside mid-call | `test_crash.py` |
 | "Outcome unknown" appears in the model's input and the call is not repeated; no marker means run | `test_crash.py`, `test_tool_service.py` |
 | Manager and API without Temporal, against an in-memory engine; the manager side imports no executor or Temporal code | `test_manager_without_temporal.py`, `test_boundaries.py` |
-| Humans: reply or reject for the open step, wrong step, duplicate, first of reply and reject wins, after the session ended or expired (410), no worker to answer (503), tenant and responder checks, message during a tool call, stop, agent version pinned for the session | `test_api.py` |
-| Limits: tenant quota isolation; poison script and step cap; waiting expiry; waiting holds no worker; execution timeout; continue-as-new | `test_api.py`, `test_workflow.py`, `test_limits.py` |
+| Fencing, further: a worker frozen after it passed the check and before its effect: exactly one effect, no duplicate (it lands late) | `test_crash.py::test_a_worker_frozen_after_the_fence_check_...` |
+| Graceful stop: SIGTERM mid tool call lets the call finish (one attempt, status ok, clean exit); a call longer than the grace period is cancelled and still not duplicated | `test_crash.py::test_sigterm_...` |
+| Humans: reply or reject through an update, refused at once if not the open step (409), duplicate refused, first of reply and reject wins, ended (410), no worker to answer (503), tenant and responder checks, message during a tool call, stop, agent version pinned | `test_api.py` |
+| Quota: per-tenant isolation, concurrent starts cannot squeeze past it, a slot is freed after finish, stop, expiry and failure, a tenant id that could alter the query is refused (422) | `test_api.py` |
+| Start fails ambiguously (lost response, timeout, cancelled request): the session still counts and is reachable; error classification with a stub client | `test_api.py`, `test_engine_errors.py` |
+| Active-run limit: enforced inside the workflow (sandbox stopped, waits capped, kept across continue-as-new), hard backstop set longer and ends a session nothing runs | `test_limits.py`, `test_api.py` |
+| Timers and caps: poison script and step cap; waiting expiry; waiting holds no worker; a multi-day wait works with the defaults; continue-as-new | `test_workflow.py`, `test_limits.py` |
+| Status endpoint (all endings), counters (logical calls, carried through continue-as-new), status of a session with a large history | `test_api.py`, `test_workflow.py` |
+| Retries: a tool error goes to the model and is not retried; infrastructure errors are retried up to a maximum, then `error` / `outcome unknown` by tool kind | `test_workflow.py` |
+| Manager and API without Temporal, against an in-memory engine; the manager side imports no executor or Temporal code | `test_manager_without_temporal.py`, `test_boundaries.py` |
 | Invariant under chaos: 24 sessions, 4 workers, random SIGKILLs, no duplicate effect | `test_chaos.py` (+ `test_invariants.py` proves the checker can fail) |
 
 ## Measurements
