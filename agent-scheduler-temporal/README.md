@@ -9,8 +9,8 @@ session resumes on another worker, the old worker cannot change anything, and no
 happens twice.
 
 ```
-make test               # unit tests, Temporal test environment with time skipping (~20 s)
-make test-integration   # dev server + real processes: kill -9, zombie, chaos, HTTP server (~3 min)
+make test               # unit tests, Temporal test environment with time skipping (~35 s)
+make test-integration   # dev server + real processes: kill -9, SIGTERM, zombies, chaos, HTTP server (~4 min)
 make demo               # one session run to the end on a worker process
 make bench              # prints the measurements below (several minutes)
 ```
@@ -202,7 +202,7 @@ server, the workers and the client all compete; they are not capacity numbers.
 
 ## Measurements
 
-Produced by `make bench` on the final code (re-run after the review fixes); copied here from that run.
+Produced by `make bench` on the final code (re-run after the gap-closing changes); copied here from that run.
 
 Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev server in-memory, one node.
 
@@ -210,9 +210,9 @@ Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev serve
 
 | workers | sessions/s per run | median |
 |---|---|---|
-| 1 | 24.8, 24.8, 27.0 | 24.8 |
-| 2 | 27.6, 28.2, 27.7 | 27.7 |
-| 4 | 30.5, 26.9, 25.4 | 26.9 |
+| 1 | 26.5, 27.7, 26.5 | 26.5 |
+| 2 | 28.9, 28.7, 31.0 | 28.9 |
+| 4 | 29.0, 29.0, 28.3 | 29.0 |
 
 ### Worker death to resume (20 trials, 2 workers, SIGKILL mid tool call)
 
@@ -220,14 +220,14 @@ Settings: heartbeat interval 1.0 s, heartbeat timeout 3.0 s, sticky queue timeou
 
 | measure | p50 | p95 | min | max |
 |---|---|---|---|---|
-| kill -> next attempt starts (s) | 3.99 | 4.00 | 3.98 | 4.00 |
-| kill -> session finished (s) | 10.07 | 10.09 | 10.06 | 10.10 |
+| kill -> next attempt starts (s) | 3.99 | 4.00 | 3.99 | 4.00 |
+| kill -> session finished (s) | 10.06 | 10.08 | 10.05 | 10.09 |
 
 n = 20 per row; with this n the p95 is set by the two or three slowest trials.
 
 What the numbers do and do not say:
 
-- **Throughput does not grow with workers here** (about 25 sessions/s with one worker, about 27
+- **Throughput does not grow with workers here** (about 26 sessions/s with one worker, about 29
   with two or four). With everything on 4 shared cores, the likely limit is the dev server and the
   client, not the workers; this was not investigated, so treat that as a hypothesis. These numbers
   say nothing about a real cluster.
