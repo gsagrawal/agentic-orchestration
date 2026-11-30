@@ -233,3 +233,71 @@ async def test_the_first_of_reply_and_reject_wins_and_the_other_is_ignored(env, 
         result = await h2.result()
         assert result.status == "rejected"
         assert [m["content"] for m in result.history if m.get("rejected")] == ["no"]
+
+
+# ---------------------------------------------------------------- status endpoint
+
+async def status_of(s, sid, tenant="acme", user="u1"):
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": tenant, "X-User": user})
+    assert r.status_code == 200, r.text
+    assert r.json()["session_id"] == sid
+    return r.json()["status"]
+
+
+async def has_ended(s, sid) -> bool:
+    return await status_of(s, sid) != "running"
+
+
+async def test_status_says_how_each_session_ended(env, tmp_path):
+    async with System(env, tmp_path, "q-stat-a") as s:
+        waiting = await s.start("asker")
+        await wait_until(lambda: s._is(waiting, 0))
+        assert await status_of(s, waiting) == "running"  # waiting for a human is still running
+
+        await s.post(waiting, "replies", {"step": 0, "text": "yes"})
+        await s.handle(waiting).result()
+        assert await status_of(s, waiting) == "finished"
+
+        stopped, rejected = await s.start("asker"), await s.start("asker")
+        for sid in (stopped, rejected):
+            await wait_until(lambda sid=sid: s._is(sid, 0))
+        await s.post(stopped, "stop")
+        await s.post(rejected, "rejections", {"step": 0, "reason": "no"})
+        for sid in (stopped, rejected):
+            await wait_until(lambda sid=sid: has_ended(s, sid))
+        assert await status_of(s, stopped) == "stopped"
+        assert await status_of(s, rejected) == "rejected"
+
+        capped = await s.start("poison")  # loops until its step cap
+        await wait_until(lambda: has_ended(s, capped))
+        assert await status_of(s, capped) == "step_cap"
+
+        failed = await s.start("broken")  # its model asks for an action the workflow does not know
+        await wait_until(lambda: has_ended(s, failed))
+        assert await status_of(s, failed) == "failed"
+
+
+async def test_status_expired(env, tmp_path):
+    async with System(env, tmp_path, "q-stat-b") as s:
+        sid = await s.start("asker")  # waiting timer 1800 s
+        await wait_until(lambda: s._is(sid, 0))
+        await s.skip(1801)
+        await wait_until(lambda: has_ended(s, sid))
+        assert await status_of(s, sid) == "expired"
+
+
+async def test_status_timed_out(env, tmp_path):
+    async with System(env, tmp_path, "q-stat-c", tool_delay_s=0.5) as s:
+        sid = await s.start("runaway")  # busy past its 5 s lifetime limit
+        await wait_until(lambda: has_ended(s, sid), timeout=60)
+        assert await status_of(s, sid) == "timed_out"
+
+
+async def test_status_is_for_the_sessions_tenant_only(env, tmp_path):
+    async with System(env, tmp_path, "q-stat-d") as s:
+        sid = await s.start("asker", tenant="acme", user="alice")
+        assert await status_of(s, sid, tenant="acme", user="bob") == "running"  # another user of the tenant
+        other = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "globex", "X-User": "alice"})
+        assert other.status_code == 404
+        missing = await s.api.get("/sessions/nope", headers={"X-Tenant": "acme", "X-User": "alice"})
+        assert missing.status_code == 404

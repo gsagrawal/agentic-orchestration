@@ -211,3 +211,14 @@ Running list. Each entry: what I chose, what I rejected.
     flight at once. Rejected: reject as a kind of stop (stop is checked at any step boundary and has
     no step; a rejection answers one specific question and is recorded in the history with its
     reason). A reject is not retried or turned into a model-visible message: the session is over.
+62. **`SessionStatus` names how a session ended, and `status()` is the one engine call for it.** It
+    replaces the old running/ended/not-found split. Temporal maps like this: a workflow that returned
+    gets its `SessionResult.status` (finished, step_cap, stopped, expired, rejected); FAILED, TIMED_OUT
+    stay as they are; CANCELED is `stopped`; TERMINATED (an operator) is `failed`. Reading the result of
+    a completed workflow is a history read and needs no worker. Rejected: a second engine method for the
+    detailed status (two calls that must agree).
+63. **`step_cap` is reported as its own status**, a seventh beyond the six asked for. Folding it into
+    `stopped` would hide that the session hit its backstop; into `finished`, that it did not finish.
+64. **Any user of the tenant may read a session's status; only the starting user may act on it.**
+    ASSUMPTION: reading is low risk inside one tenant. Another tenant's session answers 404, never 403.
+    If the manager has a record but the engine lost the session the API says 502 (not the caller's fault).

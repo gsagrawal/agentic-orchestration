@@ -96,6 +96,15 @@ class SessionManager:
                 with txn(self._db) as c:
                     c.execute("UPDATE sessions SET active = 0 WHERE session_id = ?", (session_id,))
 
+    async def status(self, tenant: str, session_id: str) -> SessionStatus:
+        """Any user of the session's tenant may look at it (ASSUMPTION); another tenant's session does
+        not exist as far as the caller can tell."""
+        with txn(self._db) as c:
+            row = c.execute("SELECT tenant FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if row is None or row[0] != tenant:
+            raise UnknownSession(session_id)
+        return await self._engine.status(session_id)
+
     # ---- interaction with a running session ----
 
     async def reply(self, tenant: str, user: str, session_id: str, step: int, text: str) -> None:

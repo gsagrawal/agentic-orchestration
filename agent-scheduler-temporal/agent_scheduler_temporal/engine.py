@@ -9,7 +9,8 @@ Temporal-specific part.
 Contract notes, so another implementation behaves the same way:
 - start() hands over the agent version, which is pinned for the session. It must not return before
   the session is accepted, and it raises if it cannot be.
-- status() never raises for an unknown session; it returns NOT_FOUND.
+- status() never raises for an unknown session; it returns NOT_FOUND. For a session that ended it
+  says how it ended.
 - open_step() asks the running session which step is waiting for a human (None: none). It must not
   wait forever: if the session cannot answer in time it raises EngineUnavailable.
 - reply / reject / message / stop are delivered at-least-once and may arrive late or twice. The
@@ -23,8 +24,16 @@ from agent_scheduler_temporal.agent import AgentVersion
 
 
 class SessionStatus(Enum):
+    """Where a session is, and if it ended, how. Anything other than RUNNING and NOT_FOUND is final."""
+
     RUNNING = "running"  # started and not yet ended (including waiting for a human)
-    ENDED = "ended"  # finished, expired, stopped, timed out, failed
+    FINISHED = "finished"  # the agent said it was done
+    STEP_CAP = "step_cap"  # stopped by its step cap (the backstop against a runaway loop)
+    STOPPED = "stopped"  # someone asked it to stop (or the engine cancelled it)
+    EXPIRED = "expired"  # waited for a human until the waiting timer ran out
+    REJECTED = "rejected"  # a human rejected the question it asked
+    TIMED_OUT = "timed_out"  # passed its active-run (lifetime) limit
+    FAILED = "failed"  # the session itself failed (a bug or bad definition), or was terminated
     NOT_FOUND = "not_found"  # the engine has never heard of it
 
 

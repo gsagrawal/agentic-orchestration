@@ -203,5 +203,42 @@
         }
       ]
     }
+  },
+  "runaway": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 1000000,
+      "wait_expiry_s": 1,
+      "active_limit_s": 5,
+      "loop": true,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        }
+      ]
+    }
+  },
+  "broken": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 5,
+      "script": [
+        {
+          "do": "dance"
+        }
+      ]
+    }
   }
 }

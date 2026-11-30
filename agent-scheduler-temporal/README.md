@@ -70,6 +70,24 @@ the activities, the worker, the executor's data types or `temporalio`. Executor-
 agent definition. Only the manager side is behind the interface: the workflow, activities and
 worker are the Temporal-specific part by design, and would be rewritten for another engine.
 
+## HTTP API
+
+Ingress and auth are faked: every call carries `X-Tenant` and `X-User` headers, which are trusted.
+
+| Call | What it does | Errors |
+|------|--------------|--------|
+| `POST /sessions` `{agent_id, version, message}` | admit and start a session (quota checked first); `201 {session_id}` | 429 over quota, 404 unknown agent |
+| `GET /sessions/{id}` | `{session_id, status}`; status is one of `running`, `finished`, `failed`, `stopped`, `expired`, `rejected`, `timed_out`, `step_cap` | 404 not this tenant's |
+| `POST /sessions/{id}/replies` `{step, text}` | answer the question the session is waiting on | 404, 403 not the starting user, 409 not the open step, 410 ended, 503 no answer |
+| `POST /sessions/{id}/rejections` `{step, reason}` | say no to that question; the session ends as `rejected` | as replies |
+| `POST /sessions/{id}/messages` `{message_id, text}` | queue a message, shown to the model at the next step boundary; a repeated id is dropped | 404, 403, 410 |
+| `POST /sessions/{id}/stop` | stop at the next step boundary | 404, 403, 410 |
+
+`step_cap` is a seventh ending beyond the six asked for: a session stopped by its step cap is
+neither finished nor failed. `timed_out` means the active-run (lifetime) limit passed, and `failed`
+also covers a session an operator terminated. Any user of the session's tenant may read its status;
+only the user who started it may reply, reject, message or stop (an assumption, see DESIGN_CHOICES).
+
 ## Layout (one module per component)
 
 | Module | Component |

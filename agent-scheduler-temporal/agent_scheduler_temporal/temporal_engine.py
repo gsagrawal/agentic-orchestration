@@ -14,6 +14,26 @@ from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectSig
 from agent_scheduler_temporal.workflow import AgentSession
 
 
+# How a workflow that returned normally ended: SessionResult.status (see models.py).
+RESULT_STATUS = {
+    "finished": SessionStatus.FINISHED,
+    "step_cap": SessionStatus.STEP_CAP,
+    "stopped": SessionStatus.STOPPED,
+    "expired": SessionStatus.EXPIRED,
+    "rejected": SessionStatus.REJECTED,
+}
+# Temporal's own end states for a workflow that did not return. TERMINATED (an operator killed it) is
+# reported as failed; CONTINUED_AS_NEW cannot be seen by id (that is the latest run) but is still running.
+TEMPORAL_STATUS = {
+    WorkflowExecutionStatus.RUNNING: SessionStatus.RUNNING,
+    WorkflowExecutionStatus.CONTINUED_AS_NEW: SessionStatus.RUNNING,
+    WorkflowExecutionStatus.FAILED: SessionStatus.FAILED,
+    WorkflowExecutionStatus.TIMED_OUT: SessionStatus.TIMED_OUT,
+    WorkflowExecutionStatus.CANCELED: SessionStatus.STOPPED,
+    WorkflowExecutionStatus.TERMINATED: SessionStatus.FAILED,
+}
+
+
 class TemporalEngine:
     def __init__(
         self, client: Client, task_queue: str = TASK_QUEUE, query_timeout_s: float = 5.0, continue_after_steps: int = 0
@@ -40,7 +60,12 @@ class TemporalEngine:
             if e.status == RPCStatusCode.NOT_FOUND:
                 return SessionStatus.NOT_FOUND
             raise
-        return SessionStatus.RUNNING if desc.status == WorkflowExecutionStatus.RUNNING else SessionStatus.ENDED
+        if desc.status == WorkflowExecutionStatus.COMPLETED:
+            # The workflow returned normally: its result says how it ended. Reading the result of a
+            # completed workflow is a history read; it needs no worker.
+            result = await self._client.get_workflow_handle_for(AgentSession.run, session_id).result()
+            return RESULT_STATUS[result.status]
+        return TEMPORAL_STATUS[desc.status]
 
     async def open_step(self, session_id: str) -> int | None:
         # A query is answered by a worker, so with none running it would wait: bound it.

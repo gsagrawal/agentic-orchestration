@@ -70,7 +70,7 @@ async def test_quota_is_per_tenant_and_a_slot_is_freed_when_the_engine_says_the_
     await start(api)
     assert (await start(api)).status_code == 429
     assert (await start(api, "globex")).status_code == 201  # another tenant is unaffected
-    engine.sessions[first]["status"] = SessionStatus.ENDED
+    engine.sessions[first]["status"] = SessionStatus.FINISHED
     assert (await start(api)).status_code == 201
 
 
@@ -116,7 +116,7 @@ async def test_ended_session_is_gone_and_unreachable_engine_is_503(api, engine):
     engine.sessions[sid]["open_step"] = 0
     engine.unreachable = True
     assert (await api.post(f"/sessions/{sid}/replies", json={"step": 0, "text": "x"}, headers=H())).status_code == 503
-    engine.sessions[sid]["status"] = SessionStatus.ENDED
+    engine.sessions[sid]["status"] = SessionStatus.FINISHED
     assert (await api.post(f"/sessions/{sid}/stop", headers=H())).status_code == 410
     assert (await api.post(f"/sessions/{sid}/rejections", json={"step": 0, "reason": "x"}, headers=H())).status_code == 410
 
@@ -130,3 +130,23 @@ async def test_a_session_the_engine_never_heard_of_does_not_block_the_tenant(api
     conn.close()
     assert (await start(api)).status_code == 201
     assert (await start(api)).status_code == 201  # both slots usable: the ghost was released
+
+
+async def test_status_endpoint_reports_what_the_engine_says_to_the_sessions_tenant(api, engine):
+    sid = (await start(api, user="alice")).json()["session_id"]
+
+    def get(**who):
+        return api.get(f"/sessions/{sid}", headers=H(**who))
+
+    assert (await get(user="alice")).json() == {"session_id": sid, "status": "running"}
+    for status in (SessionStatus.REJECTED, SessionStatus.TIMED_OUT, SessionStatus.FAILED):
+        engine.sessions[sid]["status"] = status
+        assert (await get(user="bob")).json()["status"] == status.value  # any user of the tenant may look
+    assert (await get(tenant="globex")).status_code == 404
+    assert (await api.get("/sessions/unknown", headers=H())).status_code == 404
+
+
+async def test_status_is_502_when_the_engine_lost_a_session_the_manager_recorded(api, engine):
+    sid = (await start(api)).json()["session_id"]
+    del engine.sessions[sid]  # the engine no longer knows it
+    assert (await api.get(f"/sessions/{sid}", headers=H())).status_code == 502

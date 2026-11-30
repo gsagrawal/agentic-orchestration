@@ -7,6 +7,7 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from agent_scheduler_temporal.agent_store import UnknownAgent
+from agent_scheduler_temporal.engine import SessionStatus
 from agent_scheduler_temporal.session_manager import (
     NotOpenStep, NotResponder, QuotaExceeded, SessionClosed, SessionManager, Unavailable, UnknownSession,
 )
@@ -66,6 +67,16 @@ def create_app(manager: SessionManager) -> FastAPI:
         except Unavailable as e:
             raise HTTPException(status_code=503, detail=str(e))
         return {"accepted": True}
+
+    @app.get("/sessions/{session_id}")
+    async def get_session(session_id: str, x_tenant: str = Header(), x_user: str = Header()):
+        try:
+            status = await manager.status(x_tenant, session_id)
+        except UnknownSession:
+            raise HTTPException(status_code=404, detail="no such session")
+        if status == SessionStatus.NOT_FOUND:  # we recorded it but the engine lost it: not a client error
+            raise HTTPException(status_code=502, detail="the session engine does not know this session")
+        return {"session_id": session_id, "status": status.value}
 
     @app.post("/sessions/{session_id}/replies", status_code=202)
     async def post_reply(session_id: str, body: ReplyRequest, x_tenant: str = Header(), x_user: str = Header()):
