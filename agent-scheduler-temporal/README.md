@@ -332,7 +332,7 @@ compete for the same CPU. They are not capacity numbers.
 
 ## Measurements
 
-Produced by `make bench` on the final code (re-run after the seven-item round). Copied from that run.
+Produced by `make bench` on the final code (re-run after the folder restructure was merged). Copied from that run.
 
 Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev server in memory, one node.
 
@@ -340,9 +340,9 @@ Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev serve
 
 | workers | sessions/s per run | median |
 |---|---|---|
-| 1 | 22.5, 23.8, 24.8 | 23.8 |
-| 2 | 25.3, 25.4, 29.5 | 25.4 |
-| 4 | 29.0, 29.0, 27.1 | 29.0 |
+| 1 | 25.3, 24.3, 25.3 | 25.3 |
+| 2 | 28.3, 29.1, 28.4 | 28.4 |
+| 4 | 31.3, 27.6, 28.9 | 28.9 |
 
 ### Worker death to resume (20 trials, 2 workers, SIGKILL during a tool call)
 
@@ -351,18 +351,19 @@ backoff starts at 1 s, tool delay 2 s.
 
 | measure | p50 | p95 | min | max |
 |---|---|---|---|---|
-| kill -> next attempt starts (s) | 3.99 | 3.99 | 3.99 | 4.00 |
-| kill -> session finished (s) | 10.06 | 10.07 | 10.05 | 10.07 |
+| kill -> next attempt starts (s) | 3.99 | 3.99 | 3.99 | 4.01 |
+| kill -> session finished (s) | 10.06 | 10.07 | 10.06 | 10.08 |
 
 n = 20 per row. With this few trials, the p95 is decided by the two or three slowest.
 
 What the numbers say, and what they do not:
 
-- **Throughput grows only a little with more workers.** It was about 24, 25 and 29 sessions/s with one,
-  two and four workers. The three runs of each differ by several sessions/s, so the step from one to two
-  workers is within the noise. All of it ran on 4 shared cores, so the dev server and the client are the
-  likely limit, not the workers. This was not investigated, so treat it as a guess. These numbers say
-  nothing about a real cluster.
+- **Throughput grows a little with more workers.** It was about 25, 28 and 29 sessions/s with one, two
+  and four workers. Going from one worker to two helped: every run with two workers (28.3 to 29.1) was
+  faster than every run with one (24.3 to 25.3). Going from two to four did not clearly help: the runs
+  overlap (27.6 to 31.3 against 28.3 to 29.1). All of it ran on 4 shared cores, so the dev server and the
+  client are the likely limit, not the workers. This was not investigated, so treat it as a guess. These
+  numbers say nothing about a real cluster.
 - **Time to resume is almost exactly the settings.** The next attempt starts about 4.0 s after the kill:
   the 3 s heartbeat timeout plus the 1 s first retry delay. The spread is tiny because both are fixed
   timers, and the surviving worker was already polling. It would be longer if no worker were free. With
