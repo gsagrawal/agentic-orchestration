@@ -116,7 +116,7 @@ from temporalio.client import WorkflowUpdateFailedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from agent_scheduler_temporal.models import RejectUpdate, ReplyUpdate
-from tests.helpers import System, start, wait_until
+from tests.helpers import System, outcome, start, wait_until
 
 
 async def test_reply_for_the_open_step_wakes_the_session(env, tmp_path):
@@ -126,7 +126,7 @@ async def test_reply_for_the_open_step_wakes_the_session(env, tmp_path):
         assert s.notifier.sent() == [f"{sid}:0"]  # notified once, and no activity is holding a worker
         r = await s.post(sid, "replies", {"step": 0, "text": "yes"})
         assert r.status_code == 202
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "finished"
         assert {"role": "human", "step": 0, "content": "yes"} in result.history
 
@@ -156,7 +156,7 @@ async def test_reply_for_another_step_and_a_duplicate_are_refused_by_the_validat
         assert await refused(h.execute_update(AgentSession.reply, ReplyUpdate(3, "other step"))) == "NotOpenStep"
         await h.execute_update(AgentSession.reply, ReplyUpdate(0, "first"))
         assert await refused(h.execute_update(AgentSession.reply, ReplyUpdate(0, "duplicate"))) in ("NotOpenStep", "ended")
-        result = await h.result()
+        result = await outcome(h)
         humans = [m for m in result.history if m["role"] == "human"]
         assert humans == [{"role": "human", "step": 0, "content": "first"}]
 
@@ -208,7 +208,7 @@ async def test_message_during_a_tool_call_is_seen_at_the_next_step_and_does_not_
         for _ in range(2):  # the second post has the same id: dropped
             r = await s.post(sid, "messages", {"message_id": "m1", "text": "also check X"})
             assert r.status_code == 202
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
 
         assert result.status == "finished"
         assert s.tools.ledger.count(f"{sid}:0") == 1  # the call finished normally, once
@@ -228,7 +228,7 @@ async def test_stop_ends_the_session_at_the_next_step_boundary(env, tmp_path):
         sid = await s.start("mailer")
         await wait_until(lambda: s.tools.state(f"{sid}:0") == "started")
         assert (await s.post(sid, "stop")).status_code == 202
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "stopped"
         assert result.steps == 1  # the in-flight call completed; no further step started
         assert s.tools.ledger.count(f"{sid}:0") == 1
@@ -273,7 +273,7 @@ async def test_the_agent_version_is_pinned_for_the_session(env, tmp_path):
         data["asker"]["1"]["script"][1] = {"do": "tool", "tool": "send_email", "args": {}}
         agents.write_text(json.dumps(data))
         await s.post(sid, "replies", {"step": 0, "text": "yes"})
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert [m["tool"] for m in result.history if m["role"] == "tool"] == ["lookup"]  # the old version
 
 
@@ -286,7 +286,7 @@ async def test_reject_for_the_open_step_ends_the_session_as_rejected(env, tmp_pa
         await wait_until(lambda: s._is(sid, 0))
         r = await s.post(sid, "rejections", {"step": 0, "reason": "not allowed"})
         assert r.status_code == 202
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "rejected"
         assert {"role": "human", "step": 0, "rejected": True, "content": "not allowed"} in result.history
         assert [m for m in result.history if m["role"] == "tool"] == []  # it did not go on to its next step
@@ -314,7 +314,7 @@ async def test_the_first_of_reply_and_reject_wins_and_the_other_is_refused(env, 
         assert await refused(h2.execute_update(AgentSession.reject, RejectUpdate(0, "no again"))) in ("NotOpenStep", "ended")
         assert await refused(h2.execute_update(AgentSession.reply, ReplyUpdate(0, "too late"))) in ("NotOpenStep", "ended")
         assert (await h1.result()).status == "finished"
-        result = await h2.result()
+        result = await outcome(h2)
         assert result.status == "rejected"
         assert [m["content"] for m in result.history if m.get("rejected")] == ["no"]
 
@@ -495,3 +495,36 @@ async def test_the_hard_backstop_ends_a_session_that_nothing_is_running(env):
 
     await wait_until(ended, timeout=30)
     assert (await api.get(f"/sessions/{sid}", headers=headers)).json()["status"] == "timed_out"
+
+
+# ---------------------------------------------------------------- status of a session with a large history
+
+async def test_status_of_a_session_with_a_large_history_does_not_read_the_history(env, tmp_path):
+    import json
+
+    from temporalio.converter import DataConverter
+
+    from agent_scheduler_temporal.agent_store import DEFAULT_PATH
+
+    agents = tmp_path / "agents.json"
+    data = json.loads(DEFAULT_PATH.read_text())
+    blob = "x" * 10_000  # each step puts this in the history twice (the action and the tool result)
+    data["bulky"] = {"1": {"tools": ["lookup"], "grants": ["read"], "step_cap": 100,
+                           "script": [{"do": "tool", "tool": "lookup", "args": {"blob": blob}}] * 50 + [{"do": "finish"}]}}
+    agents.write_text(json.dumps(data))
+
+    async with System(env, tmp_path, uniq("q"), agents_path=agents) as s:
+        sid = await s.start("bulky")
+        await wait_until(lambda: has_ended(s, sid), timeout=60)
+
+        history = await s.handle(sid).query(AgentSession.history)
+        assert len(json.dumps(history)) > 900_000  # about a megabyte of history ...
+
+        result = await s.handle(sid).result()
+        [payload] = await DataConverter.default.encode([result])
+        assert len(payload.data) < 2_000  # ... and the workflow's result is still tiny: no history in it
+
+        r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": s.tenant, "X-User": "u1"})
+        assert r.status_code == 200
+        assert r.json()["status"] == "finished"
+        assert r.json()["counters"]["tool_calls"] == 50

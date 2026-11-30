@@ -9,7 +9,7 @@ from agent_scheduler_temporal.models import MessageSignal, SessionInput
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
 from agent_scheduler_temporal.temporal_engine import BACKSTOP_MARGIN_S
-from tests.helpers import System, wait_until
+from tests.helpers import System, outcome, wait_until
 
 
 def default_of(field_name: str) -> float:
@@ -41,7 +41,7 @@ async def test_waiting_session_expires_on_the_waiting_timer(env, tmp_path):
         sid = await s.start_direct("asker")  # waits for a human, wait_expiry_s = 3600, nobody replies
         await wait_until(lambda: s._is(sid, 0))
         await s.skip(1801)  # past the 1800 s waiting expiry
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "expired"
         assert s.notifier.expired() == [sid]
         assert [m["role"] for m in result.history] == ["user", "assistant"]  # it never went on
@@ -100,7 +100,7 @@ async def test_the_lifetime_limit_stops_a_session_that_keeps_waiting_even_if_no_
         await s.reply_direct(sid, 0, "one")
         await wait_until(lambda: s._is(sid, 1))
         await s.skip(2000)  # 4000 s since the start: past the limit, but this wait (2000 s old) has not expired
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "timed_out"  # a result, not a failure: the workflow ended itself
         assert s.notifier.expired() == []  # it was the limit, not the waiting timer
         assert (await s.handle(sid).describe()).status == WorkflowExecutionStatus.COMPLETED
@@ -115,7 +115,7 @@ async def test_the_sandbox_is_stopped_when_the_limit_hits_during_a_human_wait(en
         await wait_until(lambda: s._is(sid, 2))  # the code ran; now waiting for the second answer
         assert s.sandbox.live_sessions() == [sid]  # the sandbox exists while it waits
         await s.skip(1601)  # 3601 s since the start: past the limit (this wait is 1601 s old, under its 3000 s timer)
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "timed_out"
         assert s.sandbox.live_sessions() == []  # stopped by the workflow's own cleanup
         assert s.sandbox.calls(sid)[-1] == ("stop", False)
@@ -143,7 +143,7 @@ async def test_an_active_runaway_session_stops_itself_at_a_step_boundary_when_th
     # Each tool call takes real time (0.5 s), so the session is busy, not waiting, when the 5 s limit passes.
     async with System(env, tmp_path, "q-s7-d", tool_delay_s=0.5) as s:
         sid = await s.start_direct("runaway")  # loops forever; limit 5 s
-        result = await s.handle(sid).result()
+        result = await outcome(s.handle(sid))
         assert result.status == "timed_out"
         assert 2 <= result.steps < 1000  # it ran for a while, then stopped itself, long before its step cap
 
@@ -152,7 +152,7 @@ async def test_the_deadline_is_not_reset_by_continue_as_new(env, tmp_path):
     async with System(env, tmp_path, "q-s7-m", tool_delay_s=0.3) as s:
         agent = build([tool("lookup")], loop=True, step_cap=10**6, wait_expiry_s=1, active_limit_s=5)
         handle = await start_direct(s, agent, "can-deadline", continue_after_steps=3)
-        result = await handle.result()
+        result = await outcome(handle)
         assert result.status == "timed_out"
         assert result.continued >= 1  # it did continue as new, and the limit still counted from the first start
 
@@ -163,7 +163,7 @@ async def test_continue_as_new_carries_history_and_keeps_each_step_exactly_once(
     script = [tool("lookup", n=i) for i in range(8)] + [{"do": "finish"}]
     async with System(env, tmp_path, "q-s7-e") as s:
         handle = await start_direct(s, build(script), "can-1", continue_after_steps=3)
-        result = await handle.result()  # follows the chain of runs
+        result = await outcome(handle)  # follows the chain of runs
         assert result.status == "finished"
         assert result.continued == 2  # steps 0-2, 3-5, 6-7
         assert [m["step"] for m in result.history if m["role"] == "tool"] == list(range(8))  # history carried whole
@@ -179,7 +179,7 @@ async def test_continue_as_new_keeps_the_sandbox_and_the_message_dedupe(env, tmp
         await handle.signal(AgentSession.message, MessageSignal("m1", "hi"))
         await wait_until(lambda: s.tools.state("can-2:3") != "none")  # now in a later run
         await handle.signal(AgentSession.message, MessageSignal("m1", "hi again"))
-        result = await handle.result()
+        result = await outcome(handle)
         assert result.continued >= 2
         assert [m["content"] for m in result.history if m.get("message_id") == "m1"] == ["hi"]  # dropped after CAN
         # One sandbox for the whole session: created once, stopped once, at the very end.
@@ -199,5 +199,5 @@ async def test_a_message_signalled_with_the_start_is_not_forgotten_by_the_dedupe
         )
         await wait_until(lambda: s.tools.state("sws-1:0") != "none")
         await handle.signal(AgentSession.message, MessageSignal("m1", "again"))
-        result = await handle.result()
+        result = await outcome(handle)
         assert [m["content"] for m in result.history if m.get("message_id") == "m1"] == ["first"]

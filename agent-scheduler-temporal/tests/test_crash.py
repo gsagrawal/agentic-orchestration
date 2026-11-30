@@ -12,7 +12,7 @@ from agent_scheduler_temporal.agent_store import load_agent
 from agent_scheduler_temporal.models import SessionInput
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.workflow import AgentSession
-from tests.helpers import model_inputs, wait_until
+from tests.helpers import model_inputs, outcome, wait_until
 
 pytestmark = pytest.mark.integration
 
@@ -45,7 +45,7 @@ async def run_with_fault(dev_env, workers, agent_id, point):
     await wait_until(lambda: a.poll() is not None, timeout=30)
     assert a.returncode == -9, "worker A should have been killed by SIGKILL"
     workers.spawn()  # worker B
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
     return handle, result
 
 
@@ -90,7 +90,7 @@ async def test_kill_minus_9_from_outside_during_a_slow_tool_call(dev_env, worker
     a.kill()  # SIGKILL
     a.wait()
     workers.spawn()  # worker B, no delay
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
     assert result.status == "finished"
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == status
     assert tools.ledger.count(f"{handle.id}:0") == effects
@@ -105,7 +105,7 @@ async def test_a_frozen_worker_cannot_cause_a_second_effect_when_it_wakes(dev_en
     handle = await start_session(dev_env, workers, "mailer", "zombie-1")
     await wait_until(lambda: os.path.exists(a.fault_file), timeout=30)
     workers.spawn()  # worker B
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
     tools = ToolService(f"{workers.data_dir}/tools.db")
     assert result.status == "finished"
     assert tools.ledger.count("zombie-1:0") == 1
@@ -136,7 +136,7 @@ async def test_a_worker_frozen_after_the_fence_check_causes_no_duplicate_effect(
     handle = await start_session(dev_env, workers, agent_id, sid)
     await wait_until(lambda: os.path.exists(a.fault_file), timeout=30)
     workers.spawn()  # worker B
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
     tools = ToolService(f"{workers.data_dir}/tools.db")
     assert result.status == "finished"
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == step0_status
@@ -164,7 +164,7 @@ async def test_sigterm_during_a_tool_call_lets_the_call_finish_and_the_session_c
     await wait_until(lambda: tools.state(key) == "started", timeout=30)
     a.terminate()  # SIGTERM
     workers.spawn()  # worker B takes over the rest of the session
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
 
     assert result.status == "finished"
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == "ok"  # not outcome_unknown
@@ -184,7 +184,7 @@ async def test_sigterm_when_the_call_outlasts_the_grace_period_is_cancelled_and_
     await wait_until(lambda: tools.state(key) == "started", timeout=30)
     a.terminate()
     workers.spawn()
-    result = await asyncio.wait_for(handle.result(), timeout=60)
+    result = await asyncio.wait_for(outcome(handle), timeout=60)
     assert result.status == "finished"
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == "outcome_unknown"
     assert a.wait(timeout=30) == 0  # the process waits for the thread, then exits cleanly

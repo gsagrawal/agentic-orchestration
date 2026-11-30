@@ -23,17 +23,19 @@ async def main() -> None:
         address = env.client.service_client.config.target_host
         worker = subprocess.Popen([sys.executable, "-m", "agent_scheduler_temporal.worker", "--address", address, "--data-dir", data_dir])
         try:
-            result = await env.client.execute_workflow(
+            handle = await env.client.start_workflow(
                 AgentSession.run,
                 SessionInput("demo-1", "tenant-1", load_agent("researcher", 1), "Check the weather and report."),
                 id="demo-1",
                 task_queue=TASK_QUEUE,
             )
+            result = await handle.result()
+            history = await handle.query(AgentSession.history)  # answered by the worker, so ask before it stops
         finally:
             worker.kill()
             worker.wait()
     print(f"status={result.status} steps={result.steps}")
-    for h in result.history:
+    for h in history:
         print("  ", h)
     ledger = ToolService(f"{data_dir}/tools.db").ledger
     print("effects per step:", [ledger.count(f"demo-1:{i}") for i in range(result.steps)])

@@ -300,3 +300,14 @@ Running list. Each entry: what I chose, what I rejected.
     so a session can end slightly after its deadline. The pair check from 60 stays: a wait longer than
     the whole session could never expire. Rejected: a Temporal timer that cancels the workflow
     (cancellation has to be handled everywhere, and an in-flight tool call would be cut off).
+75. **The workflow result is status, steps, continued and counters; the history is a query.** The status
+    endpoint used to read the whole result, which included every message of the session: a cost that
+    grows with the session, and a result that must fit in one payload or the workflow cannot complete.
+    The result is now a fixed small size (a test with about a megabyte of history gets a result under
+    2 KB, and the status endpoint answers from it). The history is available through the workflow's
+    `history` query for debugging and tests, which needs a live worker. Rejected: keeping the history in
+    the result and reading status another way (describe cannot tell how a completed workflow ended);
+    search attributes or a memo set at the end (a second copy of the ending, and the time-skipping
+    server has no custom search attributes); a Temporal query for status (needs a worker per session).
+    Consequence for tests: they read the history with `outcome(handle)` while a worker runs, and the
+    chaos harness reads each history before it stops its workers.

@@ -159,8 +159,9 @@ class TemporalEngine:
                 return SessionStatus.NOT_FOUND
             raise
         if desc.status == WorkflowExecutionStatus.COMPLETED:
-            # The workflow returned normally: its result says how it ended. Reading the result of a
-            # completed workflow is a history read; it needs no worker.
+            # The workflow returned normally: its result says how it ended. The result is small and
+            # fixed in size (status, steps, counters), never the session's history, so this stays cheap
+            # however long the session ran. Reading it is a server read; it needs no worker.
             result = await self._client.get_workflow_handle_for(AgentSession.run, session_id).result()
             return RESULT_STATUS[result.status]
         return TEMPORAL_STATUS[desc.status]

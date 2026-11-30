@@ -160,6 +160,10 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   pointer. Measured: one fake step adds about 230 bytes of JSON to the history (102 for the model
   action, 128 for the tool result); real model output would be far larger, and the limit itself was not
   reached or measured here.
+  The workflow's result no longer includes the history (it is status, steps and counters, under 2 KB
+  in the test, with about a megabyte of history), so the status endpoint does not read it. The history
+  is still available through a `history` query, which needs a worker and must fit in one payload; it
+  is meant for debugging and tests.
 - **The active-run limit still counts waiting time.** It is measured from the session's start, so a
   session with several human waits can reach it even if no single wait expired (a "lifetime" limit).
   It is now enforced inside the workflow: checked at every step boundary, used to cap each human wait

@@ -11,6 +11,7 @@ from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
+from tests.helpers import outcome
 
 
 def tool(name, **args):
@@ -33,7 +34,7 @@ def sandbox(tmp_path):
 
 @pytest.fixture
 async def run_session(env, tool_service, sandbox):
-    """Runs one session to its end on an in-process worker; returns (result, handle)."""
+    """Runs one session to its end on an in-process worker; returns (session id, outcome, handle)."""
     async def run(agent_version):
         session_id = f"s-{uuid.uuid4().hex[:8]}"
         acts = Activities(tool_service, sandbox)
@@ -44,7 +45,7 @@ async def run_session(env, tool_service, sandbox):
                 id=session_id,
                 task_queue=TASK_QUEUE + session_id,
             )
-            return session_id, await handle.result(), handle
+            return session_id, await outcome(handle), handle
 
     return run
 
@@ -114,9 +115,10 @@ async def test_model_is_told_when_the_sandbox_was_recreated(env, tool_service, t
     acts = Activities(tool_service, sbx, model=model)
     script = [tool("run_code"), tool("run_code"), {"do": "finish"}]
     async with Worker(env.client, task_queue="q-recreated", workflows=[AgentSession], activities=acts.all):
-        result = await env.client.execute_workflow(
+        handle = await env.client.start_workflow(
             AgentSession.run, SessionInput("s-recreated", "t", agent(script), "go"), id="s-recreated", task_queue="q-recreated"
         )
+        result = await outcome(handle)  # the history is read by query, while the worker still runs
     notices = [m for m in result.history if m["role"] == "system"]
     assert [m["content"] for m in notices] == [SANDBOX_RECREATED]
     assert any(m.get("content") == SANDBOX_RECREATED for m in model.seen[-1].history)  # the model saw it

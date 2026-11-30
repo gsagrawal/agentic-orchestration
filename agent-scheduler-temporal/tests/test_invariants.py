@@ -2,8 +2,7 @@
 import pytest
 
 from agent_scheduler_temporal.chaos import CHAOS_AGENTS
-from agent_scheduler_temporal.invariants import check_invariants
-from agent_scheduler_temporal.models import SessionResult
+from agent_scheduler_temporal.invariants import SessionOutcome, check_invariants
 from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
@@ -17,7 +16,7 @@ def stores(tmp_path):
 
 
 def result(status="finished", steps=1, tool_status="ok", tool="send_email"):
-    return SessionResult(status, steps, [{"role": "tool", "step": 0, "tool": tool, "status": tool_status}])
+    return SessionOutcome(status, steps, [{"role": "tool", "step": 0, "tool": tool, "status": tool_status}])
 
 
 def check(stores, results, agent=MAIL):

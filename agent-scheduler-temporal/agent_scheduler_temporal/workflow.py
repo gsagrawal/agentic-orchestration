@@ -42,6 +42,7 @@ class AgentSession:
         self._open_step: int | None = None  # the step currently waiting for a human
         self._stop_requested = False
         self._counters = inp.carry.counters if inp.carry else Counters()
+        self._history: list[dict] = []  # set by run(); read by the `history` query
 
     # ---- reply and reject are updates, so the caller learns at once whether they were taken ----
     # The validator runs before the update is accepted and writes nothing to the history; if it
@@ -90,6 +91,12 @@ class AgentSession:
     def counters(self) -> Counters:
         return self._counters
 
+    @workflow.query
+    def history(self) -> list[dict]:
+        """The full history. A query is answered by a worker (by replay once the session has ended), and
+        the answer must fit in one payload, so this is for debugging and tests, not for a status page."""
+        return self._history
+
     # ---- the loop ----
 
     @workflow.run
@@ -102,6 +109,7 @@ class AgentSession:
         started_at = carry.started_at or workflow.now()
         deadline = started_at + timedelta(seconds=agent.active_limit_s)
         history = carry.history
+        self._history = history
         sandbox_used = carry.sandbox_used
         sandbox_created_before = carry.sandbox_created_before
         step = carry.step
@@ -196,7 +204,7 @@ class AgentSession:
                     Activities.stop_sandbox, inp.session_id,
                     start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
                 )
-        return SessionResult(status=status, steps=step, history=history, continued=carry.continued, counters=self._counters)
+        return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
     async def _ask_human(
         self, session_id: str, step: int, question: str, wait_expiry_s: float, deadline: datetime, history: list[dict]

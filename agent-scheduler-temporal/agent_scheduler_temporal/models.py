@@ -58,9 +58,12 @@ class SessionInput:
 
 @dataclass
 class SessionResult:
+    """What the workflow returns: small and fixed in size, however long the session ran. Anything that
+    only wants to know how it ended (the status endpoint) reads this and never the history, which is
+    available separately through the workflow's `history` query."""
+
     status: str  # "finished", "step_cap", "stopped", "expired", "rejected" or "timed_out"
     steps: int
-    history: list[dict] = field(default_factory=list)
     continued: int = 0
     counters: Counters = field(default_factory=Counters)
 

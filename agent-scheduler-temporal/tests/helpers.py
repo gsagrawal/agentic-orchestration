@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 
 import httpx
@@ -17,6 +18,24 @@ from agent_scheduler_temporal.temporal_engine import BACKSTOP_MARGIN_S, Temporal
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.tools import FakeTools
 from agent_scheduler_temporal.workflow import AgentSession
+
+
+@dataclass
+class Outcome:
+    """A finished session as the tests look at it: the workflow's small result plus its history, which
+    the workflow no longer returns (it is read by query, from a worker, so call this while one runs)."""
+
+    status: str
+    steps: int
+    continued: int
+    counters: object
+    history: list
+
+
+async def outcome(handle) -> Outcome:
+    result = await handle.result()
+    history = await handle.query(AgentSession.history)
+    return Outcome(result.status, result.steps, result.continued, result.counters, history)
 
 
 async def wait_until(check, timeout=20.0, interval=0.05):

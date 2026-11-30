@@ -15,7 +15,8 @@ from temporalio.service import RPCError
 
 from agent_scheduler_temporal.harness import WorkerProcesses
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import ReplyUpdate, SessionInput, SessionResult
+from agent_scheduler_temporal.invariants import SessionOutcome
+from agent_scheduler_temporal.models import ReplyUpdate, SessionInput
 from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
@@ -50,7 +51,7 @@ KINDS = list(CHAOS_AGENTS)
 
 @dataclass
 class ChaosReport:
-    results: dict[str, SessionResult]
+    results: dict[str, SessionOutcome]
     agent_of: dict[str, AgentVersion]
     kills: int
     elapsed_s: float
@@ -113,7 +114,11 @@ async def run_chaos(
             kills += 1
             if time.monotonic() - start > timeout_s:
                 raise TimeoutError(f"{n_sessions} sessions did not finish in {timeout_s} s")
-        results = dict(zip(handles, all_done.result()))
+        # The workflow's result is small; the history is read by query, which needs a live worker, so do
+        # it now, before the workers are stopped.
+        results = {}
+        for (sid, handle), result in zip(handles.items(), all_done.result()):
+            results[sid] = SessionOutcome(result.status, result.steps, await handle.query(AgentSession.history))
     finally:
         for t in answerers:
             t.cancel()

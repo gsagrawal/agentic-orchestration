@@ -2,18 +2,28 @@
 
 check_invariants returns a list of violations; empty means every invariant held.
 """
+from dataclasses import dataclass
+
 from agent_scheduler_temporal.agent import AgentVersion
-from agent_scheduler_temporal.models import SessionResult
 from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.tool_service import ToolService
 from agent_scheduler_temporal.tools import FakeTools
 
+@dataclass
+class SessionOutcome:
+    """A session as the checker sees it: how it ended, how many steps it took, and its history."""
+
+    status: str
+    steps: int
+    history: list[dict]
+
+
 END_STATES = {"finished", "step_cap", "expired"}  # a chaos session is never stopped or timed out
 
 
 def check_invariants(
-    results: dict[str, SessionResult],
+    results: dict[str, SessionOutcome],
     agents: dict[str, AgentVersion],
     tools: ToolService,
     sandbox: FakeSandboxController,
