@@ -15,17 +15,17 @@ class WorkerProcesses:
         self.task_queue = f"q-{uuid.uuid4().hex[:8]}"
         self.procs: list[subprocess.Popen] = []
 
-    def spawn(self, tool_delay: float = 0.0, fault: str | None = None) -> subprocess.Popen:
+    def spawn(self, tool_delay: float = 0.0, fault: str | None = None, graceful_shutdown: float | None = None) -> subprocess.Popen:
         """fault="<point>:<kill|stop>" arms agent_scheduler_temporal.fault in that process only."""
         env = dict(os.environ)
         if fault:
             env["AGENT_FAULT"] = fault
             env["AGENT_FAULT_FILE"] = os.path.join(self.data_dir, f"fault-{uuid.uuid4().hex[:6]}")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "agent_scheduler_temporal.worker", "--address", self.address, "--data-dir", self.data_dir,
-             "--task-queue", self.task_queue, "--tool-delay", str(tool_delay)],
-            env=env,
-        )
+        command = [sys.executable, "-m", "agent_scheduler_temporal.worker", "--address", self.address, "--data-dir", self.data_dir,
+                   "--task-queue", self.task_queue, "--tool-delay", str(tool_delay)]
+        if graceful_shutdown is not None:
+            command += ["--graceful-shutdown", str(graceful_shutdown)]
+        proc = subprocess.Popen(command, env=env)
         proc.fault_file = env.get("AGENT_FAULT_FILE")
         self.procs.append(proc)
         return proc

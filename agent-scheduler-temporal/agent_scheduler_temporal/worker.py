@@ -30,6 +30,14 @@ from agent_scheduler_temporal.workflow import AgentSession
 STICKY_TIMEOUT = timedelta(seconds=2)
 
 
+# On SIGTERM the worker stops taking new tasks and gives running activities this long to finish before
+# it cancels them. Cancelled work is retried elsewhere, which for a non-idempotent tool means "outcome
+# unknown", so the value should cover the slowest tool (run_code's timeout is 30 s). ASSUMPTION for
+# the PoC, not tuned; a deployment manager's own kill deadline (for example a pod's termination
+# grace period) must be longer than this.
+GRACEFUL_SHUTDOWN = timedelta(seconds=30)
+
+
 def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -40,7 +48,10 @@ def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     )
 
 
-async def run_worker(address: str, data_dir: str, tool_delay_s: float = 0.0, task_queue: str = TASK_QUEUE) -> None:
+async def run_worker(
+    address: str, data_dir: str, tool_delay_s: float = 0.0, task_queue: str = TASK_QUEUE,
+    graceful_shutdown: timedelta = GRACEFUL_SHUTDOWN,
+) -> None:
     client = await Client.connect(address)
     acts = build_activities(data_dir, tool_delay_s)
     stop = asyncio.Event()
@@ -49,6 +60,7 @@ async def run_worker(address: str, data_dir: str, tool_delay_s: float = 0.0, tas
     async with Worker(
         client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all,
         sticky_queue_schedule_to_start_timeout=STICKY_TIMEOUT,
+        graceful_shutdown_timeout=graceful_shutdown,
     ):
         await stop.wait()
 
@@ -59,5 +71,7 @@ if __name__ == "__main__":
     p.add_argument("--data-dir", required=True)
     p.add_argument("--tool-delay", type=float, default=0.0, help="seconds each fake tool sleeps (lets a kill land mid-call)")
     p.add_argument("--task-queue", default=TASK_QUEUE)
+    p.add_argument("--graceful-shutdown", type=float, default=GRACEFUL_SHUTDOWN.total_seconds(),
+                   help="seconds a running tool call may keep going after SIGTERM before it is cancelled")
     args = p.parse_args()
-    asyncio.run(run_worker(args.address, args.data_dir, args.tool_delay, args.task_queue))
+    asyncio.run(run_worker(args.address, args.data_dir, args.tool_delay, args.task_queue, timedelta(seconds=args.graceful_shutdown)))

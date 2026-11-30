@@ -138,8 +138,9 @@ Running list. Each entry: what I chose, what I rejected.
     long-lived worker would otherwise keep every request in memory.
 47. **The HTTP server is a runnable module** (`server.py`) and has an integration test. Before, the
     API was only reachable through the test client.
-48. **Worker handles SIGTERM and SIGINT by shutting down cleanly.** `kill -9` is still what the
-    crash tests use.
+48. **Worker handles SIGTERM and SIGINT.** (Corrected in 59: this first version stopped polling but
+    cancelled the running tool call at once, which was not a clean shutdown.) `kill -9` is still what
+    the crash tests use.
 49. **Requirements are pinned to the versions the tests ran with.**
 
 ## Engine interface
@@ -187,3 +188,11 @@ Running list. Each entry: what I chose, what I rejected.
     Rejected: re-checking the attempt inside the effect's own transaction (the fake ledger could do
     it, but a real external API cannot be fenced, so the test would pass for a reason that does not
     hold in production).
+59. **The worker has a graceful shutdown period (30 s, `--graceful-shutdown`).** On SIGTERM it stops
+    taking tasks and lets the running tool call finish. Before this, the call was cancelled and
+    retried: attempt 2, and "outcome unknown" for a non-idempotent tool, with no duplicate effect but
+    needless uncertainty. Tests: the call finishes (one attempt, status ok, clean exit) for both tool
+    kinds; and, as the limit, a call longer than the grace period is cancelled, retried, and ends as
+    "outcome unknown" with exactly one effect (the cancelled thread cannot be interrupted, so it still
+    lands before the process exits). 30 s is an ASSUMPTION matching the slowest fake tool (`run_code`);
+    whatever stops the process (a pod's termination grace period) must allow at least that long.

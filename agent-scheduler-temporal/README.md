@@ -100,7 +100,8 @@ worker are the Temporal-specific part by design, and would be rewritten for anot
   `request_human`, `mark_expired`); signals for reply, message and stop; step cap; waiting expiry;
   active-run limit; continue-as-new.
 - Worker processes (`python -m agent_scheduler_temporal.worker`), as separate OS processes. The crash tests use a
-  real `SIGKILL`; the zombie test uses a real `SIGSTOP` / `SIGCONT`.
+  real `SIGKILL`; the zombie tests use a real `SIGSTOP` / `SIGCONT`; a SIGTERM test checks the graceful
+  shutdown (a running tool call finishes, 30 s grace by default).
 - The session manager API and per-tenant admission quota.
 - The tool service's logic, on a real SQLite file shared by the processes.
 - The tests below, including the chaos run.

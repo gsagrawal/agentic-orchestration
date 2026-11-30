@@ -144,3 +144,44 @@ async def test_a_worker_frozen_after_the_fence_check_causes_no_duplicate_effect(
     assert tools.ledger.duplicates() == []
     if agent_id == "mailer":
         assert tools.state(key) == "started"  # A's result was not recorded; B never ran the tool
+
+
+@pytest.mark.parametrize("agent_id", ["mailer", "setter"])
+async def test_sigterm_during_a_tool_call_lets_the_call_finish_and_the_session_completes(dev_env, workers, agent_id):
+    """A polite stop (SIGTERM), unlike kill -9: the worker stops taking new work but finishes the tool
+    call it is running. The call is not retried (one attempt, so nothing to fence and no "outcome
+    unknown" even for the non-idempotent send_email), the process exits cleanly, and another worker
+    runs the rest of the session."""
+    sid = f"sigterm-{agent_id}"
+    key = f"{sid}:0"
+    a = workers.spawn(tool_delay=3)  # the call sleeps before its effect, so SIGTERM lands mid-call
+    handle = await start_session(dev_env, workers, agent_id, sid)
+    tools = ToolService(f"{workers.data_dir}/tools.db")
+    await wait_until(lambda: tools.state(key) == "started", timeout=30)
+    a.terminate()  # SIGTERM
+    workers.spawn()  # worker B takes over the rest of the session
+    result = await asyncio.wait_for(handle.result(), timeout=60)
+
+    assert result.status == "finished"
+    assert [m["status"] for m in result.history if m["role"] == "tool"][0] == "ok"  # not outcome_unknown
+    assert [attempt for attempt, _ in tools.attempts(key)] == [1]  # never retried
+    assert tools.ledger.count(key) == 1 and tools.ledger.duplicates() == []
+    assert a.wait(timeout=30) == 0  # it shut down cleanly, not killed
+
+
+async def test_sigterm_when_the_call_outlasts_the_grace_period_is_cancelled_and_still_not_duplicated(dev_env, workers):
+    """The limit of a graceful stop: a call that takes longer than the grace period is cancelled and
+    retried elsewhere, so a non-idempotent tool ends as "outcome unknown". The cancelled call's thread
+    cannot be interrupted, so it still lands its one effect before the process exits."""
+    sid, key = "sigterm-slow", "sigterm-slow:0"
+    a = workers.spawn(tool_delay=6, graceful_shutdown=1)
+    handle = await start_session(dev_env, workers, "mailer", sid)
+    tools = ToolService(f"{workers.data_dir}/tools.db")
+    await wait_until(lambda: tools.state(key) == "started", timeout=30)
+    a.terminate()
+    workers.spawn()
+    result = await asyncio.wait_for(handle.result(), timeout=60)
+    assert result.status == "finished"
+    assert [m["status"] for m in result.history if m["role"] == "tool"][0] == "outcome_unknown"
+    assert a.wait(timeout=30) == 0  # the process waits for the thread, then exits cleanly
+    assert tools.ledger.count(key) == 1 and tools.ledger.duplicates() == []
