@@ -1,10 +1,10 @@
 # Core Assumptions
 
 Status: **foundational** — these are premises the design proceeds from, not
-decisions to re-litigate like [major_calls.md](major_calls.md). Given as
+decisions to re-litigate. Given as
 framing, with two explicit resolutions argued below.
 
-Referenced from: [requirements.md](requirements.md). Resolves open questions
+Resolves open questions
 in [agent-model.md](agent-model.md).
 
 ## The core assumption: agents are opaque for durability and bookkeeping only
@@ -92,8 +92,8 @@ An agent-to-agent call is a `TOOL_CALL` whose `TOOL_DEFINITION.category` is
 `agent` — a third value alongside `api`/`execution` — carrying its own
 identity, tenant, and audit trail, and going through the **exact same**
 authorization check, credential handling, audit log, and rate limit as any
-other tool call. The gateway sets the child's `parent_run_id` (added to the
-ERD in [requirements.md](requirements.md)) when it creates the child run in
+other tool call. The gateway sets the child's `parent_run_id` (a nullable parent
+field on the session in the [ERD](https://claude.ai/artifact/3hDY2yjae6a6yJB4SvdtjF#da588cf8-4f84.mgg5jg4tjhj.11079)) when it creates the child run in
 response to this call. No side channel: there is no second code path that
 could skip an authorization check for agent-to-agent calls specifically.
 
@@ -117,13 +117,13 @@ anywhere, unobserved).
 
 - [agent-model.md](agent-model.md): durability-ownership question resolved
   (platform-owned); its decision log updated accordingly.
-- [requirements.md](requirements.md) ERD: `TOOL_DEFINITION.category` gains
+- The [ERD](https://claude.ai/artifact/3hDY2yjae6a6yJB4SvdtjF#da588cf8-4f84.mgg5jg4tjhj.11079) (originally drafted as `AGENT_RUN`/`STEP`): `TOOL_DEFINITION.category` gains
   `agent` as a third value; multi-agent composition needs no bespoke `STEP`
   type — just a `TOOL_CALL` targeting another agent. `LLM_CALL` now attaches
   primarily to `AGENT_RUN` (always present, via the LLM-call gateway), with
   `STEP` as an optional secondary link only where a model call happens to
   double as a durability checkpoint (the reference shape).
-- [requirements.md](requirements.md) FR list: new FR16 (every model call
+- Requirements: new FR16 (every model call
   routes through the LLM-call gateway, regardless of agent shape) and FR17
   (agent process is fully sandboxed, no egress outside the two choke
   points).
@@ -134,7 +134,7 @@ anywhere, unobserved).
   the LLM-call gateway gives a cheap liveness signal ("last model call N
   seconds ago") for live-status views, even during an opaque agent's
   internal-only phases.
-- [major_calls.md](major_calls.md) MC-2 (reasoning layer): reinforced, not
+- MC-2 (reasoning layer): reinforced, not
   changed — native-steps-vs-framework-engine is now specifically a question
   about what happens *inside* the opaque-agent boundary, which the platform
   never needs to see.

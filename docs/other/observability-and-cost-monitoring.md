@@ -2,7 +2,6 @@
 
 Status: **OPEN** — not yet discussed in depth.
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items).
 
 ## Why this decision matters
 

@@ -2,7 +2,6 @@
 
 Status: **OPEN** — leaning Go for the control plane, final call not made.
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items).
 
 ## Why this decision matters
 

@@ -3,7 +3,7 @@
 Status: **OPEN** — not yet discussed. One of the items the spec explicitly
 requires us to state (see [problem-statement.md](problem-statement.md)).
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items). Closely
+Closely
 tied to [agent-model.md](agent-model.md) (what an agent's reasoning loop
 *is*) and to the workflow-versioning concern already flagged in
 [durable-execution-engine.md](durable-execution-engine.md) (item 6) and

@@ -2,7 +2,7 @@
 
 Status: **OPEN** — not yet discussed in depth.
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items). Closely
+Closely
 related to [durable-execution-engine.md](durable-execution-engine.md), but
 scoped differently: that document picks the engine that models an agent run
 as resumable state; this one covers the operational mechanics of actually
