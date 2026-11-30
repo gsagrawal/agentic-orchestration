@@ -9,7 +9,7 @@ session resumes on another worker, the old worker cannot change anything, and no
 happens twice.
 
 ```
-make test               # unit tests, Temporal test environment with time skipping (~35 s)
+make test               # unit tests, Temporal test environment with time skipping (~80 s)
 make test-integration   # dev server + real processes: kill -9, SIGTERM, zombies, chaos, HTTP server (~4 min)
 make demo               # one session run to the end on a worker process
 make bench              # prints the measurements below (several minutes)
@@ -247,7 +247,7 @@ server, the workers and the client all compete; they are not capacity numbers.
 
 ## Measurements
 
-Produced by `make bench` on the final code (re-run after the gap-closing changes); copied here from that run.
+Produced by `make bench` on the final code (re-run after the seven-item round); copied here from that run.
 
 Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev server in-memory, one node.
 
@@ -255,9 +255,9 @@ Machine: 4 vCPU, Intel(R) Xeon(R) Processor @ 2.10GHz; Python 3.13.18; dev serve
 
 | workers | sessions/s per run | median |
 |---|---|---|
-| 1 | 26.5, 27.7, 26.5 | 26.5 |
-| 2 | 28.9, 28.7, 31.0 | 28.9 |
-| 4 | 29.0, 29.0, 28.3 | 29.0 |
+| 1 | 22.5, 23.8, 24.8 | 23.8 |
+| 2 | 25.3, 25.4, 29.5 | 25.4 |
+| 4 | 29.0, 29.0, 27.1 | 29.0 |
 
 ### Worker death to resume (20 trials, 2 workers, SIGKILL mid tool call)
 
@@ -265,17 +265,18 @@ Settings: heartbeat interval 1.0 s, heartbeat timeout 3.0 s, sticky queue timeou
 
 | measure | p50 | p95 | min | max |
 |---|---|---|---|---|
-| kill -> next attempt starts (s) | 3.99 | 4.00 | 3.99 | 4.00 |
-| kill -> session finished (s) | 10.06 | 10.08 | 10.05 | 10.09 |
+| kill -> next attempt starts (s) | 3.99 | 3.99 | 3.99 | 4.00 |
+| kill -> session finished (s) | 10.06 | 10.07 | 10.05 | 10.07 |
 
 n = 20 per row; with this n the p95 is set by the two or three slowest trials.
 
 What the numbers do and do not say:
 
-- **Throughput does not grow with workers here** (about 26 sessions/s with one worker, about 29
-  with two or four). With everything on 4 shared cores, the likely limit is the dev server and the
-  client, not the workers; this was not investigated, so treat that as a hypothesis. These numbers
-  say nothing about a real cluster.
+- **Throughput grows only a little with workers here** (about 24, 25 and 29 sessions/s with one, two and
+  four workers; the three runs of each differ by several sessions/s, so the one-to-two step is within
+  the noise). With everything on 4 shared cores, the likely limit is the dev server and the client, not
+  the workers; this was not investigated, so treat that as a hypothesis. These numbers say nothing
+  about a real cluster.
 - **Death to resume is almost exactly the settings.** The next attempt starts about 4.0 s after the
   kill: the 3 s heartbeat timeout plus the 1 s first retry backoff. The spread is tiny because both
   are fixed timers; the surviving worker was already polling. It would be longer if no worker were
