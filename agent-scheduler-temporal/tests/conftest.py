@@ -1,6 +1,8 @@
 import pytest
 from temporalio.testing import WorkflowEnvironment
 
+from agent_scheduler_temporal.temporal_engine import register_search_attributes
+
 
 @pytest.fixture
 async def env():
@@ -17,6 +19,7 @@ async def env():
 async def dev_env():
     """Temporal dev server (integration tests; separate OS processes connect to it)."""
     e = await WorkflowEnvironment.start_local()
+    await register_search_attributes(e.client)  # the manager keeps its state in these
     yield e
     await e.shutdown()
 

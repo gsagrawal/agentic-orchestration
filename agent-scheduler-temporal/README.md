@@ -38,9 +38,11 @@ Temporal has three roles, and this PoC uses each for one component:
 
 - **The manager and the executor never talk to each other.** The only channel is Temporal. The
   executor never calls the manager; the manager learns a session ended by asking (`describe`) when
-  it checks a quota or serves a request. They share no database: the manager has `sessions.db`
-  (tenant, user, active flag) and reads `agents.json`; the worker uses the fake tool, sandbox and
-  notifier files under `--data-dir`.
+  it checks a quota or serves a request. They share no database, and the manager has none of its own:
+  who owns a session and how many a tenant has running are kept on the workflows themselves, as
+  search attributes (`TenantId`, `StartedBy`), and counted through Temporal's visibility API. The
+  manager reads `agents.json`; the worker uses the fake tool, sandbox and notifier files under
+  `--data-dir`.
 - **A workflow is not a service or a process.** One `AgentSession` instance per session is a durable
   record of events on the server. When something happens to it (start, signal, timer, finished
   activity) the server hands a workflow task to some worker, which replays the history through the
@@ -169,10 +171,19 @@ only the user who started it may reply, reject, message or stop (an assumption, 
   them up per tenant or day.
 - Each tool call holds a thread for its whole duration (Python's default pool, a few per core), which
   caps concurrent tool calls per worker. Not tuned or measured.
-- The reply/message/stop API takes a session id the caller already knows; there is no status or list endpoint.
-- The manager's quota table is one SQLite file read and written on the API's event loop. One manager
-  process is fine; a second process sharing the file could block the first for up to 30 s (SQLite's
-  lock wait), and a real shared database would need a different design for the quota check.
+- There is no list endpoint: a caller needs the session id (`GET /sessions/{id}` gives one session's status).
+- **The quota is counted, not transacted.** The count comes from Temporal's visibility store, which
+  is updated a moment after a session starts or ends. Within one manager process admission is safe
+  (a lock per tenant makes "count, then start" one step, and `start` waits for the new session to
+  appear in visibility before returning, so the next check sees it). Across several manager
+  processes, or on a visibility store that lags more than the 5 s the engine waits, a few extra
+  sessions can get in. A slot also frees a moment after a session ends. Tested: concurrent starts in
+  one process, and a slot freed after finish, stop, expiry and failure. Not tested: two processes,
+  or a lagging store (the dev server's store lags by milliseconds, so the 5 s wait never ran out).
+- **The visibility store needs `TenantId` and `StartedBy` registered as Keyword search attributes.**
+  `server.py` and the test fixtures register them (idempotent). A real cluster needs an operator to
+  do it once, and a visibility store that supports custom search attributes. The time-skipping test
+  server does not, so the manager and API tests run on the dev server, in real time.
 - Retention, history size limits and workflow versioning (changing workflow code under running
   sessions) are not addressed.
 

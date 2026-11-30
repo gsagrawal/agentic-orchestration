@@ -240,5 +240,32 @@
         }
       ]
     }
+  },
+  "asker-short": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 2,
+      "active_limit_s": 60,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Quick?"
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
   }
 }

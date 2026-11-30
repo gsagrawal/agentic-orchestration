@@ -251,3 +251,27 @@ Running list. Each entry: what I chose, what I rejected.
     `execute_update`; and an update to a finished workflow is a NOT_FOUND error on both servers.
     A duplicate answer now gets 409 (or 410 if the first answer already ended the session).
     `SessionEngine.open_step` is gone: nothing needs it, and its answer could be stale at once.
+68. **The manager keeps no state: quota and ownership live on the workflows.** Each workflow carries
+    two search attributes, `TenantId` (what the quota counts) and `StartedBy` (who may reply, reject,
+    message and stop). Admission counts the tenant's running workflows through the visibility API; the
+    responder check reads `StartedBy` from `describe`. The SQLite table is gone. Rejected: keeping a
+    small ownership table and counting only the quota in visibility (two sources of truth that can
+    disagree after a failed or ambiguous start, which was exactly the bug class item 3 is about);
+    counting with a Temporal query (needs a worker per workflow).
+69. **Admission is one step per tenant inside a process, and `start` waits for visibility.** A lock per
+    tenant covers "count, then start". `TemporalEngine.start` then waits (up to 5 s, polling every
+    20 ms) until a count by workflow id finds the new session, because visibility is asynchronous:
+    without that wait a sequential second start counted 0 and was admitted past the limit (seen in a
+    flaky test, not assumed). Cross-process admission and a slower store remain open, in the README.
+70. **Tenant and user ids are restricted to `[A-Za-z0-9_.-]{1,64}`.** They go into a visibility query
+    and into workflow ids, so a quote or space could change the query. Refused with 422 at the API,
+    and again in the engine and manager. Tested with a query-altering tenant.
+71. **Manager and API tests run on the dev server in real time; timer tests start the workflow
+    directly on the time-skipping server.** The time-skipping server has no custom search attributes
+    (probed: "search attribute TenantId is not defined"). Short real timers (a 2 s waiting timer,
+    a 5 s limit) replace skipped time in the API tests; the multi-day and lifetime tests still skip
+    time, at workflow level, answering through the update. Each test uses a unique tenant, because the
+    dev server is shared and a workerless session keeps counting for its tenant.
+72. **"Ends by crash" means a workflow that fails** (its model asks for an action that does not
+    exist), reported as `failed`. A worker crash does not end a session, it resumes elsewhere (that is
+    what the crash tests show). The slot test covers finish, stop, expiry and failure.

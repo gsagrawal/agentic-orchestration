@@ -1,27 +1,17 @@
 """session-manager: admission, per-tenant quotas, and who may talk to which session.
 
-Admission is checked before the session is started. The manager keeps one small table
-(session -> tenant, user, active flag); it holds no call-by-call record. It reaches the thing that
-runs sessions only through the SessionEngine interface (engine.py), so it knows nothing about
-Temporal; see temporal_engine.py for the Temporal implementation.
+The manager keeps no state of its own. Which sessions exist, who owns them and how many a tenant has
+running are all asked of the engine (engine.py), which is where the sessions live. So a manager can
+restart, or fail halfway through a start, without leaving anything behind to disagree with the
+engine. It knows nothing about Temporal; see temporal_engine.py.
 """
-import sqlite3
+import asyncio
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent_scheduler_temporal.agent_store import DEFAULT_PATH, load_agent
-from agent_scheduler_temporal.db import txn
-from agent_scheduler_temporal.engine import SessionEngine, SessionEnded, SessionStatus
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    tenant     TEXT NOT NULL,
-    user       TEXT NOT NULL,           -- who started it; the only allowed responder (assumption)
-    active     INTEGER NOT NULL         -- 1 until we see the workflow is closed
-);
-"""
+from agent_scheduler_temporal.engine import SessionEngine, SessionEnded, SessionStatus, check_identifier
 
 
 class QuotaExceeded(Exception):
@@ -46,52 +36,33 @@ class Quotas:
 
 
 class SessionManager:
-    def __init__(self, engine: SessionEngine, db_path: str, quotas: Quotas, agents_path: Path = DEFAULT_PATH):
+    def __init__(self, engine: SessionEngine, quotas: Quotas, agents_path: Path = DEFAULT_PATH):
         self._engine = engine
-        self._db = db_path
         self._quotas = quotas
         self._agents_path = agents_path
-        conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(SCHEMA)
-        conn.close()
+        # One lock per tenant, so within this process "count, then start" is one step: two requests
+        # for the same tenant cannot both see room for the last slot. Across processes (or on an engine
+        # whose count lags) a few extra sessions can still slip in; that is a limit of counting in the
+        # engine instead of in a store with a transaction, and it is written down in the README.
+        self._tenant_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self, tenant: str, user: str, agent_id: str, version: int, message: str) -> str:
+        check_identifier(tenant, "tenant")
+        check_identifier(user, "user")
         agent = load_agent(agent_id, version, self._agents_path)  # pinned: copied into the input
-        await self._close_finished(tenant)
         session_id = f"{tenant}-{uuid.uuid4().hex[:10]}"
-        with txn(self._db) as c:  # check and insert in one transaction: no two starts both squeeze in
-            active = c.execute("SELECT COUNT(*) FROM sessions WHERE tenant = ? AND active = 1", (tenant,)).fetchone()[0]
-            if active >= self._quotas.limit(tenant):
-                raise QuotaExceeded(f"tenant {tenant} has {active} active sessions (limit {self._quotas.limit(tenant)})")
-            c.execute("INSERT INTO sessions VALUES (?, ?, ?, 1)", (session_id, tenant, user))
-        try:
-            await self._engine.start(session_id, tenant, agent, message)
-        except BaseException:
-            with txn(self._db) as c:
-                c.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            raise
+        async with self._tenant_locks.setdefault(tenant, asyncio.Lock()):
+            running = await self._engine.count_running(tenant)
+            if running >= self._quotas.limit(tenant):
+                raise QuotaExceeded(f"tenant {tenant} has {running} running sessions (limit {self._quotas.limit(tenant)})")
+            await self._engine.start(session_id, tenant, user, agent, message)
         return session_id
-
-    async def _close_finished(self, tenant: str) -> None:
-        """Quota counts sessions that are still running. Ask the engine which ones are not.
-        Bounded by the tenant's quota, since only active rows are looked at."""
-        with txn(self._db) as c:
-            ids = [r[0] for r in c.execute("SELECT session_id FROM sessions WHERE tenant = ? AND active = 1", (tenant,))]
-        for session_id in ids:
-            # NOT_FOUND: a row whose session never started (we died between insert and start).
-            if await self._engine.status(session_id) != SessionStatus.RUNNING:
-                with txn(self._db) as c:
-                    c.execute("UPDATE sessions SET active = 0 WHERE session_id = ?", (session_id,))
 
     async def status(self, tenant: str, session_id: str) -> tuple[SessionStatus, dict | None]:
         """Status and call counters (None when the session cannot answer right now). Any user of the
         session's tenant may look at it (ASSUMPTION); another tenant's session does not exist as far as
         the caller can tell."""
-        with txn(self._db) as c:
-            row = c.execute("SELECT tenant FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        if row is None or row[0] != tenant:
-            raise UnknownSession(session_id)
+        await self._owner_in_tenant(tenant, session_id)
         status = await self._engine.status(session_id)
         if status == SessionStatus.NOT_FOUND:
             return status, None
@@ -116,15 +87,18 @@ class SessionManager:
         await self._authorize(tenant, user, session_id, must_be_running=True)
         await self._engine.stop(session_id)
 
+    async def _owner_in_tenant(self, tenant: str, session_id: str) -> str:
+        """The session's owner, if it belongs to this tenant; otherwise it does not exist."""
+        owner = await self._engine.owner(session_id)
+        if owner is None or owner[0] != tenant:
+            raise UnknownSession(session_id)
+        return owner[1]
+
     async def _authorize(self, tenant: str, user: str, session_id: str, must_be_running: bool = False) -> None:
         """Tenant check, then responder check, then (for fire-and-forget calls) 'is it still running'.
         Order matters: another tenant's session must look like it does not exist. reply and reject do
         not need the last check: the engine says SessionEnded itself."""
-        with txn(self._db) as c:
-            row = c.execute("SELECT tenant, user FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-        if row is None or row[0] != tenant:
-            raise UnknownSession(session_id)
-        if row[1] != user:
+        if await self._owner_in_tenant(tenant, session_id) != user:
             raise NotResponder(session_id)
         if must_be_running and await self._engine.status(session_id) != SessionStatus.RUNNING:
             raise SessionEnded(session_id)

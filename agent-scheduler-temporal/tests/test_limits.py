@@ -39,7 +39,7 @@ def build(script, **kw) -> AgentVersion:
 
 async def test_waiting_session_expires_on_the_waiting_timer(env, tmp_path):
     async with System(env, tmp_path, "q-s7-a") as s:
-        sid = await s.start("asker")  # waits for a human, wait_expiry_s = 3600, nobody replies
+        sid = await s.start_direct("asker")  # waits for a human, wait_expiry_s = 3600, nobody replies
         await wait_until(lambda: s._is(sid, 0))
         await s.skip(1801)  # past the 1800 s waiting expiry
         result = await s.handle(sid).result()
@@ -51,14 +51,14 @@ async def test_waiting_session_expires_on_the_waiting_timer(env, tmp_path):
 async def test_waiting_sessions_hold_no_worker(env, tmp_path):
     # One activity slot. If a waiting session held a worker slot, a second session could not run.
     async with System(env, tmp_path, "q-s7-b", worker_options={"max_concurrent_activities": 1}) as s:
-        waiting = [await s.start("asker") for _ in range(3)]
+        waiting = [await s.start_direct("asker") for _ in range(3)]
         for sid in waiting:
             await wait_until(lambda sid=sid: s._is(sid, 0))  # open_step is set before request_human ends,
             await wait_until(lambda sid=sid: s.idle(sid))  # so wait for the notification activity to drain
-        busy = await s.start("mailer")
+        busy = await s.start_direct("mailer")
         assert (await s.handle(busy).result()).status == "finished"  # ran while three sessions waited
         for sid in waiting:  # leave nothing running: orphans would stall time skipping in later tests
-            await s.post(sid, "stop")
+            await s.stop_direct(sid)
             assert (await s.handle(sid).result()).status == "stopped"
 
 
@@ -66,18 +66,17 @@ async def test_waiting_sessions_hold_no_worker(env, tmp_path):
 
 async def test_a_multi_day_human_wait_works_with_the_default_timers(env, tmp_path):
     async with System(env, tmp_path, "q-s7-h") as s:
-        sid = await s.start("patient")  # no explicit timers: the defaults
+        sid = await s.start_direct("patient")  # no explicit timers: the defaults
         await wait_until(lambda: s._is(sid, 0))
         await s.skip(2 * 24 * 3600)  # two days with nobody answering
         assert (await s.handle(sid).describe()).status == WorkflowExecutionStatus.RUNNING
-        r = await s.post(sid, "replies", {"step": 0, "text": "yes"})
-        assert r.status_code == 202
+        await s.reply_direct(sid, 0, "yes")
         assert (await s.handle(sid).result()).status == "finished"
 
 
 async def test_a_wait_still_expires_at_the_default_waiting_timer_not_the_lifetime_limit(env, tmp_path):
     async with System(env, tmp_path, "q-s7-i") as s:
-        sid = await s.start("patient")
+        sid = await s.start_direct("patient")
         await wait_until(lambda: s._is(sid, 0))
         await s.skip(default_of('wait_expiry_s') + 1)  # past the default waiting timer
         assert (await s.handle(sid).result()).status == "expired"  # not TIMED_OUT
@@ -96,10 +95,10 @@ def test_a_waiting_timer_that_cannot_fit_inside_the_lifetime_limit_is_refused(wa
 
 async def test_the_lifetime_limit_stops_a_session_that_keeps_waiting_even_if_no_single_wait_expired(env, tmp_path):
     async with System(env, tmp_path, "q-s7-c") as s:
-        sid = await s.start("asker-twice")  # each wait may last 3000 s; the whole session may last 3600 s
+        sid = await s.start_direct("asker-twice")  # each wait may last 3000 s; the whole session may last 3600 s
         await wait_until(lambda: s._is(sid, 0))
         await s.skip(2000)
-        assert (await s.post(sid, "replies", {"step": 0, "text": "one"})).status_code == 202
+        await s.reply_direct(sid, 0, "one")
         await wait_until(lambda: s._is(sid, 1))
         await s.skip(2000)  # 4000 s since the start: past the limit, but this wait (2000 s old) has not expired
         with pytest.raises(WorkflowFailureError) as e:

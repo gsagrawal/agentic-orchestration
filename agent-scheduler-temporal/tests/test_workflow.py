@@ -155,9 +155,9 @@ async def test_counters_can_be_queried_while_the_session_runs(env, tmp_path):
     from tests.helpers import System, wait_until
 
     async with System(env, tmp_path, "q-cnt-a") as s:
-        sid = await s.start("asker")  # ask_human, then lookup, then finish
+        sid = await s.start_direct("asker")  # ask_human, then lookup, then finish
         await wait_until(lambda: s._is(sid, 0))
         live = await s.handle(sid).query(AgentSession.counters)
         assert (live.model_calls, live.tool_calls) == (1, 0)  # only the question so far
-        await s.post(sid, "replies", {"step": 0, "text": "yes"})
+        await s.reply_direct(sid, 0, "yes")
         assert (await s.handle(sid).result()).counters.tool_calls == 1

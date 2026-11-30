@@ -7,8 +7,15 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from agent_scheduler_temporal.agent_store import UnknownAgent
-from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
+from agent_scheduler_temporal.engine import (
+    IDENTIFIER_PATTERN, EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus,
+)
 from agent_scheduler_temporal.session_manager import NotResponder, QuotaExceeded, SessionManager, UnknownSession
+
+
+# Tenant and user ids are used in queries and ids, so a malformed one is refused (422) before anything runs.
+TENANT = Header(pattern=IDENTIFIER_PATTERN)
+USER = Header(pattern=IDENTIFIER_PATTERN)
 
 
 class StartRequest(BaseModel):
@@ -38,8 +45,8 @@ def create_app(manager: SessionManager) -> FastAPI:
     @app.post("/sessions", status_code=201)
     async def start_session(
         body: StartRequest,
-        x_tenant: str = Header(),
-        x_user: str = Header(),
+        x_tenant: str = TENANT,
+        x_user: str = USER,
     ):
         try:
             session_id = await manager.start(x_tenant, x_user, body.agent_id, body.version, body.message)
@@ -67,29 +74,29 @@ def create_app(manager: SessionManager) -> FastAPI:
         return {"accepted": True}
 
     @app.get("/sessions/{session_id}")
-    async def get_session(session_id: str, x_tenant: str = Header(), x_user: str = Header()):
+    async def get_session(session_id: str, x_tenant: str = TENANT, x_user: str = USER):
         try:
             status, counters = await manager.status(x_tenant, session_id)
         except UnknownSession:
             raise HTTPException(status_code=404, detail="no such session")
-        if status == SessionStatus.NOT_FOUND:  # we recorded it but the engine lost it: not a client error
-            raise HTTPException(status_code=502, detail="the session engine does not know this session")
+        if status == SessionStatus.NOT_FOUND:  # it vanished between the ownership check and now
+            raise HTTPException(status_code=404, detail="no such session")
         return {"session_id": session_id, "status": status.value, "counters": counters}
 
     @app.post("/sessions/{session_id}/replies", status_code=202)
-    async def post_reply(session_id: str, body: ReplyRequest, x_tenant: str = Header(), x_user: str = Header()):
+    async def post_reply(session_id: str, body: ReplyRequest, x_tenant: str = TENANT, x_user: str = USER):
         return await call(manager.reply(x_tenant, x_user, session_id, body.step, body.text))
 
     @app.post("/sessions/{session_id}/rejections", status_code=202)
-    async def post_rejection(session_id: str, body: RejectRequest, x_tenant: str = Header(), x_user: str = Header()):
+    async def post_rejection(session_id: str, body: RejectRequest, x_tenant: str = TENANT, x_user: str = USER):
         return await call(manager.reject(x_tenant, x_user, session_id, body.step, body.reason))
 
     @app.post("/sessions/{session_id}/messages", status_code=202)
-    async def post_message(session_id: str, body: MessageRequest, x_tenant: str = Header(), x_user: str = Header()):
+    async def post_message(session_id: str, body: MessageRequest, x_tenant: str = TENANT, x_user: str = USER):
         return await call(manager.message(x_tenant, x_user, session_id, body.message_id, body.text))
 
     @app.post("/sessions/{session_id}/stop", status_code=202)
-    async def post_stop(session_id: str, x_tenant: str = Header(), x_user: str = Header()):
+    async def post_stop(session_id: str, x_tenant: str = TENANT, x_user: str = USER):
         return await call(manager.stop(x_tenant, x_user, session_id))
 
     return app

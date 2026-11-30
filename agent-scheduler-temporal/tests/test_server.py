@@ -21,7 +21,7 @@ async def test_start_a_session_over_http_and_it_runs_to_the_end(dev_env, workers
     port = free_port()
     server = subprocess.Popen([
         sys.executable, "-m", "agent_scheduler_temporal.server", "--address", workers.address,
-        "--db", str(tmp_path / "sessions.db"), "--port", str(port), "--task-queue", workers.task_queue,
+        "--port", str(port), "--task-queue", workers.task_queue,
     ])
     workers.procs.append(server)  # cleaned up with the workers
     workers.spawn()

@@ -1,4 +1,7 @@
 """Step 4 tests (and later API tests): the session manager API with admission quotas."""
+import asyncio
+import uuid
+
 import httpx
 import pytest
 from temporalio.worker import Worker
@@ -13,9 +16,21 @@ from agent_scheduler_temporal.workflow import AgentSession
 
 
 @pytest.fixture
-def make_api(env, tmp_path):
+def env(dev_env):
+    """The manager keeps its state in search attributes, which only the dev server supports (the
+    time-skipping test server does not), so every test in this file runs on the dev server in real
+    time, with a unique tenant per test and short real timers where a timer is needed."""
+    return dev_env
+
+
+def uniq(name: str) -> str:
+    return f"{name}-{uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture
+def make_api(env):
     def make(quotas: Quotas, task_queue: str):
-        manager = SessionManager(TemporalEngine(env.client, task_queue), str(tmp_path / "sessions.db"), quotas)
+        manager = SessionManager(TemporalEngine(env.client, task_queue), quotas)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://api")
 
     return make
@@ -23,43 +38,75 @@ def make_api(env, tmp_path):
 
 async def test_tenant_over_quota_is_refused_and_other_tenants_are_not_affected(make_api):
     # No worker runs, so every started session stays running and keeps its quota slot.
-    api = make_api(Quotas(default_max_active=2, per_tenant={"small": 1}), "q-step4-a")
-    assert (await start(api, "acme")).status_code == 201
-    assert (await start(api, "acme")).status_code == 201
-    over = await start(api, "acme")
-    assert over.status_code == 429
-    assert (await start(api, "globex")).status_code == 201  # another tenant: unaffected
-    assert (await start(api, "small")).status_code == 201
-    assert (await start(api, "small")).status_code == 429  # per-tenant limit applies
+    acme, globex, small = uniq("acme"), uniq("globex"), uniq("small")
+    api = make_api(Quotas(default_max_active=2, per_tenant={small: 1}), uniq("q"))
+    assert (await start(api, acme)).status_code == 201
+    assert (await start(api, acme)).status_code == 201
+    assert (await start(api, acme)).status_code == 429
+    assert (await start(api, globex)).status_code == 201  # another tenant: unaffected
+    assert (await start(api, small)).status_code == 201
+    assert (await start(api, small)).status_code == 429  # the per-tenant limit applies
 
 
 async def test_unknown_agent_is_404_and_takes_no_quota(make_api):
-    api = make_api(Quotas(default_max_active=1), "q-step4-b")
-    assert (await start(api, "acme", agent="nope")).status_code == 404
-    assert (await start(api, "acme")).status_code == 201
+    tenant = uniq("acme")
+    api = make_api(Quotas(default_max_active=1), uniq("q"))
+    assert (await start(api, tenant, agent="nope")).status_code == 404
+    assert (await start(api, tenant)).status_code == 201
 
 
-async def test_a_quota_row_whose_workflow_never_started_does_not_block_the_tenant(make_api, tmp_path):
-    import sqlite3
+async def test_concurrent_starts_cannot_squeeze_past_the_quota(make_api):
+    tenant = uniq("acme")
+    api = make_api(Quotas(default_max_active=2), uniq("q"))
+    codes = sorted(r.status_code for r in await asyncio.gather(*(start(api, tenant) for _ in range(8))))
+    assert codes == [201, 201] + [429] * 6  # the check and the start are one step per tenant
 
-    api = make_api(Quotas(default_max_active=1), "q-step4-orphan")
-    # The manager died after inserting the row and before starting the workflow.
-    conn = sqlite3.connect(tmp_path / "sessions.db")
-    conn.execute("INSERT INTO sessions VALUES ('acme-ghost', 'acme', 'u1', 1)")
-    conn.commit()
-    conn.close()
-    assert (await start(api, "acme")).status_code == 201  # the dead row is released, not an error
+
+async def test_a_tenant_id_that_could_alter_the_quota_query_is_refused(make_api):
+    api = make_api(Quotas(default_max_active=1), uniq("q"))
+    for bad in ('acme" OR TenantId != "x', "acme space", "a" * 65):
+        r = await api.post("/sessions", json={"agent_id": "asker", "message": "x"}, headers={"X-Tenant": bad, "X-User": "u1"})
+        assert r.status_code == 422, bad
+
+
+@pytest.mark.parametrize("how", ["finished", "stopped", "expired", "crashed"])
+async def test_a_quota_slot_is_freed_however_the_session_ends(env, tmp_path, how):
+    """"crashed" is a session whose workflow fails (its model asks for an action that does not exist)."""
+    async with System(env, tmp_path, uniq("q"), quotas=Quotas(default_max_active=1)) as s:
+        agent = {"finished": "asker", "stopped": "asker", "expired": "asker-short", "crashed": "broken"}[how]
+        sid = await s.start(agent)
+        if how != "crashed":  # a crashed session is over before anyone can look
+            assert (await start(s.api, s.tenant, "u1", "asker")).status_code == 429  # the slot is taken
+        if how == "finished":
+            await wait_until(lambda: s._is(sid, 0))
+            await s.post(sid, "replies", {"step": 0, "text": "yes"})
+        elif how == "stopped":
+            await wait_until(lambda: s._is(sid, 0))
+            await s.post(sid, "stop")
+        # expired: nobody answers; the 2 s waiting timer runs out. crashed: nothing to do.
+        await wait_until(lambda: has_ended(s, sid), timeout=30)
+        assert await status_of(s, sid) == {"finished": "finished", "stopped": "stopped", "expired": "expired", "crashed": "failed"}[how]
+        # The count comes from the server's visibility store, which lags a moment behind the end.
+        async def slot_is_free():
+            return (await start(s.api, s.tenant, "u1", "asker")).status_code == 201
+
+        await wait_until(slot_is_free, timeout=15)
 
 
 async def test_quota_slot_is_freed_when_a_session_finishes(env, make_api, tmp_path):
-    api = make_api(Quotas(default_max_active=1), "q-step4-c")
-    first = await start(api, "acme")
+    tenant, queue = uniq("acme"), uniq("q")
+    api = make_api(Quotas(default_max_active=1), queue)
+    first = await start(api, tenant)
     assert first.status_code == 201
-    assert (await start(api, "acme")).status_code == 429
+    assert (await start(api, tenant)).status_code == 429
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")))
-    async with Worker(env.client, task_queue="q-step4-c", workflows=[AgentSession], activities=acts.all):
+    async with Worker(env.client, task_queue=queue, workflows=[AgentSession], activities=acts.all):
         await env.client.get_workflow_handle(first.json()["session_id"]).result()
-        assert (await start(api, "acme")).status_code == 201
+
+        async def slot_is_free():  # the count lags a moment behind the end
+            return (await start(api, tenant)).status_code == 201
+
+        await wait_until(slot_is_free, timeout=15)
 
 
 # ---------------------------------------------------------------- step 5: human, messages, stop
@@ -135,13 +182,13 @@ async def test_a_refused_reply_is_answered_at_once_even_while_a_tool_call_is_run
 
 async def test_reply_checks_tenant_and_responder(env, tmp_path):
     async with System(env, tmp_path, "q-s5-c") as s:
-        sid = await s.start("asker", tenant="acme", user="alice")
+        sid = await s.start("asker", user="alice")
         await wait_until(lambda: s._is(sid, 0))
         body = {"step": 0, "text": "x"}
-        assert (await s.post(sid, "replies", body, tenant="globex", user="alice")).status_code == 404
-        assert (await s.post(sid, "replies", body, tenant="acme", user="mallory")).status_code == 403
+        assert (await s.post(sid, "replies", body, tenant=s.other_tenant, user="alice")).status_code == 404
+        assert (await s.post(sid, "replies", body, user="mallory")).status_code == 403
         assert (await s.handle(sid).query(AgentSession.open_step)) == 0  # neither reached the workflow
-        assert (await s.post(sid, "replies", body, tenant="acme", user="alice")).status_code == 202
+        assert (await s.post(sid, "replies", body, user="alice")).status_code == 202
 
 
 async def test_reply_after_the_session_ended_is_gone(env, tmp_path):
@@ -204,9 +251,8 @@ async def test_reply_when_no_worker_can_answer_is_503_not_a_hang(env, tmp_path):
 
 async def test_reply_after_the_waiting_timer_expired_is_gone(env, tmp_path):
     async with System(env, tmp_path, "q-s5-i") as s:
-        sid = await s.start("asker")  # wait_expiry_s = 1800
+        sid = await s.start("asker-short")  # waits 2 s of real time, then expires
         await wait_until(lambda: s._is(sid, 0))
-        await s.skip(1801)
         assert (await s.handle(sid).result()).status == "expired"
         assert (await s.post(sid, "replies", {"step": 0, "text": "too late"})).status_code == 410
 
@@ -274,15 +320,15 @@ async def test_the_first_of_reply_and_reject_wins_and_the_other_is_refused(env, 
 
 # ---------------------------------------------------------------- status endpoint
 
-async def status_of(s, sid, tenant="acme", user="u1"):
-    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": tenant, "X-User": user})
+async def status_of(s, sid, tenant=None, user="u1"):
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": tenant or s.tenant, "X-User": user})
     assert r.status_code == 200, r.text
     assert r.json()["session_id"] == sid
     return r.json()["status"]
 
 
 async def counters_of(s, sid):
-    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "acme", "X-User": "u1"})
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": s.tenant, "X-User": "u1"})
     return r.json()["counters"]
 
 
@@ -321,10 +367,8 @@ async def test_status_says_how_each_session_ended(env, tmp_path):
 
 async def test_status_expired(env, tmp_path):
     async with System(env, tmp_path, "q-stat-b") as s:
-        sid = await s.start("asker")  # waiting timer 1800 s
-        await wait_until(lambda: s._is(sid, 0))
-        await s.skip(1801)
-        await wait_until(lambda: has_ended(s, sid))
+        sid = await s.start("asker-short")  # waiting timer 2 s, real time
+        await wait_until(lambda: has_ended(s, sid), timeout=30)
         assert await status_of(s, sid) == "expired"
 
 
@@ -337,11 +381,11 @@ async def test_status_timed_out(env, tmp_path):
 
 async def test_status_is_for_the_sessions_tenant_only(env, tmp_path):
     async with System(env, tmp_path, "q-stat-d") as s:
-        sid = await s.start("asker", tenant="acme", user="alice")
-        assert await status_of(s, sid, tenant="acme", user="bob") == "running"  # another user of the tenant
-        other = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "globex", "X-User": "alice"})
+        sid = await s.start("asker", user="alice")
+        assert await status_of(s, sid, user="bob") == "running"  # another user of the tenant
+        other = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": s.other_tenant, "X-User": "alice"})
         assert other.status_code == 404
-        missing = await s.api.get("/sessions/nope", headers={"X-Tenant": "acme", "X-User": "alice"})
+        missing = await s.api.get("/sessions/nope", headers={"X-Tenant": s.tenant, "X-User": "alice"})
         assert missing.status_code == 404
 
 
@@ -369,6 +413,6 @@ async def test_counters_are_still_there_for_a_session_that_timed_out(env, tmp_pa
 async def test_counters_are_null_when_no_worker_can_answer_but_the_status_still_is(env, tmp_path):
     s = System(env, tmp_path, "q-cnt-d", request_timeout_s=0.5)  # the worker is never started
     sid = await s.start("asker")
-    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": "acme", "X-User": "u1"})
+    r = await s.api.get(f"/sessions/{sid}", headers={"X-Tenant": s.tenant, "X-User": "u1"})
     assert r.status_code == 200
     assert r.json() == {"session_id": sid, "status": "running", "counters": None}

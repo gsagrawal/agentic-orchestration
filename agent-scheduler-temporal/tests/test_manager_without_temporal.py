@@ -19,10 +19,19 @@ class InMemoryEngine:
         self.fail_start = False
         self.unreachable = False
 
-    async def start(self, session_id, tenant, agent, message):
+    async def start(self, session_id, tenant, user, agent, message):
         if self.fail_start:
             raise RuntimeError("engine down")
-        self.sessions[session_id] = {"status": SessionStatus.RUNNING, "open_step": None, "agent": agent, "log": []}
+        self.sessions[session_id] = {
+            "status": SessionStatus.RUNNING, "open_step": None, "agent": agent, "log": [], "tenant": tenant, "user": user,
+        }
+
+    async def count_running(self, tenant):
+        return sum(1 for s in self.sessions.values() if s["tenant"] == tenant and s["status"] == SessionStatus.RUNNING)
+
+    async def owner(self, session_id):
+        s = self.sessions.get(session_id)
+        return (s["tenant"], s["user"]) if s else None
 
     async def status(self, session_id):
         return self.sessions[session_id]["status"] if session_id in self.sessions else SessionStatus.NOT_FOUND
@@ -62,8 +71,8 @@ def engine():
 
 
 @pytest.fixture
-def api(engine, tmp_path):
-    manager = SessionManager(engine, str(tmp_path / "m.db"), Quotas(default_max_active=2))
+def api(engine):
+    manager = SessionManager(engine, Quotas(default_max_active=2))
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://api")
 
 
@@ -132,17 +141,6 @@ async def test_ended_session_is_gone_and_unreachable_engine_is_503(api, engine):
     assert (await api.post(f"/sessions/{sid}/rejections", json={"step": 0, "reason": "x"}, headers=H())).status_code == 410
 
 
-async def test_a_session_the_engine_never_heard_of_does_not_block_the_tenant(api, engine, tmp_path):
-    import sqlite3
-
-    conn = sqlite3.connect(tmp_path / "m.db")  # the manager died after inserting, before starting
-    conn.execute("INSERT INTO sessions VALUES ('acme-ghost', 'acme', 'u1', 1)")
-    conn.commit()
-    conn.close()
-    assert (await start(api)).status_code == 201
-    assert (await start(api)).status_code == 201  # both slots usable: the ghost was released
-
-
 async def test_status_endpoint_reports_what_the_engine_says_to_the_sessions_tenant(api, engine):
     sid = (await start(api, user="alice")).json()["session_id"]
 
@@ -159,7 +157,7 @@ async def test_status_endpoint_reports_what_the_engine_says_to_the_sessions_tena
     assert (await api.get("/sessions/unknown", headers=H())).status_code == 404
 
 
-async def test_status_is_502_when_the_engine_lost_a_session_the_manager_recorded(api, engine):
+async def test_a_session_the_engine_no_longer_knows_is_simply_unknown(api, engine):
     sid = (await start(api)).json()["session_id"]
-    del engine.sessions[sid]  # the engine no longer knows it
-    assert (await api.get(f"/sessions/{sid}", headers=H())).status_code == 502
+    del engine.sessions[sid]  # the manager keeps no record, so there is nothing left to disagree
+    assert (await api.get(f"/sessions/{sid}", headers=H())).status_code == 404

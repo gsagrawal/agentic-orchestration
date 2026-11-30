@@ -1,10 +1,14 @@
 import asyncio
+import uuid
+from datetime import timedelta
 
 import httpx
 from temporalio.worker import Worker
 
 from agent_scheduler_temporal.activities import Activities
+from agent_scheduler_temporal.agent_store import DEFAULT_PATH, load_agent
 from agent_scheduler_temporal.api import create_app
+from agent_scheduler_temporal.models import ReplyUpdate, SessionInput
 from agent_scheduler_temporal.notifier import FakeNotifier
 from agent_scheduler_temporal.sandbox import FakeSandboxController
 from agent_scheduler_temporal.scripted_model import ScriptedModel
@@ -62,9 +66,11 @@ class System:
         self.sandbox = FakeSandboxController(str(tmp_path / "s.db"))
         acts = Activities(self.tools, self.sandbox, self.notifier, self.model)
         self.worker = Worker(env.client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all, **(worker_options or {}))
+        self.tenant = f"t-{uuid.uuid4().hex[:8]}"  # unique: the dev server is shared by many tests
+        self.other_tenant = self.tenant + "-other"
+        self.agents_path = agents_path or DEFAULT_PATH
         engine = TemporalEngine(env.client, task_queue, request_timeout_s)
-        manager = SessionManager(engine, str(tmp_path / "m.db"), quotas or Quotas(default_max_active=50),
-                                 **({"agents_path": agents_path} if agents_path else {}))
+        manager = SessionManager(engine, quotas or Quotas(default_max_active=50), agents_path=self.agents_path)
         self.api = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://api")
 
     async def __aenter__(self):
@@ -74,10 +80,29 @@ class System:
     async def __aexit__(self, *exc):
         await self.worker.__aexit__(*exc)
 
-    async def start(self, agent, tenant="acme", user="u1") -> str:
-        r = await start(self.api, tenant, user, agent)
+    async def start(self, agent, tenant=None, user="u1") -> str:
+        """Start through the manager and API. Needs the dev server: the manager keeps its state in
+        search attributes, which the time-skipping test server does not have."""
+        r = await start(self.api, tenant or self.tenant, user, agent)
         assert r.status_code == 201, r.text
         return r.json()["session_id"]
+
+    # The time-skipping server has no search attributes, so tests that need skipped time start the
+    # workflow directly (the same input the engine builds) and answer it directly.
+    async def start_direct(self, agent_name: str, version: int = 1) -> str:
+        sid = f"direct-{uuid.uuid4().hex[:8]}"
+        agent = load_agent(agent_name, version, self.agents_path)
+        await self.env.client.start_workflow(
+            AgentSession.run, SessionInput(sid, self.tenant, agent, "go"), id=sid, task_queue=self.task_queue,
+            execution_timeout=timedelta(seconds=agent.active_limit_s),
+        )
+        return sid
+
+    async def reply_direct(self, sid: str, step: int, text: str) -> None:
+        await self.handle(sid).execute_update(AgentSession.reply, ReplyUpdate(step, text))
+
+    async def stop_direct(self, sid: str) -> None:
+        await self.handle(sid).signal(AgentSession.stop)
 
     async def skip(self, seconds: float):
         """Jump the test server's clock. Needed because the manager starts the workflow, and time
@@ -94,7 +119,7 @@ class System:
     async def _is(self, sid, step):
         return await self.handle(sid).query(AgentSession.open_step) == step
 
-    def post(self, sid, path, body=None, tenant="acme", user="u1"):
-        return self.api.post(f"/sessions/{sid}/{path}", json=body, headers={"X-Tenant": tenant, "X-User": user})
+    def post(self, sid, path, body=None, tenant=None, user="u1"):
+        return self.api.post(f"/sessions/{sid}/{path}", json=body, headers={"X-Tenant": tenant or self.tenant, "X-User": user})
 
 

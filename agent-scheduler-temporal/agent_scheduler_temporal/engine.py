@@ -7,8 +7,16 @@ change. The executor side (workflow, activities, worker) is not behind this inte
 Temporal-specific part.
 
 Contract notes, so another implementation behaves the same way:
+- The engine is where sessions live: the manager keeps no state of its own. start() records who the
+  session belongs to (tenant and user); count_running() and owner() read that back. They must agree
+  with what start() was given, even if the manager restarts in between.
 - start() hands over the agent version, which is pinned for the session. It must not return before
-  the session is accepted, and it raises if it cannot be.
+  the session is accepted, and it raises if it cannot be. If it cannot tell whether the session was
+  started (a timeout, a lost response) it raises StartOutcomeUnknown, and the session may exist.
+- count_running(tenant) is the number of that tenant's sessions that have not ended. It may lag a
+  little behind start() on an engine with eventually consistent search; that is a limit of the
+  engine, not something the manager can fix.
+- owner(session_id) is (tenant, user) of a session, or None if the engine does not know it.
 - status() never raises for an unknown session; it returns NOT_FOUND. For a session that ended it
   says how it ended.
 - reply() and reject() answer the question the session is waiting on. They return only once the
@@ -22,6 +30,7 @@ Contract notes, so another implementation behaves the same way:
   tool_denied, tool_outcome_unknown, tool_calls_by_tool: {tool name: count}), or None if the session
   cannot answer right now. It never raises for that: a status page must not fail because of it.
 """
+import re
 from enum import Enum
 from typing import Protocol
 
@@ -42,6 +51,21 @@ class SessionStatus(Enum):
     NOT_FOUND = "not_found"  # the engine has never heard of it
 
 
+# Tenant and user ids end up in an engine query and in workflow ids, so they are restricted.
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9_.-]{1,64}$"
+_IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
+
+
+def check_identifier(value: str, what: str) -> str:
+    if not _IDENTIFIER.fullmatch(value):
+        raise ValueError(f"{what} must match {IDENTIFIER_PATTERN}")
+    return value
+
+
+class StartOutcomeUnknown(Exception):
+    """start() could not tell whether the session was started; it may exist."""
+
+
 class EngineUnavailable(Exception):
     """The session could not be reached or did not answer in time."""
 
@@ -55,7 +79,11 @@ class SessionEnded(Exception):
 
 
 class SessionEngine(Protocol):
-    async def start(self, session_id: str, tenant: str, agent: AgentVersion, message: str) -> None: ...
+    async def start(self, session_id: str, tenant: str, user: str, agent: AgentVersion, message: str) -> None: ...
+
+    async def count_running(self, tenant: str) -> int: ...
+
+    async def owner(self, session_id: str) -> tuple[str, str] | None: ...
 
     async def status(self, session_id: str) -> SessionStatus: ...
 

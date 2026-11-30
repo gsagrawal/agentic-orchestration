@@ -3,8 +3,13 @@
 Session id = workflow id. The manager is a Temporal *client*: it starts workflows and signals,
 queries and describes them. It never runs workflow code (that is the worker, worker.py).
 """
+import asyncio
 import dataclasses
 from datetime import timedelta
+
+from temporalio.api.enums.v1 import IndexedValueType
+from temporalio.api.operatorservice.v1 import AddSearchAttributesRequest
+from temporalio.common import SearchAttributeKey, SearchAttributePair, TypedSearchAttributes
 
 from temporalio.client import (
     Client, WorkflowExecutionStatus, WorkflowUpdateFailedError, WorkflowUpdateRPCTimeoutOrCancelledError,
@@ -12,10 +17,36 @@ from temporalio.client import (
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
-from agent_scheduler_temporal.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus
+from agent_scheduler_temporal.engine import (
+    EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, check_identifier,
+)
 from agent_scheduler_temporal.agent import AgentVersion
 from agent_scheduler_temporal.models import TASK_QUEUE, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput
 from agent_scheduler_temporal.workflow import AgentSession
+
+
+# Who a session belongs to, kept as search attributes on its workflow so that no other store is needed:
+# TenantId is what the quota counts, StartedBy is who may reply, reject, message and stop.
+TENANT_ID = SearchAttributeKey.for_keyword("TenantId")
+STARTED_BY = SearchAttributeKey.for_keyword("StartedBy")
+
+
+async def register_search_attributes(client: Client) -> None:
+    """Make TenantId and StartedBy known to the server. Idempotent. On a real cluster an operator
+    does this once; the dev server needs it every time it starts."""
+    try:
+        await client.operator_service.add_search_attributes(
+            AddSearchAttributesRequest(
+                namespace=client.namespace,
+                search_attributes={
+                    TENANT_ID.name: IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD,
+                    STARTED_BY.name: IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD,
+                },
+            )
+        )
+    except RPCError as e:
+        if e.status != RPCStatusCode.ALREADY_EXISTS:
+            raise
 
 
 # How a workflow that returned normally ended: SessionResult.status (see models.py).
@@ -38,6 +69,12 @@ TEMPORAL_STATUS = {
 }
 
 
+# Visibility (the store that count_workflows reads) is updated a moment after a workflow starts or ends.
+# start() waits up to this long for the new session to show up, so the next quota check sees it.
+VISIBILITY_WAIT_S = 5.0
+VISIBILITY_POLL_S = 0.02
+
+
 class TemporalEngine:
     def __init__(
         self, client: Client, task_queue: str = TASK_QUEUE, request_timeout_s: float = 5.0, continue_after_steps: int = 0
@@ -47,15 +84,47 @@ class TemporalEngine:
         self._task_queue = task_queue
         self._request_timeout = timedelta(seconds=request_timeout_s)
 
-    async def start(self, session_id: str, tenant: str, agent: AgentVersion, message: str) -> None:
+    async def start(self, session_id: str, tenant: str, user: str, agent: AgentVersion, message: str) -> None:
+        check_identifier(tenant, "tenant")
+        check_identifier(user, "user")
         await self._client.start_workflow(
             AgentSession.run,
             SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps),
             id=session_id,
             task_queue=self._task_queue,
+            search_attributes=TypedSearchAttributes([
+                SearchAttributePair(TENANT_ID, tenant),
+                SearchAttributePair(STARTED_BY, user),
+            ]),
             # The active-run limit is Temporal's workflow execution timeout (see models.AgentVersion).
             execution_timeout=timedelta(seconds=agent.active_limit_s),
         )
+        await self._wait_until_visible(session_id)
+
+    async def _wait_until_visible(self, session_id: str) -> None:
+        """Read-your-writes for the quota: return once a count by workflow id finds the new session.
+        If it does not show up in time the session is still started; the quota just lags."""
+        deadline = asyncio.get_running_loop().time() + VISIBILITY_WAIT_S
+        while asyncio.get_running_loop().time() < deadline:
+            if (await self._client.count_workflows(f'WorkflowId = "{session_id}"')).count:
+                return
+            await asyncio.sleep(VISIBILITY_POLL_S)
+
+    async def count_running(self, tenant: str) -> int:
+        """Running sessions of a tenant, from the server's visibility store."""
+        check_identifier(tenant, "tenant")  # it goes into the query text
+        result = await self._client.count_workflows(f'{TENANT_ID.name} = "{tenant}" AND ExecutionStatus = "Running"')
+        return result.count
+
+    async def owner(self, session_id: str) -> tuple[str, str] | None:
+        try:
+            desc = await self._client.get_workflow_handle(session_id).describe()
+        except RPCError as e:
+            if e.status == RPCStatusCode.NOT_FOUND:
+                return None
+            raise
+        tenant, user = desc.typed_search_attributes.get(TENANT_ID), desc.typed_search_attributes.get(STARTED_BY)
+        return (tenant, user) if tenant and user else None  # a workflow started some other way has no owner
 
     async def status(self, session_id: str) -> SessionStatus:
         try:
