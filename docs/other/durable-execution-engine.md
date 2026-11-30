@@ -1,10 +1,8 @@
 # Durable Execution Engine — Decision Record (Working)
 
 Status: **OPEN** — leaning toward option 1 or option 4 below, final call deferred
-to a cost + data-scale calculation (tracked as NFR12 in [requirements.md](requirements.md)).
+to a cost + data-scale calculation (NFR12).
 
-Referenced from: [requirements.md](requirements.md) §4 (ERD) and §5 (Open Items).
-Indexed as **MC-1** in [major_calls.md](major_calls.md).
 
 ## Kubernetes-native-or-justify (NFR13)
 
@@ -86,7 +84,7 @@ and 4 deferred to the cost + data-scale calculation below.
 
 ## Next step: cost + data-scale calculation
 
-Tracked as NFR12 in requirements.md. Needs, side by side for Temporal
+Tracked as NFR12. Needs, side by side for Temporal
 (self-hosted) vs. custom-build:
 - Infra cost at 10k+ tool calls/sec peak, with 10x headroom (NFR1)
 - Event-history / state storage growth under projected throughput and

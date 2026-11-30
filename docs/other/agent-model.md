@@ -1,11 +1,8 @@
 # What Is an Agent? — Open Discussion
 
-Status: **OPEN** — foundational, blocks/revises both the ERD in
-[requirements.md](requirements.md) and the lean in
+Status: **OPEN** — foundational, blocks/revises both the [ERD](https://claude.ai/artifact/3hDY2yjae6a6yJB4SvdtjF#da588cf8-4f84.mgg5jg4tjhj.11079) and the lean in
 [language-and-framework-choice.md](language-and-framework-choice.md).
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items).
-Indexed as **MC-2** and **MC-4** in [major_calls.md](major_calls.md).
 
 ## Why this came up
 

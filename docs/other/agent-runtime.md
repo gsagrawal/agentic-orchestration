@@ -1,9 +1,7 @@
 # Agent Runtime / Integration Surface — Open Discussion
 
-Status: **OPEN**, newly identified, with a strong lean. Indexed as **MC-5**
-in [major_calls.md](major_calls.md).
+Status: **OPEN**, newly identified, with a strong lean.
 
-Referenced from: [requirements.md](requirements.md) §5 (Open Items).
 Realizes the two-choke-point contract from [assumptions.md](assumptions.md)
 at the code/infrastructure level.
 

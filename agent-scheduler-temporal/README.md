@@ -72,9 +72,19 @@ Temporal has three roles. This project uses each one for one part:
   The next task can go to a different worker. That is why a killed worker does not lose the session.
 - **Activities run in the executor too**, but each one is its own task that Temporal can retry on
   another worker.
-- **This replaces the reconciler and the epoch** in `../docs/service-architecture.md`. Starting a
-  workflow puts work on a queue for any live worker. Temporal's retries do the recovery. The attempt
-  number of an activity does the job the epoch did.
+- **This is Option A in `../docs/service-architecture.md`** (Temporal, chosen for the first implementation).
+  Option B (a state table, a reconciler and an epoch) is not used here. Starting a workflow puts work
+  on a queue for any live worker, Temporal's retries do the recovery, and the activity attempt number
+  does the job the epoch does in Option B.
+- **Where this code differs from that document, on purpose:**
+  - The document sends a human's response or rejection as a signal. Here they are **updates** with a
+    validator, so the caller learns at once whether they were taken (`DESIGN_CHOICES.md`, item 67).
+  - The document says the manager cancels a session. Here it sends a **stop signal**, which the workflow
+    acts on at the next step boundary, so a tool call that is running is never cut off.
+  - The document says the deadline is a workflow timer. Here the workflow **checks the deadline at each
+    step boundary** and caps each human wait, so it can clean up (item 74). Temporal's execution timeout
+    is only a longer backstop.
+  - I did not check the rest of that document against this code.
 - **Who runs Temporal?** Nothing here runs it as a service. The tests, demo and benchmark start a
   throwaway single-node dev server. `agent_executor/worker.py` and `session_manager/main.py` take `--address` (default
   `localhost:7233`) and expect a server there. In production it would be a Temporal cluster or Temporal
