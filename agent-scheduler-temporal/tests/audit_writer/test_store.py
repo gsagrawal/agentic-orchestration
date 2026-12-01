@@ -1,4 +1,5 @@
 """The audit store and the writer against a real Postgres (see conftest.py)."""
+import dataclasses
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -219,8 +220,9 @@ def test_run_forever_survives_a_database_outage_and_stops_on_request(audit_db, t
 
 
 def test_an_event_the_database_could_never_take_is_set_aside_with_its_own_position_and_the_batch_goes_on(audit_db, store):
-    nul = event(1, args={"cmd": "a\x00b"})  # Postgres refuses a NUL in text and jsonb
-    surrogate = event(2, tool="x\ud800y")  # and a lone surrogate
+    # make_event now cleans these out, so build the events as a buggy or hostile producer could: straight from the dataclass.
+    nul = dataclasses.replace(event(1), args={"cmd": "a\x00b"})  # Postgres refuses a NUL in text and jsonb
+    surrogate = dataclasses.replace(event(2), tool="x\ud800y")  # and a lone surrogate
     assert store.write_batch(SRC, [event(0), nul, surrogate, event(3)], "99", [], positions=["0", "10", "20", "30"]) == 2
     assert rows(audit_db[0]) == ["acme-s:0:executor.authorize", "acme-s:3:executor.authorize"]
     letters = rows(audit_db[0], "SELECT position || '|' || error FROM audit_dead_letters ORDER BY id")
@@ -234,7 +236,7 @@ def test_the_writer_counts_events_it_had_to_set_aside(audit_db, tmp_path):
     path = str(tmp_path / "audit.jsonl")
     pub = FileAuditPublisher(path)
     pub.publish(event(0))
-    pub.publish(event(1, args={"cmd": "a\x00b"}))
+    pub.publish(dataclasses.replace(event(1), args={"cmd": "a\x00b"}))  # a producer that did not clean it
     store = PostgresAuditStore(audit_db[1])
     writer = AuditWriter(FileSource(path), store)
     while writer.run_once():
