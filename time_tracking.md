@@ -27,6 +27,7 @@ High-level, one row per working session — not per topic or per message.
 | 2026-12-01 | — | — | 30 min | Submission prep: wrote the AI usage log ([docs/ai_usage.md](docs/ai_usage.md)) from the detailed log, reviewed the ERD again for missing pieces, cases for demo |
 | 2026-12-01 | — | — | 15 min | Ran all the demos one after the other (`make demo`), fixed the one that blocked the next |
 | 2026-12-01 | — | — | 30 min | More code reviews, demos and cleanup |
+| 2026-12-01 | — | — | 15 min | More code review and fixes |
 
 ## How to use this
 
