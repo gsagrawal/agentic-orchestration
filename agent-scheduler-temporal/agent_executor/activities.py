@@ -101,7 +101,9 @@ class Activities:
             done = await self._log_get(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT)
             if done is not None:  # an earlier attempt finished and stored the result: do not touch the tool again
                 return done.payload
-            # Before the effect. A request with no result after a crash means the effect may have happened.
+            # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
+            # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
+            # evidence that the effect may have happened.
             await self._log_append(Entry(
                 call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
                 {"tool": call.tool, "args": call.args, "key": key}))

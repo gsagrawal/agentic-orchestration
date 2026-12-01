@@ -48,8 +48,10 @@ def test_scrub_removes_secrets(secret):
 def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
     prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
     assert scrub_text(prose) == prose
-    assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": ""}) == {
-        "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": ""}
+    assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": "",
+                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5}) == {
+        "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": "",
+        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5}
 
 
 def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():

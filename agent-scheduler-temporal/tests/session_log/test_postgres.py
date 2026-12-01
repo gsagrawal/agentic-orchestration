@@ -9,7 +9,7 @@ from session_log.blobs import LocalBlobStore
 from session_log.config import SessionLogConfig
 from session_log.crypto import Cipher, SharedKeyProvider
 from session_log.models import Entry, Kind, SessionClosed, StaleAttempt
-from session_log.postgres import PostgresSessionLog, SessionLogPurger
+from session_log.postgres import PostgresSessionLog, PurgeFailed, SessionLogPurger
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -234,9 +234,24 @@ def test_a_purge_that_fails_part_way_is_finished_by_the_next_run(parts):
         raise OSError("the object store is down")
 
     blobs.delete_prefix = failing
-    with pytest.raises(OSError):
+    with pytest.raises(PurgeFailed):
         purger.purge_expired(NOW)
     assert log.read("acme", "p1") == []  # the entries are gone, nothing points at a deleted blob
     blobs.delete_prefix = real
     assert purger.purge_expired(NOW) == 1  # the session row was kept, so the next run finishes the job
     assert real("acme/p1/") == 0 and purger.purge_expired(NOW) == 0
+
+
+def test_one_tenants_purge_failure_does_not_stop_the_others(parts):
+    log, purger, blobs, _ = parts
+    for tenant in ("bad", "good"):
+        log.append(entry(tenant=tenant, session="s", v="q" * 500))
+        log.close_session(tenant, "s", NOW - timedelta(days=40))
+    real = blobs.delete_prefix
+    blobs.delete_prefix = lambda prefix: (_ for _ in ()).throw(OSError("down")) if prefix.startswith("bad/") else real(prefix)
+    with pytest.raises(PurgeFailed) as e:  # reported, so a scheduled job fails loudly...
+        purger.purge_expired(NOW)
+    assert "bad" in str(e.value) and "purged 1 sessions" in str(e.value)
+    assert log.read("good", "s") == []  # ...but the healthy tenant was purged
+    blobs.delete_prefix = real
+    assert purger.purge_expired(NOW) == 1  # and the failed one is finished next time

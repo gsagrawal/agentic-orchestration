@@ -218,21 +218,23 @@ class AgentSession:
             evicted = True
             raise
         finally:
-            if sandbox_used and not continuing and not evicted:
-                await workflow.execute_activity_method(
-                    Activities.stop_sandbox, inp.session_id,
-                    start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
-                )
-            if not continuing and not evicted and workflow.patched("close-session-log"):
-                # Starts the session log's retention clock. A no-op when no session log is configured.
-                # `patched`: a session started before this existed replays without the extra activity.
-                try:
+            try:
+                if sandbox_used and not continuing and not evicted:
                     await workflow.execute_activity_method(
-                        Activities.close_session_log, SessionEnd(inp.session_id, inp.tenant),
-                        start_to_close_timeout=SHORT_TIMEOUT, retry_policy=CLOSE_LOG_RETRY,
+                        Activities.stop_sandbox, inp.session_id,
+                        start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
                     )
-                except ActivityError:
-                    pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
+            finally:  # whatever happened to the sandbox, the log's retention clock must still start
+                if not continuing and not evicted and workflow.patched("close-session-log"):
+                    # A no-op when no session log is configured. `patched`: a session started before this existed
+                    # replays without the extra activity.
+                    try:
+                        await workflow.execute_activity_method(
+                            Activities.close_session_log, SessionEnd(inp.session_id, inp.tenant),
+                            start_to_close_timeout=SHORT_TIMEOUT, retry_policy=CLOSE_LOG_RETRY,
+                        )
+                    except ActivityError:
+                        pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
     @staticmethod

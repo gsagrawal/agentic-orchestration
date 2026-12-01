@@ -19,7 +19,8 @@ _PATTERNS = [
     (re.compile(r"(?i)((?:api[_-]?key|secret|token|passw(?:or)?d)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]{4,})"), r"\g<1>" + REDACTED),
 ]
 # A dict key that names a secret: its value is redacted whatever it looks like.
-_SECRET_KEY = re.compile(r"(?i)api[_-]?key|secret|token|passw(?:or)?d|authorization|credential|private[_-]?key")
+# It must END with the word, so "access_token" and "client_secret" match and "token_count" does not.
+_SECRET_KEY = re.compile(r"(?i)(api[_-]?key|secret|token|passw(?:or)?d|authorization|credential|private[_-]?key)s?$")
 
 
 def scrub_text(text: str) -> str:
@@ -30,7 +31,7 @@ def scrub_text(text: str) -> str:
 
 def scrub(value):
     """Scrubs every string in a JSON-like value (dicts, lists, strings); other values pass through. In a dict, a
-    value under a key such as "password" or "api_key" is redacted outright (nested dicts and lists are still walked)."""
+    value under a key such as "password", "api_key" or "access_token" is redacted outright (nested dicts and lists are still walked)."""
     if isinstance(value, str):
         return scrub_text(value)
     if isinstance(value, dict):

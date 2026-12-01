@@ -133,6 +133,10 @@ class PostgresSessionLog:
         return Entry(tenant, session_id, step, Kind(kind), attempt, json.loads(plaintext))
 
 
+class PurgeFailed(Exception):
+    """The purge ran for every tenant it could; this lists the ones that failed. They are retried on the next run."""
+
+
 class SessionLogPurger:
     """Deletes the sessions whose retention has run out. Runs as its own role, on a schedule, not in the executor."""
 
@@ -151,24 +155,34 @@ class SessionLogPurger:
         retention plus the grace period have passed since it started and nothing has been written since."""
         with self._pool.connection() as conn:
             tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions").fetchall()]
-        purged = 0
+        purged, failures = 0, []
         for tenant in tenants:
-            retention = timedelta(days=self._config.retention_days(tenant))
-            ended_before = now - retention
-            started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
-            while True:
-                with self._pool.connection() as conn:
-                    sessions = [r[0] for r in conn.execute(
-                        "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND"
-                        " ((s.ended_at IS NOT NULL AND s.ended_at < %s) OR (s.ended_at IS NULL AND s.started_at < %s"
-                        # a session that never closed but is still writing is alive, however old it is
-                        "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
-                        "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
-                        (tenant, ended_before, started_before, started_before, self._batch)).fetchall()]
-                if not sessions:
-                    break
-                self._delete(tenant, sessions)
-                purged += len(sessions)
+            try:
+                purged += self._purge_tenant(tenant, now)
+            except Exception as e:  # one tenant's failure (say, its blob store) must not stop the others' purge
+                failures.append(f"{tenant}: {e!r}")
+        if failures:
+            raise PurgeFailed(f"purged {purged} sessions; failed for {'; '.join(failures)}")
+        return purged
+
+    def _purge_tenant(self, tenant: str, now: datetime) -> int:
+        purged = 0
+        retention = timedelta(days=self._config.retention_days(tenant))
+        ended_before = now - retention
+        started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
+        while True:
+            with self._pool.connection() as conn:
+                sessions = [r[0] for r in conn.execute(
+                    "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND"
+                    " ((s.ended_at IS NOT NULL AND s.ended_at < %s) OR (s.ended_at IS NULL AND s.started_at < %s"
+                    # a session that never closed but is still writing is alive, however old it is
+                    "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
+                    "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
+                    (tenant, ended_before, started_before, started_before, self._batch)).fetchall()]
+            if not sessions:
+                break
+            self._delete(tenant, sessions)
+            purged += len(sessions)
         return purged
 
     def _delete(self, tenant: str, sessions: list[str]) -> None:
