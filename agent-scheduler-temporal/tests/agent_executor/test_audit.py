@@ -77,6 +77,21 @@ async def test_when_the_audit_stream_is_down_the_call_is_not_made_and_the_model_
     assert down.attempts == 10  # five tries for each of the two calls, then give up
 
 
+async def test_the_event_time_is_the_workflow_time_so_a_retry_repeats_it_exactly(env, tool_service, tmp_path, sink):
+    sid, result, handle = await run(env, tool_service, tmp_path, [tool("lookup"), tool("lookup"), {"do": "finish"}], sink)
+    first, second = sink.read_all()
+    assert first.ts != second.ts and first.ts.endswith("+00:00")  # workflow time moves on between steps
+    # What the retry sees is the activity input recorded in the history: the same ts however many attempts there are.
+    from temporalio.api.enums.v1 import EventType
+    from temporalio.converter import DataConverter
+    scheduled = []
+    async for ev in handle.fetch_history_events():
+        if ev.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED and ev.activity_task_scheduled_event_attributes.activity_type.name == "audit_tool_call":
+            [c] = await DataConverter.default.decode(ev.activity_task_scheduled_event_attributes.input.payloads)
+            scheduled.append(c["ts"])
+    assert scheduled == [first.ts, second.ts]
+
+
 async def test_a_short_outage_is_ridden_out_and_leaves_one_record(env, tool_service, tmp_path, sink):
     flaky = FailingAudit(sink, failures=2)
     sid, result, _ = await run(env, tool_service, tmp_path, [tool("set_value", k="a", v="1"), {"do": "finish"}], flaky)
@@ -103,7 +118,8 @@ async def test_the_workflow_still_replays_with_audit_on(env, tool_service, tmp_p
 
 
 def call(**over):
-    base = dict(session_id="s1", tenant="acme", user="u", agent_id="a", agent_version=1, step=0, tool="lookup", args={}, decision="allowed")
+    base = dict(session_id="s1", tenant="acme", user="u", agent_id="a", agent_version=1, step=0, tool="lookup", args={}, decision="allowed",
+                ts="2026-01-01T00:00:00+00:00")
     return AuditCall(**{**base, **over})
 
 

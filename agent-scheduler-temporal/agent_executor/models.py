@@ -49,6 +49,7 @@ class AuditCall:
     tool: str
     args: dict
     decision: str  # "allowed" or "denied"
+    ts: str  # workflow time (ISO 8601): the same on every retry, so a retried event is byte-identical to the first
     reason: str = ""
 
 

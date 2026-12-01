@@ -268,7 +268,7 @@ class AgentSession:
             await workflow.execute_activity_method(
                 Activities.audit_tool_call,
                 AuditCall(inp.session_id, inp.tenant, inp.user, inp.agent.agent_id, inp.agent.version, step, str(tool), args,
-                          decision, reason),
+                          decision, workflow.now().isoformat(), reason),
                 start_to_close_timeout=SHORT_TIMEOUT, retry_policy=AUDIT_RETRY,
             )
             return True

@@ -99,7 +99,7 @@ class Activities:
             return
         try:
             event = make_event(
-                event_id=f"{call.session_id}:{call.step}:{LOG_POINT_AUTHORIZE}", ts=datetime.now(timezone.utc).isoformat(),
+                event_id=f"{call.session_id}:{call.step}:{LOG_POINT_AUTHORIZE}", ts=call.ts,
                 tenant=call.tenant, user=call.user, agent_id=call.agent_id, agent_version=call.agent_version,
                 session_id=call.session_id, step=call.step, log_point=LOG_POINT_AUTHORIZE, tool=call.tool,
                 decision=call.decision, reason=call.reason, args=call.args)
