@@ -23,6 +23,7 @@
 | 10 | Brainstorm which slice of the system to build first, and which would be faster. | It leaned towards sandbox execution: the scheduler would take longer, while execution could be done in 2-3 hours. | Picked the scheduler anyway, because I found that problem more exciting. |
 | 11 | Build the scheduler and runtime on Temporal with tests, review the PR and fix issues until satisfied, then refactor into a proper structure. | The code, bug fixes it found itself, and many tests covering all scenarios. | Accepted, with a note that the design still needs improving. |
 | 12 | Improve the code design and write more demo cases (I gave explicit asks for each). | It made the design changes and generated the demo cases. | Accepted. |
+| 13 | Final review of the code and design. | Suggested several small changes and pointed out a few missing pieces. | Reviewed them and fixed them (15 minutes). |
 
 ## Three places I overrode or corrected AI output
 
