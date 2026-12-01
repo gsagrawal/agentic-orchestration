@@ -5,6 +5,7 @@ Timing: heartbeat timeout is 3 s (models.py), so each recovery takes a few secon
 """
 import asyncio
 import os
+import signal
 
 import pytest
 
@@ -110,7 +111,7 @@ async def test_a_frozen_worker_cannot_cause_a_second_effect_when_it_wakes(dev_en
     assert result.status == "finished"
     assert tools.ledger.count("zombie-1:0") == 1
 
-    a.send_signal(18)  # SIGCONT: the zombie resumes and calls the tool service with attempt 1
+    a.send_signal(signal.SIGCONT)  # the zombie resumes and calls the tool service with attempt 1
     # Every attempt the zombie made is lower than the attempt that did the work, and was rejected.
     # (Usually 1 and 2: the frozen worker's pending poll is handed the retry too, and it cannot run it.)
     winning = max(attempt for attempt, _ in tools.attempts("zombie-1:0"))
@@ -142,7 +143,7 @@ async def test_a_worker_frozen_after_the_fence_check_causes_no_duplicate_effect(
     assert [m["status"] for m in result.history if m["role"] == "tool"][0] == step0_status
     assert tools.ledger.count(key) == effects_while_frozen  # while A is still frozen
 
-    a.send_signal(18)  # SIGCONT
+    a.send_signal(signal.SIGCONT)
     await wait_until(lambda: (key, 1) in tools.fenced(), timeout=30)  # A tried to record its result: rejected
     assert tools.ledger.count(key) == 1  # exactly one effect in the end
     assert tools.ledger.duplicates() == []

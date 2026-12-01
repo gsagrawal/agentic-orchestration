@@ -26,19 +26,38 @@ happens twice.
 ```
 make test               # unit tests, Temporal test environment with time skipping (~80 s)
 make test-integration   # real processes: kill -9, SIGTERM, zombies, chaos, HTTP server (~4 min)
-make demo               # run one session to the end on a worker process
+make demo               # start the three servers, run one session over HTTP, check the result (servers stay up)
+make demo-hitl          # same, with an agent that asks a human and carries on after the reply
 make bench              # print the measurements below (several minutes)
 make docs               # refresh session_manager/docs/openapi.json from the code
 ```
 
 Install with `pip install -r requirements.txt`, and run the `make` commands from this folder.
 
-To run the two services yourself, against a Temporal server on `localhost:7233`:
+To run the services yourself, each in the background (pid and log in `.run/`):
 
 ```
-python -m agent_executor.worker --address localhost:7233 --data-dir /tmp/rt   # the executor (a worker)
-python -m session_manager.main --address localhost:7233                        # the HTTP API
+make temporal-start     # Temporal dev server on localhost:7233 (first start downloads it)
+make executor-start     # the agent executor (a worker), default settings, fake files in .run/data
+make manager-start      # the HTTP API on http://127.0.0.1:8000, API docs at /docs
+make servers-start      # all three      (make servers-stop stops all three; each has its own -stop)
 ```
+
+Then call the API (ingress is faked, so the tenant and user come in headers):
+
+```
+curl -X POST localhost:8000/sessions -H 'X-Tenant: acme' -H 'X-User: alice' -H 'Content-Type: application/json' \
+  -d '{"agent_id":"researcher","message":"Check the weather and report."}'
+curl localhost:8000/sessions/<session_id> -H 'X-Tenant: acme' -H 'X-User: alice'
+```
+
+`make demo` does exactly this from `scripts/demo.py` and then checks the outcome: the session finished,
+the tool counts are right, and no tool effect happened twice. `make demo-hitl` uses the `asker` agent: it checks that
+the session waits with no tool run, that another user's reply gets 403, and that the session finishes after the
+right user's reply.
+
+Without `make`: `python -m agent_executor.main` and `python -m session_manager.main` (both take `--address`).
+`python -m agent_executor.worker` is the same executor with `--data-dir` required.
 
 The Temporal servers (the test server and the dev server) are downloaded by the `temporalio` package
 the first time they are used (`WorkflowEnvironment.start_time_skipping()` and `.start_local()`). You need
@@ -78,7 +97,7 @@ Temporal has three roles. This project uses each one for one part:
   does the job the epoch does in Option B.
 - **Where this code differs from that document, on purpose:**
   - The document sends a human's response or rejection as a signal. Here they are **updates** with a
-    validator, so the caller learns at once whether they were taken (`DESIGN_CHOICES.md`, item 67).
+    validator, so the caller learns at once whether they were taken (`DESIGN_CHOICES.md`, "Human interaction").
   - The document says the manager cancels a session. Here it sends a **stop signal**, which the workflow
     acts on at the next step boundary, so a tool call that is running is never cut off.
   - The document says the deadline is a workflow timer. Here the workflow **checks the deadline at each
@@ -92,29 +111,8 @@ Temporal has three roles. This project uses each one for one part:
 
 ### The engine interface
 
-The session manager's service talks to the thing that runs sessions only through `SessionEngine`
-(`session_manager/service/engine.py`). It has these calls: `start`, `status`, `counters`, `reply`, `reject`,
-`message`, `stop`, plus `count_running` and `owner`.
-
-`TemporalClient` (`session_manager/client/temporal_client.py`) is the one implementation, and the only file in
-the session manager that imports `temporalio`. It does not import the executor either. It knows the executor
-only through `shared/contract.py`: the names of the workflow and of what it accepts, and the data that crosses
-between the two services. The executor's workflow binds its handlers to the same names.
-
-To replace Temporal with an API call or a message queue, write another class with those calls and change one
-line in `session_manager/main.py`. The handler, the service and the repo do not change. Two tests keep this true:
-
-- `tests/session_manager/test_manager_without_temporal.py` runs the whole manager and API against an in-memory
-  engine.
-- `tests/architecture/test_boundaries.py` reads the imports and fails, naming the import, if any part reaches
-  further than its rule allows (for example the handler importing the client, or the executor importing the
-  session manager).
-
-Settings that only the executor cares about, such as `continue_after_steps`, belong to the client
-(`TemporalClient(continue_after_steps=...)`), not to the agent definition.
-
-Only the session manager is behind this interface. The workflow, the activities and the worker are the
-Temporal-specific part, and would be rewritten for another engine.
+The session manager reaches Temporal only through `SessionEngine` (`session_manager/service/engine.py`);
+`TemporalClient` is the one implementation, so another engine means one new class (enforced by `tests/architecture/`).
 
 ## HTTP API
 
@@ -378,7 +376,7 @@ What the numbers say, and what they do not:
   the 3 s heartbeat timeout plus the 1 s first retry delay. The spread is tiny because both are fixed
   timers, and the surviving worker was already polling. It would be longer if no worker were free. With
   a frozen worker (not a killed one), its waiting poll can be handed the retry too (see
-  `DESIGN_CHOICES.md`, item 30).
+  `DESIGN_CHOICES.md`, "Crash handling").
 - **Finishing takes about 6 s longer than the restart.** The retried tool call sleeps 2 s, and the
   2 s sticky-queue timeout may add to it. That split was not measured, and about 2 s of the 6 is
   unexplained.

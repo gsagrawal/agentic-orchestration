@@ -12,7 +12,7 @@ from session_manager.service.manager import NotResponder, QuotaExceeded, Session
 
 
 def create_app(manager: SessionManager) -> FastAPI:
-    app = FastAPI(title="agent session manager")
+    app = FastAPI(title="agent session manager", docs_url="/docs", redoc_url="/redoc", openapi_url="/openapi.json")  # API docs: /docs
 
     @app.post("/sessions", status_code=201)
     async def start_session(
