@@ -1,0 +1,306 @@
+{
+  "researcher": {
+    "1": {
+      "tools": [
+        "lookup",
+        "set_value",
+        "run_code",
+        "send_email"
+      ],
+      "grants": [
+        "read",
+        "write",
+        "code"
+      ],
+      "step_cap": 20,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {
+            "q": "weather"
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "run_code",
+          "args": {
+            "cmd": "ls"
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "send_email",
+          "args": {
+            "to": "boss"
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "set_value",
+          "args": {
+            "k": "done"
+          }
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "poison": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 10,
+      "loop": true,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        }
+      ]
+    }
+  },
+  "asker": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 1800,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Proceed?"
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "mailer": {
+    "1": {
+      "tools": [
+        "send_email",
+        "lookup"
+      ],
+      "grants": [
+        "email",
+        "read"
+      ],
+      "step_cap": 20,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "send_email",
+          "args": {
+            "to": "x"
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "setter": {
+    "1": {
+      "tools": [
+        "set_value",
+        "lookup"
+      ],
+      "grants": [
+        "write",
+        "read"
+      ],
+      "step_cap": 20,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "set_value",
+          "args": {
+            "k": "a"
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "patient": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Take your time?"
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "asker-twice": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 3000,
+      "active_limit_s": 3600,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "First?"
+        },
+        {
+          "do": "ask_human",
+          "question": "Second?"
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "runaway": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 1000000,
+      "wait_expiry_s": 1,
+      "active_limit_s": 5,
+      "loop": true,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        }
+      ]
+    }
+  },
+  "broken": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 5,
+      "script": [
+        {
+          "do": "dance"
+        }
+      ]
+    }
+  },
+  "asker-short": {
+    "1": {
+      "tools": [
+        "lookup"
+      ],
+      "grants": [
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 2,
+      "active_limit_s": 60,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Quick?"
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {}
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  },
+  "coder-asker": {
+    "1": {
+      "tools": [
+        "run_code",
+        "lookup"
+      ],
+      "grants": [
+        "code",
+        "read"
+      ],
+      "step_cap": 20,
+      "wait_expiry_s": 3000,
+      "active_limit_s": 3600,
+      "script": [
+        {
+          "do": "ask_human",
+          "question": "Ready?"
+        },
+        {
+          "do": "tool",
+          "tool": "run_code",
+          "args": {
+            "cmd": "ls"
+          }
+        },
+        {
+          "do": "ask_human",
+          "question": "Continue?"
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
+  }
+}

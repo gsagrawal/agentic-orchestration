@@ -19,6 +19,7 @@ High-level, one row per working session — not per topic or per message.
 | 2026-11-30 | — | — | ~15 min | Triggered the agent to implement the sandbox engine and the scheduler, the latter in two variants (Temporal-based and state-table-based); kicked off in parallel, the agent did the work later |
 | 2026-11-30 | — | — | 30 min | Updated and reviewed/edited the ERD, with changes made for Temporal as the first choice |
 | 2026-11-30 | — | — | 15 min | First code review of agent-scheduler using Temporal |
+| 2026-11-30 | — | — | 30 min | Demo preparation |
 
 ## How to use this
 

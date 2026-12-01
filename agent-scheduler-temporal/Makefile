@@ -1,0 +1,81 @@
+.PHONY: test test-integration demo demo-hitl bench docs \
+	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
+
+# Python to use: the project's .venv if there is one.
+PY := $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)
+RUN := .run
+
+# Unit tests: tool service, workflow and API in the Temporal test environment (time skipping).
+test:
+	$(PY) -m pytest -q -m 'not integration'
+
+# Needs the Temporal dev server and real worker processes (kill -9, zombie, chaos). About 3 minutes.
+test-integration:
+	$(PY) -m pytest -q -m integration
+
+# ---- servers -------------------------------------------------------------------------------------
+# Each one runs in the background. Its pid is kept in .run/<name>.pid and its output in .run/<name>.log.
+
+# start: run a command in the background unless it is already running. usage: $(call start,name,command)
+define start
+	@mkdir -p $(RUN)
+	@if [ -f $(RUN)/$(1).pid ] && kill -0 $$(cat $(RUN)/$(1).pid) 2>/dev/null; then echo "$(1): already running"; \
+	else nohup $(2) > $(RUN)/$(1).log 2>&1 & echo $$! > $(RUN)/$(1).pid; echo "$(1): started (log: $(RUN)/$(1).log)"; fi
+endef
+
+# stop: stop a server started by `start`. usage: $(call stop,name)
+define stop
+	@if [ -f $(RUN)/$(1).pid ] && kill $$(cat $(RUN)/$(1).pid) 2>/dev/null; then \
+		for i in $$(seq 1 60); do kill -0 $$(cat $(RUN)/$(1).pid) 2>/dev/null || break; sleep 0.5; done; echo "$(1): stopped"; \
+	else echo "$(1): not running"; fi
+endef
+
+# Temporal dev server on localhost:7233 (the temporalio package downloads it the first time; allow a minute).
+temporal-start:
+	$(call start,temporal,$(PY) -m scripts.temporal_server)
+	@$(PY) -m scripts.wait_for_port 7233
+	@echo "temporal: UI at http://localhost:8233"
+temporal-stop:
+	$(call stop,temporal)
+
+# The agent executor (a Temporal worker) with default settings. Its fake tool files go under .run/data.
+executor-start:
+	$(call start,executor,$(PY) -m agent_executor.main)
+executor-stop:
+	$(call stop,executor)
+
+# The session manager HTTP API on http://127.0.0.1:8000. API docs (Swagger UI): http://127.0.0.1:8000/docs
+manager-start:
+	$(call start,manager,$(PY) -m session_manager.main)
+	@$(PY) -m scripts.wait_for_port 8000
+	@echo "manager: API docs at http://127.0.0.1:8000/docs"
+manager-stop:
+	$(call stop,manager)
+
+servers-start: temporal-start executor-start manager-start
+servers-stop: manager-stop executor-stop temporal-stop
+
+# ---- demos ---------------------------------------------------------------------------------------
+# Start the three servers (if not already running), run the client script (real HTTP calls, then checks).
+# The servers are left running; stop them with `make servers-stop`.
+# The exit code is the script's: 0 if every check passed.
+
+# One session that runs to the end on its own.
+demo:
+	@$(MAKE) --no-print-directory servers-start
+	@sleep 2
+	@$(PY) -m scripts.demo; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+
+# One session that stops to ask a human, and carries on after the reply (human in the loop).
+demo-hitl:
+	@$(MAKE) --no-print-directory servers-start
+	@sleep 2
+	@$(PY) -m scripts.demo --hitl; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+
+# Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
+bench:
+	$(PY) -m scripts.bench
+
+# Refresh the generated OpenAPI file in session_manager/docs (a test fails if it is out of date).
+docs:
+	$(PY) -m scripts.export_openapi
