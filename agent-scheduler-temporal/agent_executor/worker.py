@@ -19,6 +19,7 @@ from temporalio.worker import Worker
 from agent_executor.activities import Activities
 from session_log.factory import session_log_from_env
 from shared.contract import TASK_QUEUE
+from audit.kafka_config import KafkaSettings
 from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
@@ -43,13 +44,20 @@ GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
 def audit_from_env():
-    """The audit publisher for this process. AUDIT_FAKE_FILE: the file fake (one JSON line per event). Unset: no audit trail,
-    and a warning says so, because a forgotten variable would otherwise mean unrecorded tool calls."""
-    path = os.environ.get("AUDIT_FAKE_FILE")
+    """The audit publisher for this process. AUDIT_KAFKA_BOOTSTRAP: Kafka (see audit/kafka_config.py). AUDIT_FAKE_FILE: the file fake
+    (one JSON line per event). Neither: no audit trail, and a warning says so, because a forgotten variable would otherwise mean
+    unrecorded tool calls."""
+    path, kafka = os.environ.get("AUDIT_FAKE_FILE"), KafkaSettings.from_env()
+    if path and kafka:
+        raise RuntimeError("both AUDIT_FAKE_FILE and AUDIT_KAFKA_BOOTSTRAP are set: choose one audit publisher")
+    if kafka:
+        from audit.kafka_publisher import KafkaAuditPublisher  # imported here so a worker without Kafka needs no client library
+
+        return KafkaAuditPublisher(kafka)
     if not path:
         if os.environ.get("AUDIT_REQUIRED") == "1":  # the strict mode for a real deployment: no audit, no worker
-            raise RuntimeError("AUDIT_REQUIRED=1 but no audit publisher is configured (AUDIT_FAKE_FILE)")
-        logging.getLogger("agent_executor").warning("AUDIT_FAKE_FILE is not set: tool calls are NOT being audited")
+            raise RuntimeError("AUDIT_REQUIRED=1 but no audit publisher is configured (AUDIT_KAFKA_BOOTSTRAP or AUDIT_FAKE_FILE)")
+        logging.getLogger("agent_executor").warning("no audit publisher configured: tool calls are NOT being audited")
         return None
     return FileAuditPublisher(path)
 

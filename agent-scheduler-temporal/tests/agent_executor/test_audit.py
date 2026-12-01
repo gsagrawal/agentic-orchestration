@@ -193,3 +193,38 @@ def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monke
     monkeypatch.setenv("AUDIT_REQUIRED", "1")
     with pytest.raises(RuntimeError, match="AUDIT_REQUIRED"):
         audit_from_env()
+
+
+def test_the_executor_picks_kafka_the_file_fake_or_neither_from_the_environment(monkeypatch, tmp_path):
+    from agent_executor.worker import audit_from_env
+    from audit.kafka_publisher import KafkaAuditPublisher
+
+    for name in ("AUDIT_FAKE_FILE", "AUDIT_KAFKA_BOOTSTRAP", "AUDIT_REQUIRED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AUDIT_FAKE_FILE", str(tmp_path / "a.jsonl"))
+    assert isinstance(audit_from_env(), FileAuditPublisher)
+    monkeypatch.setenv("AUDIT_KAFKA_BOOTSTRAP", "127.0.0.1:1")  # both set: refused, not guessed
+    with pytest.raises(RuntimeError, match="choose one"):
+        audit_from_env()
+    monkeypatch.delenv("AUDIT_FAKE_FILE")
+    publisher = audit_from_env()  # building the client does not need the broker to be up
+    try:
+        assert isinstance(publisher, KafkaAuditPublisher)
+    finally:
+        publisher.close()
+
+
+async def test_an_event_the_stream_will_never_take_is_not_reported_as_an_outage(tmp_path):
+    from audit.publisher import AuditRejected
+
+    class TooBig:
+        def publish(self, event):
+            raise AuditRejected("message too large")
+
+        def close(self):
+            pass
+
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=TooBig())
+    with pytest.raises(ApplicationError) as e:
+        await ActivityEnvironment().run(acts.audit_tool_call, call())
+    assert e.value.type == "BadAuditEvent" and e.value.non_retryable  # the workflow tells the model "invalid entry", not "audit unavailable"

@@ -16,6 +16,7 @@ class AuditWriter:
         self._batch_size = batch_size
         self._poll_interval_s = poll_interval_s
         self._max_backoff_s = max_backoff_s
+        self._last_lag_log = 0.0
         self.stored = 0  # events written by this process (new ones only)
         self.dead = 0  # records that could not be read, kept as dead letters
 
@@ -30,7 +31,18 @@ class AuditWriter:
         self.dead += len(batch.dead_letters)
         if batch.dead_letters:
             log.warning("kept %d unreadable record(s) as dead letters", len(batch.dead_letters))
+        self._log_lag()
         return len(batch)
+
+    def _log_lag(self, every_s: float = 30.0) -> None:
+        """The number to alert on for a stream source: events waiting that the writer has not stored yet."""
+        lag = getattr(self._source, "lag", None)
+        if lag is not None and time.monotonic() - self._last_lag_log >= every_s:
+            self._last_lag_log = time.monotonic()
+            try:
+                log.info("audit writer lag: %d event(s) behind the stream", lag())
+            except Exception:  # a lag reading must never stop the writer
+                log.debug("could not read the lag", exc_info=True)
 
     def run_forever(self, stop: threading.Event) -> None:
         """Until `stop` is set. A failure (the database or the source is unavailable) is logged and retried with backoff; the

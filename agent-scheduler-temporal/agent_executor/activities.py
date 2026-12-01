@@ -12,7 +12,7 @@ from temporalio.exceptions import ApplicationError
 
 from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall
 from audit.models import LOG_POINT_AUTHORIZE, make_event
-from audit.publisher import AuditPublisher, AuditUnavailable
+from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
@@ -108,6 +108,8 @@ class Activities:
             raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
         try:
             await asyncio.to_thread(self._audit.publish, event)  # blocking I/O: off the event loop
+        except AuditRejected as e:  # the stream will never take this event: not an outage, and a retry cannot help
+            raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
         except AuditUnavailable as e:
             raise ApplicationError(str(e), type="AuditUnavailable")  # retryable
 

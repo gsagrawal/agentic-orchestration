@@ -53,3 +53,26 @@ def test_the_writer_process_ingests_follows_the_file_and_stops_cleanly(audit_db,
     out = subprocess.run([sys.executable, "-m", "audit_writer.main"], cwd=ROOT, env={**os.environ, "AUDIT_FAKE_FILE": path, "PYTHONPATH": str(ROOT)},
                          capture_output=True, text=True)
     assert out.returncode != 0 and "AUDIT_WRITER_DSN" in out.stderr  # no database configured: it says so and exits
+
+
+def test_the_writer_chooses_its_source_from_the_environment(monkeypatch, tmp_path):
+    import pytest
+
+    from audit_writer.main import build_source
+    from audit_writer.sources import FileSource
+
+    for name in ("AUDIT_FAKE_FILE", "AUDIT_KAFKA_BOOTSTRAP"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError, match="no audit source"):
+        build_source()
+    monkeypatch.setenv("AUDIT_FAKE_FILE", str(tmp_path / "a.jsonl"))
+    assert isinstance(build_source(), FileSource)
+    monkeypatch.setenv("AUDIT_KAFKA_BOOTSTRAP", "127.0.0.1:1")
+    with pytest.raises(RuntimeError, match="choose one"):
+        build_source()
+    monkeypatch.delenv("AUDIT_FAKE_FILE")
+    source = build_source()  # the client is built without the broker being up
+    try:
+        assert source.source_id == "kafka:audit-events"
+    finally:
+        source.close()

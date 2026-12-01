@@ -40,3 +40,14 @@ def pg_admin_dsn():
 
     with pg.server() as dsn:
         yield dsn
+
+
+@pytest.fixture(scope="session")
+def kafka_bootstrap():
+    """A Kafka to test against: TEST_KAFKA_BOOTSTRAP, for example localhost:9094 from `make kafka-start`. Skipped without one."""
+    import os
+
+    bootstrap = os.environ.get("TEST_KAFKA_BOOTSTRAP")
+    if not bootstrap:
+        pytest.skip("no Kafka: set TEST_KAFKA_BOOTSTRAP (for example localhost:9094 after `make kafka-start`)")
+    return bootstrap

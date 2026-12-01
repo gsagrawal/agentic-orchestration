@@ -1,4 +1,4 @@
-.PHONY: db-start db-stop db-migrate purge-session-log audit-db-migrate audit-partitions audit-writer-start audit-writer-stop test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
+.PHONY: db-start db-stop db-migrate purge-session-log audit-db-migrate audit-partitions audit-writer-start audit-writer-stop kafka-start test-kafka test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -139,8 +139,18 @@ audit-db-migrate:
 # Creates the next 14 days' partitions of the audit table; run it daily, as the schema owner.
 audit-partitions:
 	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m audit_writer.partitions
-# Reads AUDIT_FAKE_FILE (default .run/audit.jsonl); give the executor the same file. AUDIT_WRITER_DSN overrides the database.
+# Reads AUDIT_KAFKA_BOOTSTRAP if set, else AUDIT_FAKE_FILE (default .run/audit.jsonl); give the executor the same one. AUDIT_WRITER_DSN
+# overrides the database.
 audit-writer-start:
-	$(call start,audit-writer,env AUDIT_FAKE_FILE=$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl) AUDIT_WRITER_DSN=$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN)) $(PY) -m audit_writer.main)
+	$(call start,audit-writer,env $(if $(AUDIT_KAFKA_BOOTSTRAP),AUDIT_KAFKA_BOOTSTRAP=$(AUDIT_KAFKA_BOOTSTRAP),AUDIT_FAKE_FILE=$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl)) AUDIT_WRITER_DSN=$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN)) $(PY) -m audit_writer.main)
 audit-writer-stop:
 	$(call stop,audit-writer)
+
+# Kafka for the audit stream (Docker): a broker on localhost:9094 and the audit-events topic. Then start the executor and the writer
+# with AUDIT_KAFKA_BOOTSTRAP=localhost:9094 (and no AUDIT_FAKE_FILE). Stop everything with `make db-stop`.
+kafka-start:
+	docker compose up -d --wait kafka
+	docker compose --profile tools run --rm kafka-init
+# The tests that need a real broker (they are skipped without one). Needs `make kafka-start` and the audit database tests' Postgres.
+test-kafka:
+	TEST_KAFKA_BOOTSTRAP=localhost:9094 $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py

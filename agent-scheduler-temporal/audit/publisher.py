@@ -8,6 +8,10 @@ class AuditUnavailable(Exception):
     """The event could not be made durable (the broker is down, did not acknowledge, or timed out)."""
 
 
+class AuditRejected(Exception):
+    """The stream refused this event for good (for example it is larger than the broker's limit). Retrying cannot help."""
+
+
 class AuditPublisher(Protocol):
     def publish(self, event: AuditEvent) -> None:
         """Returns only when the event is durable: for Kafka that is the broker's acknowledgement from all in-sync
