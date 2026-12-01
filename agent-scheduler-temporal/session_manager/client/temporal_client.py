@@ -19,7 +19,8 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from session_manager.service.engine import (
-    EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, StartOutcomeUnknown, check_identifier,
+    EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, SessionSummary, StartOutcomeUnknown,
+    check_identifier,
 )
 from shared.agent import AgentVersion
 from shared.contract import (
@@ -143,6 +144,21 @@ class TemporalClient:
         check_identifier(tenant, "tenant")  # it goes into the query text
         result = await self._client.count_workflows(f'{TENANT_ID.name} = "{tenant}" AND ExecutionStatus = "Running"')
         return result.count
+
+    async def list_sessions(self, tenant: str, limit: int) -> list[SessionSummary]:
+        """A tenant's sessions from the visibility store, newest first. A session that ended normally needs
+        one small read (its result) to say how it ended; those reads run together."""
+        check_identifier(tenant, "tenant")  # it goes into the query text
+        found = [w async for w in self._client.list_workflows(f'{TENANT_ID.name} = "{tenant}"', limit=limit)]
+
+        async def summary(w) -> SessionSummary:
+            if w.status == WorkflowExecutionStatus.COMPLETED:
+                status = await self.status(w.id)
+            else:
+                status = TEMPORAL_STATUS[w.status]
+            return SessionSummary(w.id, w.typed_search_attributes.get(STARTED_BY) or "", status)
+
+        return list(await asyncio.gather(*(summary(w) for w in found)))
 
     async def owner(self, session_id: str) -> tuple[str, str] | None:
         try:

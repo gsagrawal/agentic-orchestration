@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-hitl bench docs \
+.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -61,21 +61,54 @@ servers-stop: manager-stop executor-stop temporal-stop
 # The exit code is the script's: 0 if every check passed.
 
 # One session that runs to the end on its own.
-demo:
+demo-single:
 	@$(MAKE) --no-print-directory servers-start
 	@sleep 2
-	@$(PY) -m scripts.demo; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+	@$(PY) -m scripts.demo run; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
 
 # One session that stops to ask a human, and carries on after the reply (human in the loop).
 demo-hitl:
 	@$(MAKE) --no-print-directory servers-start
 	@sleep 2
-	@$(PY) -m scripts.demo --hitl; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+	@$(PY) -m scripts.demo hitl; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+
+# The same, for the other things a human or client can do to a waiting session.
+demo-reject:
+	@$(MAKE) --no-print-directory servers-start
+	@sleep 2
+	@$(PY) -m scripts.demo reject; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+demo-stop:
+	@$(MAKE) --no-print-directory servers-start
+	@sleep 2
+	@$(PY) -m scripts.demo stop; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+demo-messages:
+	@$(MAKE) --no-print-directory servers-start
+	@sleep 2
+	@$(PY) -m scripts.demo messages; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+
+# Live failure demos. Each needs only Temporal and starts its own workers (see scripts/live_demo.py).
+# Kill a worker mid tool call; the other worker takes the session over.
+demo-kill: temporal-start
+	@$(PY) -m scripts.demo kill
+# Freeze a worker (kill -STOP) mid tool call, let another finish, wake it: its late write is rejected.
+demo-zombie: temporal-start
+	@$(PY) -m scripts.demo zombie
+# Code that never ends: the tool call hits its timeout, the model is told, the session carries on.
+demo-hang: temporal-start
+	@$(PY) -m scripts.demo hang
+# 500 sessions waiting for a human cost nothing; answer one.
+demo-waiting: temporal-start
+	@$(PY) -m scripts.demo waiting
+
+# `make demo`: every demo above, one after the other (about 5 minutes). Keeps going after a failure and lists the failed ones at the end.
+DEMOS := demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting
+demo:
+	@failed=""; for d in $(DEMOS); do \
+		echo; echo "################ make $$d"; \
+		$(MAKE) --no-print-directory $$d || failed="$$failed $$d"; \
+	done; echo; \
+	if [ -z "$$failed" ]; then echo "ALL DEMOS PASSED"; else echo "FAILED DEMOS:$$failed"; exit 1; fi
 
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
 	$(PY) -m scripts.bench
-
-# Refresh the generated OpenAPI file in session_manager/docs (a test fails if it is out of date).
-docs:
-	$(PY) -m scripts.export_openapi

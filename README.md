@@ -3,8 +3,8 @@
 A proof of concept for an agent scheduler and runtime. It is written in Python and built on Temporal.
 It admits agent sessions, runs each one as a long-lived Temporal workflow, and recovers when a worker dies.
 
-Background: `../docs/service-architecture.md`. Every design choice, and the option we rejected, is in
-`DESIGN_CHOICES.md`.
+Background: `docs/service-architecture.md`. Every design choice, and the option we rejected, is in
+`docs/design-choices.md`.
 
 **The promise it is built to prove:** if a worker is killed in the middle of a tool call, the session
 carries on from another worker, the old worker can no longer change anything, and no tool effect
@@ -26,10 +26,7 @@ happens twice.
 ```
 make test               # unit tests, Temporal test environment with time skipping (~80 s)
 make test-integration   # real processes: kill -9, SIGTERM, zombies, chaos, HTTP server (~4 min)
-make demo               # start the three servers, run one session over HTTP, check the result (servers stay up)
-make demo-hitl          # same, with an agent that asks a human and carries on after the reply
 make bench              # print the measurements below (several minutes)
-make docs               # refresh session_manager/docs/openapi.json from the code
 ```
 
 Install with `pip install -r requirements.txt`, and run the `make` commands from this folder.
@@ -51,13 +48,18 @@ curl -X POST localhost:8000/sessions -H 'X-Tenant: acme' -H 'X-User: alice' -H '
 curl localhost:8000/sessions/<session_id> -H 'X-Tenant: acme' -H 'X-User: alice'
 ```
 
-`make demo` does exactly this from `scripts/demo.py` and then checks the outcome: the session finished,
-the tool counts are right, and no tool effect happened twice. `make demo-hitl` uses the `asker` agent: it checks that
-the session waits with no tool run, that another user's reply gets 403, and that the session finishes after the
-right user's reply.
+Demos (each prints what it did and checks the result):
 
-Without `make`: `python -m agent_executor.main` and `python -m session_manager.main` (both take `--address`).
-`python -m agent_executor.worker` is the same executor with `--data-dir` required.
+| Command | What it shows |
+|---|---|
+| `make demo` | Runs every demo below one after the other (about 5 minutes), keeps going after a failure and lists the failed ones at the end |
+| `make demo-single` | Starts the three servers, runs one session over HTTP, checks it finished and no tool effect happened twice (servers stay up) |
+| `make demo-hitl` | A session that asks a human, waits with no tool run, refuses another user's reply (403), and finishes after the right user's reply |
+| `make demo-reject` / `demo-stop` / `demo-messages` | A human rejects, stops, or sends a message to a waiting session |
+| `make demo-kill` | A worker is killed mid tool call; the session still shows as running, and another worker takes it over |
+| `make demo-zombie` | A worker is frozen mid tool call, another finishes, and the frozen worker's late write is rejected |
+| `make demo-hang` | A tool call never ends; it times out, the model is told, and the session carries on |
+| `make demo-waiting` | 500 sessions waiting for a human cost nothing; `GET /sessions` lists them, and one is answered |
 
 The Temporal servers (the test server and the dev server) are downloaded by the `temporalio` package
 the first time they are used (`WorkflowEnvironment.start_time_skipping()` and `.start_local()`). You need
@@ -91,13 +93,13 @@ Temporal has three roles. This project uses each one for one part:
   The next task can go to a different worker. That is why a killed worker does not lose the session.
 - **Activities run in the executor too**, but each one is its own task that Temporal can retry on
   another worker.
-- **This is Option A in `../docs/service-architecture.md`** (Temporal, chosen for the first implementation).
+- **This is Option A in `docs/service-architecture.md`** (Temporal, chosen for the first implementation).
   Option B (a state table, a reconciler and an epoch) is not used here. Starting a workflow puts work
   on a queue for any live worker, Temporal's retries do the recovery, and the activity attempt number
   does the job the epoch does in Option B.
 - **Where this code differs from that document, on purpose:**
   - The document sends a human's response or rejection as a signal. Here they are **updates** with a
-    validator, so the caller learns at once whether they were taken (`DESIGN_CHOICES.md`, "Human interaction").
+    validator, so the caller learns at once whether they were taken (`docs/design-choices.md`, "Human interaction").
   - The document says the manager cancels a session. Here it sends a **stop signal**, which the workflow
     acts on at the next step boundary, so a tool call that is running is never cut off.
   - The document says the deadline is a workflow timer. Here the workflow **checks the deadline at each
@@ -116,38 +118,9 @@ The session manager reaches Temporal only through `SessionEngine` (`session_mana
 
 ## HTTP API
 
-Six calls: start a session, read its status, and reply, reject, message or stop it. The full guide is in
-`session_manager/docs/api.md`. A machine-readable copy, `session_manager/docs/openapi.json`, is generated from
-the code, and a test fails if it is out of date (`make docs` refreshes it).
-
-## Code layout
-
-One folder for each service. The session manager is split into layers.
-
-```
-session_manager/              service 1: the HTTP API (FastAPI)
-  handler/                      HTTP in and out: routes.py, schemas.py
-  service/                      the rules: manager.py (admission, quotas, who may act), engine.py (the interface)
-  repo/                         agent definitions: agent_repo.py, agents.json
-  client/                       temporal_client.py: TemporalClient, how the service reaches the executor
-  docs/                         api.md, layers.md, openapi.json
-  main.py                       starts the server and wires the layers together
-agent_executor/               service 2: the workflow and the worker
-  workflow.py, activities.py, worker.py, models.py (its own settings and data)
-tool_service/                 service 3: results by key, started markers, fencing, effects ledger
-  service.py, tools.py (the fake tools), fault.py (crash hooks used by tests)
-shared/                       what the services have to agree on
-  contract.py (workflow names, input and result), agent.py (agent and tool types),
-  tool_catalog.py (tool details), db.py (SQLite helper)
-fakes/                        stand-ins for services that are not built: scripted_model.py, sandbox.py, notifier.py
-testkit/                      test support: harness.py (worker processes), chaos.py, invariants.py
-scripts/                      demo.py, bench.py, export_openapi.py
-tests/                        one folder per service, plus architecture/ (the import rules)
-```
-
-Which folder may import which is a table in `tests/architecture/test_boundaries.py`. In short: the handler
-imports only the service; the service imports the repo and the agent types; only `client/` and `main.py` import
-`temporalio`; the executor, the tool service and the fakes never import the session manager.
+Seven calls: start a session, list a tenant's sessions, read one's status, and reply, reject, message or stop it.
+The full guide is in `session_manager/docs/api.md`. The running server also serves its own docs: Swagger UI at
+`/docs` and the OpenAPI description at `/openapi.json`.
 
 ## How the promise is kept
 
@@ -270,7 +243,7 @@ imports only the service; the service imports the repo and the agent types; only
 - **No idempotency key on `POST /sessions`.** After a `202`, a client that simply posts again could start
   a second session. It should `GET` the session first. Building the workflow id from a key the client
   supplies would make a retry safe. This is not built.
-- **No list endpoint.** A caller needs the session id. `GET /sessions/{id}` gives one session's status.
+- **The list endpoint has no paging.** `GET /sessions` lists the caller's tenant's sessions, newest first, up to 1000 (`?limit=`), with id, who started it and status but no counters. A tenant with more than 1000 sessions cannot see the older ones. It reads Temporal's visibility store, so it can lag a moment behind a start.
 
 ### History and size
 
@@ -291,6 +264,9 @@ imports only the service; the service imports the repo and the agent types; only
 
 ### Not built at all
 
+- Keeping a long session small. Today the whole conversation history is passed to the model on every step.
+  We do not save checkpoints, shorten old history into a summary, or cope with an agent that has a very large
+  number of tools.
 - Real versions of: agent-crud-service, login and ingress, sandbox, model, secret-manager, network proxy.
 - Cancelling a human wait (other than by stop or reject), and separate worker pools per tenant.
 - Metrics, tracing and an audit store. Per-session counters exist, but there are no tokens, cost, retry
@@ -298,45 +274,16 @@ imports only the service; the service imports the repo and the agent types; only
 - Each tool call holds a thread for its whole duration (Python's default pool has a few per core). This
   limits concurrent tool calls per worker. Not tuned or measured.
 
-## Caveat: SQLite and a single-node dev server
+## Caveat: measurements
 
-SQLite and a single-node dev server with in-memory storage prove the logic. They do not prove how it
-behaves in production.
-
-With a real Temporal cluster you would also see:
-- history stored durably across several nodes;
-- real network delays and splits between workers and the server, so zombies would be common, not rare;
-- many workers on one queue, with work moving between them;
-- different timeout and retry behaviour under load.
-
-With a real database for the tool service you would also see:
-- network delay on every call;
-- a different locking model (SQLite allows one writer, and `BEGIN IMMEDIATE` is how this code uses it);
-- the need for real transactions across the effect and the ledger;
-- failover.
+What a real database and a real Temporal cluster would change is one row in [docs/poc-vs-production.md](docs/poc-vs-production.md) (STORE-1).
 
 The measurements below come from one 4-core machine where the server, the workers and the client all
 compete for the same CPU. They are not capacity numbers.
 
-## Tests, by property
+## Tests
 
-| Property | Tests |
-|----------|-------|
-| Fencing: a lower attempt is rejected, and a late zombie cannot save a result | `tests/tool_service/test_tool_service.py` |
-| Fencing: a frozen worker that wakes after another worker finished is rejected and causes no second effect | `tests/agent_executor/test_crash.py::test_a_frozen_worker_...` |
-| Fencing, further: a worker frozen after the check and before its effect gives exactly one effect, no duplicate (it lands late) | `tests/agent_executor/test_crash.py::test_a_worker_frozen_after_the_fence_check_...` |
-| Crash recovery: `kill -9` at four points (before the marker, before the effect, after the effect, after the result), for idempotent and non-idempotent tools; and `kill -9` from outside during a call | `tests/agent_executor/test_crash.py` |
-| "Outcome unknown" reaches the model and the call is not repeated; with no marker, the call runs | `tests/agent_executor/test_crash.py`, `tests/tool_service/test_tool_service.py` |
-| Graceful stop: SIGTERM during a tool call lets the call finish (one attempt, status ok, clean exit). A call longer than the grace period is cancelled and still not duplicated. | `tests/agent_executor/test_crash.py::test_sigterm_...` |
-| Humans: reply or reject is an update and is refused at once if not the open step (409). A duplicate is refused. The first of reply and reject wins. Ended is 410, no worker is 503. Tenant and user checks. A message during a tool call. Stop. The agent version stays pinned. | `tests/session_manager/test_api.py` |
-| Quota: tenants are isolated. Concurrent starts cannot squeeze past it. A slot is freed after finish, stop, expiry and failure. A tenant id that could change the query is refused (422). | `tests/session_manager/test_api.py` |
-| A start that fails in an unclear way (lost response, timeout, cancelled request): the session still counts and can still be reached. Errors are sorted correctly (checked with a stub client). | `tests/session_manager/test_api.py`, `tests/session_manager/test_temporal_client_errors.py` |
-| Active-run limit: enforced inside the workflow (sandbox stopped, waits capped, deadline kept across continue-as-new). The backstop is set longer and ends a session that nothing runs. | `tests/agent_executor/test_limits.py`, `tests/session_manager/test_api.py` |
-| Timers and caps: the poison script and the step cap, the waiting timer, waiting holds no worker, a multi-day wait works with the defaults, continue-as-new | `tests/agent_executor/test_workflow.py`, `tests/agent_executor/test_limits.py` |
-| Status endpoint for every ending, counters (calls, carried through continue-as-new), and status of a session with a large history | `tests/session_manager/test_api.py`, `tests/agent_executor/test_workflow.py` |
-| Retries: a tool error goes to the model and is not retried. Infrastructure errors are retried up to a maximum, then `error` or `outcome unknown` depending on the tool. | `tests/agent_executor/test_workflow.py` |
-| The manager and API run without Temporal, against an in-memory engine. The manager side imports no executor or Temporal code. | `tests/session_manager/test_manager_without_temporal.py`, `tests/architecture/test_boundaries.py` |
-| Invariant under chaos: 24 sessions, 4 workers, random SIGKILLs, no duplicate effect | `tests/agent_executor/test_chaos.py` (and `tests/testkit/test_invariants.py` shows the checker can fail) |
+What the tests prove, property by property, is in [docs/test-coverage.md](docs/test-coverage.md).
 
 ## Measurements
 
@@ -376,9 +323,41 @@ What the numbers say, and what they do not:
   the 3 s heartbeat timeout plus the 1 s first retry delay. The spread is tiny because both are fixed
   timers, and the surviving worker was already polling. It would be longer if no worker were free. With
   a frozen worker (not a killed one), its waiting poll can be handed the retry too (see
-  `DESIGN_CHOICES.md`, "Crash handling").
+  `docs/design-choices.md`, "Crash handling").
 - **Finishing takes about 6 s longer than the restart.** The retried tool call sleeps 2 s, and the
   2 s sticky-queue timeout may add to it. That split was not measured, and about 2 s of the 6 is
   unexplained.
 - A shorter heartbeat timeout would make recovery faster, but also more false alarms on a slow worker.
   Only the 3 s value was measured.
+
+## Where I stopped
+
+Things I did not get to:
+
+- **Logging, tracing, monitoring.** No framework added. I did not read the server logs closely or add more
+  logs for debugging.
+- **The code tool is fake.** I wanted a simple real code executor, but did not add one.
+- **Tests.** I did not review the integration and unit tests.
+- **Code review and restructuring.** The agent executor code and the shared folder need another pass.
+- **A real Temporal cluster.** I only used a local dev server.
+- **Deploying the services on a cluster.** Including running several session-manager pods. With more than one
+  pod, the small lock that checks the quota would not be enough.
+- **A real database, an env file, Docker images and deployment files.**
+- **Database change management** (migrations).
+- **Load test** with many agents running at once.
+- **Data cleanup.** Nothing removes old sessions or their data.
+- **Long-running agent chat.** Not built for very long conversations (see "Not built at all" above).
+- ...and more.
+
+## Time spent
+
+My own time, summarised from [time_tracking.md](time_tracking.md). It does not count the time the AI agent spent
+writing code on its own.
+
+| Activity | Time |
+|----------|------|
+| Requirements discussion | 1 hr 20 min |
+| Architecture and design discussion / proposal | 3 hr |
+| Code, review and fixes | 1 hr 45 min |
+| Documentation, demo prep and cleanup | 1 hr |
+| **Total** | **about 7 hr 5 min** |

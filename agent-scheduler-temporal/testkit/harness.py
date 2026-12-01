@@ -9,7 +9,8 @@ import uuid
 class WorkerProcesses:
     """Spawns agent_executor.worker as real OS processes on one task queue and data dir."""
 
-    def __init__(self, address: str, data_dir: str):
+    def __init__(self, address: str, data_dir: str, quiet: bool = False):
+        self.quiet = quiet  # worker output goes to <data_dir>/workers.log instead of the terminal (live demos)
         self.address = address
         self.data_dir = str(data_dir)
         self.task_queue = f"q-{uuid.uuid4().hex[:8]}"
@@ -25,7 +26,8 @@ class WorkerProcesses:
                    "--task-queue", self.task_queue, "--tool-delay", str(tool_delay)]
         if graceful_shutdown is not None:
             command += ["--graceful-shutdown", str(graceful_shutdown)]
-        proc = subprocess.Popen(command, env=env)
+        out = open(os.path.join(self.data_dir, "workers.log"), "a") if self.quiet else None
+        proc = subprocess.Popen(command, env=env, stdout=out, stderr=out)
         proc.fault_file = env.get("AGENT_FAULT_FILE")
         self.procs.append(proc)
         return proc

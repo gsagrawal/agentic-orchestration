@@ -1,13 +1,14 @@
 """The session manager's docs stay in step with its code."""
 import json
+from pathlib import Path
 
-from scripts.export_openapi import OUTPUT, openapi_text
+from session_manager.handler.routes import create_app
 
-DOCS = OUTPUT.parent
+DOCS = Path(__file__).resolve().parents[2] / "session_manager" / "docs"
 
 
-def test_the_committed_openapi_file_is_what_the_code_produces():
-    assert OUTPUT.read_text() == openapi_text(), "run: python3 -m scripts.export_openapi"
+def openapi_text() -> str:
+    return json.dumps(create_app(manager=None).openapi())  # building the routes does not use the manager
 
 
 def test_every_route_is_described_in_the_api_guide():

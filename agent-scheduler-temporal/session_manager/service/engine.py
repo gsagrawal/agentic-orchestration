@@ -16,6 +16,8 @@ Contract notes, so another implementation behaves the same way:
 - count_running(tenant) is the number of that tenant's sessions that have not ended. It may lag a
   little behind start() on an engine with eventually consistent search; that is a limit of the
   engine, not something the manager can fix.
+- list_sessions(tenant, limit) is that tenant's sessions, newest first, at most `limit`, each as a
+  SessionSummary (id, who started it, status). Like count_running it may lag a little behind start().
 - owner(session_id) is (tenant, user) of a session, or None if the engine does not know it.
 - status() never raises for an unknown session; it returns NOT_FOUND. For a session that ended it
   says how it ended.
@@ -31,6 +33,7 @@ Contract notes, so another implementation behaves the same way:
   cannot answer right now. It never raises for that: a status page must not fail because of it.
 """
 import re
+from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
@@ -49,6 +52,13 @@ class SessionStatus(Enum):
     TIMED_OUT = "timed_out"  # passed its active-run (lifetime) limit
     FAILED = "failed"  # the session itself failed (a bug or bad definition), or was terminated
     NOT_FOUND = "not_found"  # the engine has never heard of it
+
+
+@dataclass(frozen=True)
+class SessionSummary:
+    session_id: str
+    started_by: str
+    status: SessionStatus
 
 
 # Tenant and user ids end up in an engine query and in workflow ids, so they are restricted.
@@ -87,6 +97,8 @@ class SessionEngine(Protocol):
     async def start(self, session_id: str, tenant: str, user: str, agent: AgentVersion, message: str) -> None: ...
 
     async def count_running(self, tenant: str) -> int: ...
+
+    async def list_sessions(self, tenant: str, limit: int) -> list[SessionSummary]: ...
 
     async def owner(self, session_id: str) -> tuple[str, str] | None: ...
 

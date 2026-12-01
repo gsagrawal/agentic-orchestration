@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 from session_manager.repo.agent_repo import AgentRepo, UnknownAgent  # UnknownAgent is re-exported for the handler
-from session_manager.service.engine import SessionEngine, SessionEnded, SessionStatus, check_identifier
+from session_manager.service.engine import SessionEngine, SessionEnded, SessionStatus, SessionSummary, check_identifier
 
 
 __all__ = ["NotResponder", "QuotaExceeded", "Quotas", "SessionManager", "UnknownAgent", "UnknownSession"]
@@ -46,6 +46,7 @@ class SessionManager:
         # for the same tenant cannot both see room for the last slot. Across processes (or on an engine
         # whose count lags) a few extra sessions can still slip in; that is a limit of counting in the
         # engine instead of in a store with a transaction, and it is written down in the README.
+        #TODO: with multiple processes, the lock should be in a store (Redis, etc.) so that it is cross-process. For now, the lock is only in-process, so if there are multiple processes, they can exceed the quota
         self._tenant_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self, tenant: str, user: str, agent_id: str, version: int, message: str) -> str:
@@ -69,6 +70,12 @@ class SessionManager:
         if status == SessionStatus.NOT_FOUND:
             return status, None
         return status, await self._engine.counters(session_id)
+
+    async def list_sessions(self, tenant: str, limit: int) -> list[SessionSummary]:
+        """The tenant's sessions, newest first. Any user of the tenant may list them (ASSUMPTION, the same
+        as reading one). Another tenant's sessions are never in the list."""
+        check_identifier(tenant, "tenant")
+        return await self._engine.list_sessions(tenant, limit)
 
     # ---- interaction with a running session ----
 
