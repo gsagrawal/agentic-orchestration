@@ -26,8 +26,8 @@ RULES = [
     ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "session_log", "audit"], True),
     ("tool_service", ["tool_service", "shared"], False),
     ("fakes", ["fakes", "shared", "session_log.models", "audit"], False),
-    ("session_log", ["session_log", "shared.scrub"], False),  # the session log knows nothing of Temporal or the other services
-    ("audit", ["audit", "shared.scrub"], False),  # nor does the audit pipeline
+    ("session_log", ["session_log", "shared.scrub", "shared.ids"], False),  # the session log knows nothing of Temporal or the other services
+    ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # nor does the audit pipeline
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]
 

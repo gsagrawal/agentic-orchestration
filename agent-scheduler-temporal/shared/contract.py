@@ -34,7 +34,7 @@ class Counters:
     tool_denied: int = 0  # refused by the agent's grants; nothing was sent
     tool_outcome_unknown: int = 0  # sent, but the answer was "outcome unknown" (also counted in tool_calls)
     tool_errors: int = 0  # the tool refused or failed (also counted in tool_calls); the model was told why
-    audit_unavailable: int = 0  # the audit entry before the call could not be published, so the call was not made
+    audit_unavailable: int = 0  # audit entries that could not be published; an allowed call is then not made (a denied one stays denied)
     tool_calls_by_tool: dict[str, int] = field(default_factory=dict)
 
 

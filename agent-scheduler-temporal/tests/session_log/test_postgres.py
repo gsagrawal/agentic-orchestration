@@ -185,6 +185,10 @@ def test_a_session_that_never_ended_is_purged_after_retention_plus_the_grace_per
     age(45)
     assert purger.purge_expired(NOW) == 1
     assert log.read("acme", "killed") == [] and blobs.delete_prefix("acme/killed/") == 0
+    with pytest.raises(SessionClosed):  # a straggler cannot bring the purged session back to life
+        log.append(entry(session="killed", step=9, v="late"))
+    assert purger.purge_expired(NOW + timedelta(days=31)) == 1  # the kept row is removed a retention period later
+    assert purger.purge_expired(NOW + timedelta(days=31)) == 0
 
 
 def test_closing_a_session_twice_keeps_the_first_end(parts):

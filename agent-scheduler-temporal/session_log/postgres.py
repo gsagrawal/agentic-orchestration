@@ -166,37 +166,49 @@ class SessionLogPurger:
         return purged
 
     def _purge_tenant(self, tenant: str, now: datetime) -> int:
-        purged = 0
         retention = timedelta(days=self._config.retention_days(tenant))
         ended_before = now - retention
         started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
         quiet_since = now - timedelta(days=self._config.unclosed_grace_days)  # silent this long: not running any more
-        while True:
-            with self._pool.connection() as conn:
-                sessions = [r[0] for r in conn.execute(
-                    "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND"
-                    " ((s.ended_at IS NOT NULL AND s.ended_at < %s) OR (s.ended_at IS NULL AND s.started_at < %s"
-                    # a session that never closed but is still writing is alive, however old it is
-                    "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
-                    "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
-                    (tenant, ended_before, started_before, quiet_since, self._batch)).fetchall()]
+        purged = 0
+        while True:  # sessions that ended: delete everything, the session row too
+            sessions = self._candidates(
+                "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND ended_at IS NOT NULL AND ended_at < %s LIMIT %s",
+                (tenant, ended_before, self._batch))
             if not sessions:
                 break
-            self._delete(tenant, sessions)
+            self._delete(tenant, sessions, now, keep_session_row=False)
+            purged += len(sessions)
+        while True:  # sessions that never ended: delete the data but keep the row, marked ended (see _delete)
+            sessions = self._candidates(
+                "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND s.ended_at IS NULL AND s.started_at < %s"
+                # a session that never closed but is still writing is alive, however old it is
+                " AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
+                "  AND e.session_id = s.session_id AND e.created_at >= %s) LIMIT %s",
+                (tenant, started_before, quiet_since, self._batch))
+            if not sessions:
+                break
+            self._delete(tenant, sessions, now, keep_session_row=True)
             purged += len(sessions)
         return purged
 
-    def _delete(self, tenant: str, sessions: list[str]) -> None:
-        # Entries first, then blobs, then the session rows. The session row is what the purge looks for, so if a step
-        # fails the next run finds the session again and finishes the job: nothing is orphaned, and no entry is
-        # left pointing at a deleted blob. An ended session refuses new writes; the entries are deleted again with
-        # the session row in case a straggler wrote to one that never ended.
+    def _candidates(self, sql: str, params: tuple) -> list[str]:
+        with self._pool.connection() as conn:
+            return [r[0] for r in conn.execute(sql, params).fetchall()]
+
+    def _delete(self, tenant: str, sessions: list[str], now: datetime, keep_session_row: bool) -> None:
+        # The sessions are marked ended and their entries deleted in one transaction, so a writer that was still going
+        # (it checks the session row under a lock) is refused from then on. Then the blobs, then the session rows. The
+        # session row is what the purge looks for, so if a step fails the next run finds the session again and finishes:
+        # nothing is orphaned, and no entry is left pointing at a deleted blob. A session that never ended keeps its row
+        # (now marked ended) and is removed by the normal rule one retention period later: until then a straggler
+        # cannot bring it back to life.
         with self._pool.connection() as conn, conn.transaction():
+            conn.execute("UPDATE session_log_sessions SET ended_at = %s WHERE tenant_id = %s AND session_id = ANY(%s) AND ended_at IS NULL",
+                         (now, tenant, sessions))
             conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
         for session_id in sessions:
             self._blobs.delete_prefix(blob_prefix(tenant, session_id))
-        with self._pool.connection() as conn, conn.transaction():
-            conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
-            conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
-        for session_id in sessions:
-            self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+        if not keep_session_row:
+            with self._pool.connection() as conn, conn.transaction():
+                conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))

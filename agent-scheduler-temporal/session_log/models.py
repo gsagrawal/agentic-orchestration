@@ -1,10 +1,9 @@
 """What the session log stores. Plain data, no I/O."""
-import re
 from dataclasses import dataclass, field
 from enum import Enum
 
-# Ids end up in object-store keys, so only these characters are allowed (no "/" and no "..").
-_SAFE_ID = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
+from shared.ids import check_id  # noqa: F401  (re-exported: ids end up in object-store keys)
+
 
 SEQ_SLOTS_PER_STEP = 4  # room for one more kind per step without renumbering
 
@@ -29,12 +28,6 @@ class SessionClosed(Exception):
 
 class StaleAttempt(Exception):
     """A newer attempt already wrote this entry: the caller is a worker that was replaced and must stop."""
-
-
-def check_id(name: str, value: str) -> str:
-    if not isinstance(value, str) or not _SAFE_ID.fullmatch(value) or set(value) == {"."}:  # "." and ".." are paths
-        raise ValueError(f"{name} {value!r} is empty or has characters that are not allowed")
-    return value
 
 
 @dataclass(frozen=True)

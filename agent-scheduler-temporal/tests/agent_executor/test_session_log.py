@@ -117,11 +117,12 @@ async def test_a_log_failure_before_the_effect_fails_the_call_before_anything_ha
     assert acts._tools.ledger.count("s1:0") == 0
 
 
-async def test_a_finished_tool_call_is_not_run_again_on_retry(acts, log):
+async def test_a_retry_after_a_finished_tool_call_returns_the_same_result_without_a_second_effect(acts, log):
     call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
     first = await on_attempt(1).run(acts.run_tool, call)
-    acts._tools.execute = lambda *a, **k: pytest.fail("the tool service was called again")
-    assert await on_attempt(2).run(acts.run_tool, call) == first
+    assert await on_attempt(2).run(acts.run_tool, call) == first  # the tool service's key gives the recorded result back
+    assert acts._tools.ledger.count("s1:0") == 1
+    assert [e.kind for e in log.read("acme", "s1")] == [Kind.TOOL_REQUEST, Kind.TOOL_RESULT]  # and no second pair of entries
 
 
 async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log):
@@ -131,12 +132,11 @@ async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log
     assert e.value.type == "StaleAttempt" and e.value.non_retryable
 
 
-async def test_a_missing_tenant_is_refused_when_there_is_a_log(acts):
-    with pytest.raises(ApplicationError) as e:  # non-retryable: the activity retries are unbounded
-        await on_attempt(1).run(acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False))
-    assert e.value.type == "MissingTenant" and e.value.non_retryable
-    with pytest.raises(ApplicationError):
-        await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, ""))
+async def test_a_call_with_no_tenant_is_not_logged_instead_of_failing_the_session(acts, log):
+    # An activity scheduled before the log was switched on has no tenant; the session must not die for it.
+    assert (await on_attempt(1).run(acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False)))["do"] == "tool"
+    assert (await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "")))["status"] == "ok"
+    assert log.read("acme", "s1") == []
 
 
 async def test_without_a_session_log_nothing_changes(tmp_path):
@@ -159,9 +159,9 @@ async def test_an_id_the_log_would_refuse_fails_for_good_instead_of_retrying_for
     assert e.value.non_retryable and e.value.type == "BadId"
 
 
-async def test_closing_with_no_tenant_is_not_retried(acts):
+async def test_closing_with_a_bad_id_is_not_retried(acts):
     with pytest.raises(ApplicationError) as e:
-        await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", ""))
+        await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", "bad tenant"))
     assert e.value.non_retryable
 
 
@@ -177,3 +177,21 @@ async def test_a_log_outage_at_the_end_does_not_hold_a_finished_session_open(env
             AgentSession.run, SessionInput(session_id, "acme", agent([{"do": "finish"}]), "hi"),
             id=session_id, task_queue=TASK_QUEUE + session_id)
         assert (await outcome(handle)).status == "finished"  # a few bounded tries, then it ends anyway
+
+
+async def test_a_cancelled_session_still_closes_its_log(env, tmp_path, log):
+    """The cleanup runs in the workflow's finally block; check that a cancel does not skip it."""
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    script = [{"do": "ask_human", "question": "ok?"}]  # waits for a human, holding no worker
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        for _ in range(100):
+            if await handle.query(AgentSession.open_step) == 0:
+                break
+            await __import__("asyncio").sleep(0.05)
+        await handle.cancel()
+        with pytest.raises(Exception):
+            await handle.result()
+    assert ("acme", session_id) in log.ended

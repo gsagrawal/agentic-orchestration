@@ -43,12 +43,23 @@ class Activities:
         self._log = session_log  # None: the executor runs without a session log
         self._audit = audit  # None: the executor runs without an audit trail
 
+    def _logging(self, tenant: str, session_id: str) -> bool:
+        """True if this call is logged. An activity scheduled before the session log was switched on carries no tenant;
+        it is not logged (and a warning says so) rather than failing a session that is already running. A tenant or
+        session id the log would refuse is a data error: retrying cannot help, and the activity retries are unbounded,
+        so the activity fails for good."""
+        if self._log is None:
+            return False
+        if not tenant:
+            activity.logger.warning("no tenant on this call (scheduled before the session log was on?): not logged")
+            return False
+        self._require_ids(tenant, session_id)
+        return True
+
     @staticmethod
     def _require_ids(tenant: str, session_id: str) -> None:
         """A tenant or session id the session log would refuse is a data error: retrying cannot help, and the
         activity retries are unbounded, so fail the activity for good."""
-        if not tenant:
-            raise ApplicationError("the session log needs the tenant", type="MissingTenant", non_retryable=True)
         try:
             check_id("tenant", tenant)
             check_id("session_id", session_id)
@@ -69,9 +80,8 @@ class Activities:
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
-        if self._log is None:
+        if not self._logging(req.tenant, req.session_id):
             return self._model.call(req)
-        self._require_ids(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
         stored = await self._log_get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
@@ -102,8 +112,7 @@ class Activities:
 
     @activity.defn
     async def close_session_log(self, end: SessionEnd) -> None:
-        if self._log is not None:
-            self._require_ids(end.tenant, end.session_id)
+        if self._logging(end.tenant, end.session_id):
             await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
@@ -120,11 +129,8 @@ class Activities:
         which rises on every retry, so the tool service can fence an older attempt."""
         key = f"{call.session_id}:{call.step}"
         attempt = activity.info().attempt
-        if self._log is not None:
-            self._require_ids(call.tenant, call.session_id)
-            done = await self._log_get(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT)
-            if done is not None:  # an earlier attempt finished and stored the result: do not touch the tool again
-                return done.payload
+        logging = self._logging(call.tenant, call.session_id)
+        if logging:
             # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
             # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
             # evidence that the effect may have happened.
@@ -150,7 +156,7 @@ class Activities:
             running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
             raise
         outcome = {"status": result.status, "value": result.value}
-        if self._log is not None:
+        if logging:
             try:
                 # The log keeps a scrubbed copy; the workflow gets the real result, so turning the log on changes nothing
                 # for the agent.
