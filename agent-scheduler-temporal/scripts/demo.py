@@ -14,6 +14,7 @@ tool-service ledger reads go around the API: they are the failure being shown. O
     python3 -m scripts.demo zombie     # same, but the worker is frozen (alive, silent), then wakes up late
     python3 -m scripts.demo hang       # code that never ends: the tool call times out, the session carries on
     python3 -m scripts.demo waiting    # 500 sessions waiting for a human cost nothing; answer one
+    python3 -m scripts.demo active     # 500 sessions all running tool calls at once, on two executors
 """
 import argparse
 import asyncio
@@ -334,11 +335,44 @@ def demo_waiting(http: httpx.Client, workers: WorkerProcesses, n: int) -> None:
     until(lambda: not any(x["status"] == "running" for x in http.get("/sessions", headers=HEADERS).json()["sessions"]), 180)
 
 
+def demo_active(http: httpx.Client, workers: WorkerProcesses, n: int) -> None:
+    ws = [workers.spawn(tool_delay=1.0)]  # each tool call takes 1 s
+    time.sleep(3)  # start the second one later: two executors creating the same SQLite file at once can fail ("database is locked")
+    ws.append(workers.spawn(tool_delay=1.0))
+    time.sleep(3)
+    t0 = time.time()
+    ids = [start_session(http, "researcher", show=False) for _ in range(n)]
+    say(f"POST /sessions x {n} took {time.time() - t0:.1f} s. Each agent makes 3 tool calls (1 s each) on 2 executors.")
+    peak = 0
+    while True:
+        statuses = [s["status"] for s in http.get("/sessions", headers=HEADERS).json()["sessions"]]
+        running = statuses.count("running")
+        peak = max(peak, running)
+        say(f"{time.time() - t0:.0f} s: {running} running, {statuses.count('finished')} finished")
+        if running == 0:
+            break
+        if time.time() - t0 > 600:
+            raise SystemExit("FAIL: sessions did not finish in 10 minutes")
+        time.sleep(5)
+    total = time.time() - t0
+    bodies = [get(http, sid) for sid in ids]
+    say(f"all {n} ended after {total:.0f} s ({n / total:.1f} sessions/s)")
+    for w in ws:
+        _, rss, cpu = worker_usage(w.pid)
+        say(f"executor pid {w.pid}: memory {int(rss) // 1024} MB, cpu time {cpu}")
+    say(f"most sessions running at once: {peak} (the first ones finish while the last are still being created)")
+    check("most of them were in flight together", peak >= n * 0.5)
+    check("every session finished", all(b["status"] == "finished" for b in bodies))
+    check("every session made its 3 tool calls, with no errors",
+          all(b["counters"]["tool_calls"] == 3 and b["counters"]["tool_errors"] == 0 for b in bodies))
+    check("no executor died", all(w.poll() is None for w in ws))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("demo", choices=["run", "hitl", "reject", "stop", "messages", "kill", "zombie", "hang", "waiting"])
+    ap.add_argument("demo", choices=["run", "hitl", "reject", "stop", "messages", "kill", "zombie", "hang", "waiting", "active"])
     ap.add_argument("--url", default="http://127.0.0.1:8000", help="the session manager, for run, hitl, reject, stop and messages")
-    ap.add_argument("--address", default="localhost:7233", help="Temporal, for kill, zombie, hang and waiting")
+    ap.add_argument("--address", default="localhost:7233", help="Temporal, for kill, zombie, hang, waiting and active")
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR, help="the executor's data, for run and hitl")
     ap.add_argument("--sessions", type=int, default=500)
     a = ap.parse_args()
@@ -359,6 +393,8 @@ def main() -> int:
         with httpx.Client(base_url=url, timeout=30) as http:
             if a.demo == "waiting":
                 demo_waiting(http, workers, a.sessions)
+            elif a.demo == "active":
+                demo_active(http, workers, a.sessions)
             else:
                 {"kill": demo_kill, "zombie": demo_zombie, "hang": demo_hang}[a.demo](http, workers)
     finally:

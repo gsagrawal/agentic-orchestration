@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench \
+.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -86,7 +86,7 @@ demo-messages:
 	@sleep 2
 	@$(PY) -m scripts.demo messages; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
 
-# Live failure demos. Each needs only Temporal and starts its own workers (see scripts/live_demo.py).
+# Live failure demos. Each needs only Temporal and starts its own workers (see scripts/demo.py).
 # Kill a worker mid tool call; the other worker takes the session over.
 demo-kill: temporal-start
 	@$(PY) -m scripts.demo kill
@@ -99,9 +99,12 @@ demo-hang: temporal-start
 # 500 sessions waiting for a human cost nothing; answer one.
 demo-waiting: temporal-start
 	@$(PY) -m scripts.demo waiting
+# 500 sessions all making tool calls at once (each a 1 s fake tool), on two executors.
+demo-active: temporal-start
+	@$(PY) -m scripts.demo active
 
-# `make demo`: every demo above, one after the other (about 5 minutes). Keeps going after a failure and lists the failed ones at the end.
-DEMOS := demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting
+# `make demo`: every demo above, one after the other (about 6 minutes). Keeps going after a failure and lists the failed ones at the end.
+DEMOS := demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active
 demo:
 	@failed=""; for d in $(DEMOS); do \
 		echo; echo "################ make $$d"; \
