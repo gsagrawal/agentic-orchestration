@@ -37,6 +37,27 @@ class ToolCall:
 
 
 @dataclass
+class AuditCall:
+    """What the executor tells the audit trail about a tool call before it is dispatched (or refused)."""
+
+    session_id: str
+    tenant: str
+    user: str
+    agent_id: str
+    agent_version: int
+    step: int
+    tool: str
+    args: dict
+    decision: str  # "allowed" or "denied"
+    reason: str = ""
+
+
+# The audit entry before a call is mandatory: if it cannot be published, the call is not made. It is tried this
+# many times in all (with the backoff below) and then the model is told "audit unavailable". ASSUMPTION: 5, not tuned.
+AUDIT_MAX_ATTEMPTS = 5
+
+
+@dataclass
 class SessionEnd:
     session_id: str
     tenant: str

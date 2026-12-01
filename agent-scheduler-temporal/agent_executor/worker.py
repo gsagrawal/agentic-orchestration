@@ -7,6 +7,7 @@ shared by every worker process pointed at the same directory.
 """
 import argparse
 import asyncio
+import os
 import signal
 from datetime import timedelta
 from pathlib import Path
@@ -17,6 +18,7 @@ from temporalio.worker import Worker
 from agent_executor.activities import Activities
 from session_log.factory import session_log_from_env
 from shared.contract import TASK_QUEUE
+from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from tool_service.service import ToolService
@@ -39,6 +41,12 @@ STICKY_TIMEOUT = timedelta(seconds=2)
 GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
+def audit_from_env():
+    """The audit publisher for this process. AUDIT_FAKE_FILE: the file fake (one JSON line per event). Unset: no audit trail."""
+    path = os.environ.get("AUDIT_FAKE_FILE")
+    return FileAuditPublisher(path) if path else None
+
+
 def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -47,6 +55,7 @@ def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
         FakeSandboxController(str(root / "sandbox.db")),
         FakeNotifier(str(root / "notifier.db")),
         session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
+        audit=audit_from_env(),  # None unless AUDIT_FAKE_FILE is set
     )
 
 

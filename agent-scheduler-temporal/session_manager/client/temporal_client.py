@@ -108,7 +108,7 @@ class TemporalClient:
         try:
             await self._client.start_workflow(
                 WORKFLOW_NAME,
-                SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps),
+                SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps, user=user),
                 id=session_id,
                 task_queue=self._task_queue,
                 search_attributes=TypedSearchAttributes([

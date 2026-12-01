@@ -9,7 +9,7 @@ from session_log.blobs import LocalBlobStore
 from session_log.config import SessionLogConfig, load_config
 from session_log.crypto import Cipher, SharedKeyProvider
 from session_log.models import Entry, Kind, check_id, seq_for
-from session_log.scrub import REDACTED, scrub, scrub_text
+from shared.scrub import REDACTED, scrub, scrub_text
 
 
 def test_seq_is_deterministic_and_ordered_within_a_step():

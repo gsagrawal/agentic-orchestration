@@ -27,7 +27,7 @@ The running server serves the machine-readable version at `/openapi.json` and a 
 
 ## Counters
 
-`model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_errors` and `tool_calls_by_tool`.
+`model_calls`, `tool_calls`, `tool_denied`, `tool_outcome_unknown`, `tool_errors`, `audit_unavailable` and `tool_calls_by_tool`.
 They count calls, not attempts: a tool call retried on another worker counts once. They do not count
 retries, tokens or cost. If no worker can answer in time, `counters` is `null`.
 

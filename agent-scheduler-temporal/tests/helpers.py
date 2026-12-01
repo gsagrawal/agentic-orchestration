@@ -76,14 +76,14 @@ class System:
     """A manager + API + in-process worker over one tmp dir, with an inspectable model."""
 
     def __init__(self, env, tmp_path, task_queue, tool_delay_s=0.0, quotas=None, worker_options=None,
-                 agents_path=None, request_timeout_s=5.0):
+                 agents_path=None, request_timeout_s=5.0, audit=None):
         self.env = env
         self.task_queue = task_queue
         self.tools = ToolService(str(tmp_path / "t.db"), tools=FakeTools(delay_s=tool_delay_s))
         self.notifier = FakeNotifier(str(tmp_path / "n.db"))
         self.model = ScriptedModel(record=True)
         self.sandbox = FakeSandboxController(str(tmp_path / "s.db"))
-        acts = Activities(self.tools, self.sandbox, self.notifier, self.model)
+        acts = Activities(self.tools, self.sandbox, self.notifier, self.model, audit=audit)
         self.worker = Worker(env.client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all, **(worker_options or {}))
         self.tenant = f"t-{uuid.uuid4().hex[:8]}"  # unique: the dev server is shared by many tests
         self.other_tenant = self.tenant + "-other"

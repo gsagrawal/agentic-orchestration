@@ -34,6 +34,7 @@ class Counters:
     tool_denied: int = 0  # refused by the agent's grants; nothing was sent
     tool_outcome_unknown: int = 0  # sent, but the answer was "outcome unknown" (also counted in tool_calls)
     tool_errors: int = 0  # the tool refused or failed (also counted in tool_calls); the model was told why
+    audit_unavailable: int = 0  # the audit entry before the call could not be published, so the call was not made
     tool_calls_by_tool: dict[str, int] = field(default_factory=dict)
 
 
@@ -63,6 +64,7 @@ class SessionInput:
     # Executor setting, set by the client (not part of the agent): continue-as-new after this many
     # steps in one run; 0 = only when Temporal suggests it.
     continue_after_steps: int = 0
+    user: str = ""  # who started the session, for the audit trail
 
 
 @dataclass

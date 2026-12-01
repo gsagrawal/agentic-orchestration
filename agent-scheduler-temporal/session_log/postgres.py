@@ -17,7 +17,7 @@ from session_log.blobs import BlobStore
 from session_log.config import SessionLogConfig
 from session_log.crypto import Cipher
 from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
-from session_log.scrub import scrub
+from shared.scrub import scrub
 
 INSERT_ENTRY = """
 INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, blob_ref, payload_size)

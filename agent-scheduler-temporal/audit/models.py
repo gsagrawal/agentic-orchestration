@@ -1,0 +1,57 @@
+"""One audit event. Plain data, no I/O. It carries metadata about a call (who, what, allowed or not), never a
+response body and never a credential value."""
+import json
+import re
+from dataclasses import asdict, dataclass, field
+
+from shared.scrub import scrub
+
+_ID = re.compile(r"^[A-Za-z0-9._:@/-]{1,300}$")
+
+LOG_POINT_AUTHORIZE = "executor.authorize"  # [log 1] in DESIGN.pdf: the executor's grant check, before dispatch
+DECISION_ALLOWED = "allowed"
+DECISION_DENIED = "denied"
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    event_id: str  # deterministic for a call (a retry publishes the same id), so the writer can drop duplicates
+    ts: str  # ISO 8601, UTC
+    tenant: str
+    user: str  # the user who started the session
+    agent_id: str
+    agent_version: int
+    session_id: str
+    step: int
+    log_point: str
+    tool: str
+    decision: str
+    reason: str = ""  # why a call was denied
+    args: dict = field(default_factory=dict)  # scrubbed; for a command tool this is the command
+
+    def __post_init__(self):
+        for name in ("event_id", "tenant", "session_id"):
+            if not _ID.match(getattr(self, name)):
+                raise ValueError(f"audit event {name} {getattr(self, name)!r} is empty or has characters that are not allowed")
+        if self.decision not in (DECISION_ALLOWED, DECISION_DENIED):
+            raise ValueError(f"unknown decision {self.decision!r}")
+
+    @property
+    def key(self) -> str:
+        """The stream's ordering key: one session's events stay in order, and a tenant's stay together."""
+        return f"{self.tenant}/{self.session_id}"
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), separators=(",", ":"), sort_keys=True)
+
+    @classmethod
+    def from_json(cls, text: str) -> "AuditEvent":
+        return cls(**json.loads(text))
+
+
+def make_event(*, event_id, ts, tenant, user, agent_id, agent_version, session_id, step, log_point, tool, decision,
+               reason="", args=None) -> AuditEvent:
+    """Builds an event, scrubbing the arguments (credential names are fine, values never)."""
+    # The tool name of a denied call comes from the model, so it is stored as text (cut to a sane length), not trusted.
+    return AuditEvent(event_id, ts, tenant, user, agent_id, agent_version, session_id, step, log_point, str(tool)[:300],
+                      decision, str(reason)[:300], scrub(args or {}))

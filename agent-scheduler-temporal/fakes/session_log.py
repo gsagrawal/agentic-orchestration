@@ -7,7 +7,7 @@ import threading
 from datetime import datetime
 
 from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
-from session_log.scrub import scrub
+from shared.scrub import scrub
 
 
 class InMemorySessionLog:

@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agent_executor.models import HEARTBEAT_INTERVAL_S, HumanRequest, ModelRequest, SessionEnd, ToolCall
+from agent_executor.models import HEARTBEAT_INTERVAL_S, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall
+from audit.models import LOG_POINT_AUTHORIZE, make_event
+from audit.publisher import AuditPublisher, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
@@ -32,12 +34,14 @@ class Activities:
         notifier: FakeNotifier | None = None,
         model: ScriptedModel | None = None,
         session_log: SessionLog | None = None,
+        audit: AuditPublisher | None = None,
     ):
         self._tools = tool_service
         self._sandbox = sandbox
         self._notifier = notifier or FakeNotifier(tool_service.path + ".notifier")
         self._model = model or ScriptedModel()
         self._log = session_log  # None: the executor runs without a session log
+        self._audit = audit  # None: the executor runs without an audit trail
 
     @staticmethod
     def _require_ids(tenant: str, session_id: str) -> None:
@@ -75,6 +79,26 @@ class Activities:
             stored = await self._log_append(
                 Entry(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, {"action": action}))
         return stored.payload["action"]
+
+    @activity.defn
+    async def audit_tool_call(self, call: AuditCall) -> None:
+        """[log 1]: the grant decision for one tool call, published before any effect. Returns only once the stream has
+        acknowledged the event; raises (and is retried, a bounded number of times) if it cannot. The event id is the same on
+        every attempt, so a retry never creates a second record."""
+        if self._audit is None:
+            return
+        try:
+            event = make_event(
+                event_id=f"{call.session_id}:{call.step}:{LOG_POINT_AUTHORIZE}", ts=datetime.now(timezone.utc).isoformat(),
+                tenant=call.tenant, user=call.user, agent_id=call.agent_id, agent_version=call.agent_version,
+                session_id=call.session_id, step=call.step, log_point=LOG_POINT_AUTHORIZE, tool=call.tool,
+                decision=call.decision, reason=call.reason, args=call.args)
+        except ValueError as e:  # a malformed id or decision: retrying cannot help
+            raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
+        try:
+            await asyncio.to_thread(self._audit.publish, event)  # blocking I/O: off the event loop
+        except AuditUnavailable as e:
+            raise ApplicationError(str(e), type="AuditUnavailable")  # retryable
 
     @activity.defn
     async def close_session_log(self, end: SessionEnd) -> None:
@@ -140,14 +164,15 @@ class Activities:
         await asyncio.to_thread(self._notifier.expire, session_id)
 
     def close(self) -> None:
-        """Releases the session log's connections (called when the worker shuts down)."""
-        close = getattr(self._log, "close", None)
-        if close is not None:
-            close()
+        """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
+        for part in (self._log, self._audit):
+            close = getattr(part, "close", None)
+            if close is not None:
+                close()
 
     @property
     def all(self):
         return [
             self.call_model, self.ensure_sandbox, self.stop_sandbox, self.run_tool,
-            self.request_human, self.mark_expired, self.close_session_log,
+            self.request_human, self.mark_expired, self.close_session_log, self.audit_tool_call,
         ]

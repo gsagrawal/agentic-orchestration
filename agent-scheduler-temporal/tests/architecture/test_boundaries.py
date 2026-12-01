@@ -10,7 +10,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "session_log"]
+PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "session_log", "audit"]
 
 # (module prefix, internal prefixes it may import, may it import temporalio?). The longest matching prefix wins.
 RULES = [
@@ -23,10 +23,11 @@ RULES = [
     ("session_manager.main", ["session_manager", "shared"], True),  # wires the layers together
     ("session_manager", ["session_manager"], False),  # the package files themselves
     # --- the executor. It calls the tool service in-process here (a stand-in for an HTTP call) and uses the fakes.
-    ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "session_log"], True),
+    ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "session_log", "audit"], True),
     ("tool_service", ["tool_service", "shared"], False),
-    ("fakes", ["fakes", "shared", "session_log.models", "session_log.scrub"], False),
-    ("session_log", ["session_log"], False),  # the session log knows nothing of Temporal or the other services
+    ("fakes", ["fakes", "shared", "session_log.models", "audit"], False),
+    ("session_log", ["session_log", "shared.scrub"], False),  # the session log knows nothing of Temporal or the other services
+    ("audit", ["audit", "shared.scrub"], False),  # nor does the audit pipeline
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]
 

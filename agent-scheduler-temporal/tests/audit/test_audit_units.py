@@ -1,0 +1,83 @@
+"""The audit event and the file fake."""
+import json
+import multiprocessing
+
+import pytest
+
+from audit.models import DECISION_ALLOWED, AuditEvent, make_event
+from audit.publisher import AuditUnavailable
+from fakes.audit_publisher import FailingAudit, FileAuditPublisher
+
+
+def event(n=0, **over):
+    fields = dict(event_id=f"s1:{n}:executor.authorize", ts="2026-01-01T00:00:00+00:00", tenant="acme", user="u1",
+                  agent_id="researcher", agent_version=1, session_id="s1", step=n, log_point="executor.authorize",
+                  tool="lookup", decision=DECISION_ALLOWED, args={"q": "x"})
+    fields.update(over)
+    return make_event(**fields)
+
+
+def test_an_event_round_trips_through_json_and_has_an_ordering_key():
+    e = event(3)
+    assert AuditEvent.from_json(e.to_json()) == e
+    assert e.key == "acme/s1"
+
+
+def test_args_are_scrubbed_before_they_are_part_of_the_event():
+    e = event(args={"cmd": "curl -H 'Authorization: Bearer abcdefgh12345678' x", "api_key": "hunter22hunter"})
+    assert "abcdefgh12345678" not in e.to_json() and "hunter22hunter" not in e.to_json()
+
+
+@pytest.mark.parametrize("over", [{"tenant": ""}, {"session_id": "a b"}, {"event_id": ""}, {"decision": "maybe"}])
+def test_a_malformed_event_is_refused(over):
+    with pytest.raises(ValueError):
+        event(**over)
+
+
+def test_a_model_supplied_tool_name_is_kept_as_text_and_cut_to_length():
+    e = event(tool="rm -rf /; " + "x" * 1000, decision="denied")
+    assert len(e.tool) == 300
+
+
+def test_the_file_fake_appends_one_json_line_per_event_in_order(tmp_path):
+    pub = FileAuditPublisher(str(tmp_path / "sub" / "audit.jsonl"))  # the folder is created
+    for n in range(3):
+        pub.publish(event(n))
+    lines = open(pub.path).read().splitlines()
+    assert [json.loads(l)["step"] for l in lines] == [0, 1, 2]
+    assert pub.read_all() == [event(n) for n in range(3)]
+
+
+def test_an_unwritable_file_raises_audit_unavailable(tmp_path):
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"))
+    (tmp_path / "audit.jsonl").mkdir()  # a directory where the file should be
+    with pytest.raises(AuditUnavailable):
+        pub.publish(event())
+
+
+def test_failing_audit_fails_the_first_n_then_passes_through(tmp_path):
+    inner = FileAuditPublisher(str(tmp_path / "a.jsonl"))
+    pub = FailingAudit(inner, failures=2)
+    for _ in range(2):
+        with pytest.raises(AuditUnavailable):
+            pub.publish(event())
+    pub.publish(event())
+    assert len(inner.read_all()) == 1 and pub.attempts == 3
+    with pytest.raises(AuditUnavailable):
+        FailingAudit(inner).publish(event())  # failures=None: always down
+
+
+def _write_many(path, worker):
+    pub = FileAuditPublisher(path)
+    for n in range(50):
+        pub.publish(event(n, event_id=f"w{worker}:{n}:executor.authorize", session_id=f"w{worker}"))
+
+
+def test_several_processes_can_share_one_file_without_interleaving_lines(tmp_path):
+    path = str(tmp_path / "shared.jsonl")
+    ctx = multiprocessing.get_context("spawn")  # not fork: the test process has threads
+    procs = [ctx.Process(target=_write_many, args=(path, w)) for w in range(4)]
+    [p.start() for p in procs]
+    [p.join() for p in procs]
+    events = FileAuditPublisher(path).read_all()  # every line parses: none was torn
+    assert len(events) == 200 and len({e.event_id for e in events}) == 200

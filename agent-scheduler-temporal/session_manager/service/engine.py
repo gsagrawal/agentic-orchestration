@@ -29,7 +29,7 @@ Contract notes, so another implementation behaves the same way:
 - message() and stop() are fire and forget, delivered at-least-once and possibly late or twice: the
   session drops a repeated message id and acts on stop at its next step boundary.
 - counters() returns the session's call counters as a plain dict (keys: model_calls, tool_calls,
-  tool_denied, tool_outcome_unknown, tool_calls_by_tool: {tool name: count}), or None if the session
+  tool_denied, tool_outcome_unknown, tool_errors, audit_unavailable, tool_calls_by_tool: {tool name: count}), or None if the session
   cannot answer right now. It never raises for that: a status page must not fail because of it.
 """
 import re
