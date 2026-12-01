@@ -211,3 +211,12 @@ async def test_a_cancelled_session_still_closes_its_log(env, tmp_path, log):
         with pytest.raises(Exception):
             await handle.result()
     assert ("acme", session_id) in log.ended
+
+
+async def test_when_the_log_is_down_after_the_tool_already_ran_the_error_is_not_reported_as_not_made(acts, log):
+    call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
+    await on_attempt(1).run(acts.run_tool, call)  # attempt 1 ran the tool (then, say, the worker died)
+    log.append = lambda entry: (_ for _ in ()).throw(RuntimeError("down"))
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(2).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert e.value.type == "SessionLogDown"  # the workflow will say "outcome unknown", not "the call was not made"

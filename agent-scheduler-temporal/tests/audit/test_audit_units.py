@@ -134,3 +134,9 @@ def test_read_all_skips_a_torn_line_instead_of_failing(tmp_path):
 def test_an_oversized_user_or_agent_id_is_cut_not_trusted():
     e = event(user="u" * 5000, agent_id="a" * 5000)
     assert len(e.user) == 200 and len(e.agent_id) == 200
+
+
+def test_a_secret_in_a_model_supplied_tool_name_or_reason_is_scrubbed_and_odd_arguments_are_wrapped():
+    e = event(tool="curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz'", decision="denied", reason="no api_key=hunter22hunter")
+    assert "ghp_" not in e.to_json() and "hunter22hunter" not in e.to_json()
+    assert event(args="rm -rf /").args == {"value": "rm -rf /"} and event(args=[1, 2]).args == {"value": [1, 2]} and event(args=None).args == {}

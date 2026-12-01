@@ -142,9 +142,12 @@ class Activities:
             except ApplicationError:
                 raise  # stale attempt or ended session
             except Exception as e:
-                # Retried like any infrastructure failure; if the retries run out the workflow reads this type and tells
-                # the model the call was not made (it was not), instead of "outcome unknown".
-                raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE) from e
+                # Retried like any infrastructure failure. If the retries run out and the tool service has never seen this
+                # call, the workflow tells the model it was not made (it was not). If an earlier attempt did reach the
+                # tool service (it ran, then the worker died), "not made" would be false, so the error carries another
+                # type and the workflow gives the honest "outcome unknown" answer.
+                seen = await asyncio.to_thread(self._tools.state, key) != "none"
+                raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
         try:
             # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
             # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
@@ -189,17 +192,13 @@ class Activities:
 
     def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        first_error = None
         for part in (self._log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
             try:
                 close = getattr(part, "close", None)
                 if close is not None:
                     close()
-            except Exception as e:
+            except Exception:  # logged, not raised: this runs while the worker shuts down, possibly because of another error
                 logging.getLogger("agent_executor").warning("closing %r failed", part, exc_info=True)
-                first_error = first_error or e
-        if first_error is not None:
-            raise first_error
 
     @property
     def all(self):

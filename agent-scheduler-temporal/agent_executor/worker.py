@@ -57,12 +57,13 @@ def audit_from_env():
 def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
+    audit = audit_from_env()  # first: it can refuse to start, and then no connection pool has been opened yet
     return Activities(
         ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
         FakeSandboxController(str(root / "sandbox.db")),
         FakeNotifier(str(root / "notifier.db")),
         session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
-        audit=audit_from_env(),  # None unless AUDIT_FAKE_FILE is set
+        audit=audit,  # None unless AUDIT_FAKE_FILE is set
     )
 
 

@@ -173,8 +173,7 @@ def test_closing_closes_every_part_even_if_one_fails(tmp_path):
 
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")),
                       session_log=Part("log", fail=True), audit=Part("audit"))
-    with pytest.raises(RuntimeError, match="log"):
-        acts.close()
+    acts.close()  # does not raise: it runs at shutdown, possibly because of another error
     assert closed == ["log", "audit"]  # the audit producer was still closed (flushed)
 
 

@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from shared.ids import SAFE_ID, check_id
-from shared.scrub import scrub
+from shared.scrub import scrub, scrub_text
 
 _EVENT_ID = re.compile(SAFE_ID.pattern.replace("{1,200}", "{1,400}"))
 # The arguments come from the model and can be huge (a whole script). A real broker refuses a message over its size limit,
@@ -59,9 +59,10 @@ def make_event(*, event_id, ts, tenant, user, agent_id, agent_version, session_i
                reason="", args=None) -> AuditEvent:
     """Builds an event, scrubbing the arguments (credential names are fine, values never)."""
     # The tool name of a denied call comes from the model, so it is stored as text (cut to a sane length), not trusted.
+    if not isinstance(args, dict):  # the arguments come from the model: wrap anything that is not an object
+        args = {} if args is None else {"value": args}
     return AuditEvent(event_id, str(ts)[:64], tenant, str(user)[:200], str(agent_id)[:200], agent_version, session_id, step, log_point,
-                      str(tool)[:300],
-                      decision, str(reason)[:300], bound_args(scrub(args or {})))
+                      scrub_text(str(tool))[:300], decision, scrub_text(str(reason))[:300], bound_args(scrub(args)))
 
 
 def bound_args(args: dict) -> dict:
