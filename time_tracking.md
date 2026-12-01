@@ -25,6 +25,7 @@ High-level, one row per working session — not per topic or per message.
 | 2026-11-30 | — | — | 30 min | Further code review and fixes on the Temporal scheduler |
 | 2026-11-30 | — | — | 30 min | Demo preparation |
 | 2026-12-01 | — | — | 30 min | Submission prep: wrote the AI usage log ([docs/ai_usage.md](docs/ai_usage.md)) from the detailed log, reviewed the ERD again for missing pieces, cases for demo |
+| 2026-12-01 | — | — | 15 min | Ran all the demos one after the other (`make demo`), fixed the one that blocked the next |
 
 ## How to use this
 

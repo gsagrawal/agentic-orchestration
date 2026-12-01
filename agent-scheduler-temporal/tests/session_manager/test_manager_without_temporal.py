@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from session_manager.handler.routes import create_app
-from session_manager.service.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, StartOutcomeUnknown
+from session_manager.service.engine import EngineUnavailable, NotOpenStep, SessionEnded, SessionStatus, SessionSummary, StartOutcomeUnknown
 from session_manager.service.manager import Quotas, SessionManager
 
 
@@ -28,6 +28,10 @@ class InMemoryEngine:
 
     async def count_running(self, tenant):
         return sum(1 for s in self.sessions.values() if s["tenant"] == tenant and s["status"] == SessionStatus.RUNNING)
+
+    async def list_sessions(self, tenant, limit):
+        mine = [(i, s) for i, s in self.sessions.items() if s["tenant"] == tenant]
+        return [SessionSummary(i, s["user"], s["status"]) for i, s in reversed(mine)][:limit]
 
     async def owner(self, session_id):
         s = self.sessions.get(session_id)
@@ -177,3 +181,20 @@ async def test_an_unknown_start_outcome_is_202_with_the_session_id_and_the_sessi
     assert r.json()["status"] == "unknown"
     assert (await api.get(f"/sessions/{sid}", headers=H())).json()["status"] == "running"
     assert (await start(api)).status_code == 202 and (await start(api)).status_code == 429  # it counted
+
+
+async def test_list_sessions_shows_only_the_callers_tenant_newest_first_and_honours_limit():
+    engine = InMemoryEngine()
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(SessionManager(engine, Quotas(default_max_active=10)))), base_url="http://api")
+    ids = []
+    for tenant, user in [("acme", "ann"), ("acme", "bob"), ("globex", "gus"), ("acme", "ann")]:
+        r = await api.post("/sessions", headers={"X-Tenant": tenant, "X-User": user}, json={"agent_id": "researcher", "message": "go"})
+        ids.append(r.json()["session_id"])
+    engine.sessions[ids[0]]["status"] = SessionStatus.FINISHED
+    h = {"X-Tenant": "acme", "X-User": "ann"}
+    body = (await api.get("/sessions", headers=h)).json()["sessions"]
+    assert [s["session_id"] for s in body] == [ids[3], ids[1], ids[0]]  # not globex's; newest first
+    assert [(s["started_by"], s["status"]) for s in body] == [("ann", "running"), ("bob", "running"), ("ann", "finished")]
+    assert len((await api.get("/sessions?limit=2", headers=h)).json()["sessions"]) == 2
+    assert (await api.get("/sessions?limit=0", headers=h)).status_code == 422
+    assert (await api.get("/sessions", headers={"X-Tenant": "bad tenant!", "X-User": "x"})).status_code == 422

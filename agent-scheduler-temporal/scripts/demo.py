@@ -81,9 +81,11 @@ def start_manager(address: str, task_queue: str, log_path: str) -> tuple[subproc
     return proc, f"http://127.0.0.1:{port}"
 
 
-def start_session(http: httpx.Client, agent: str) -> str:
+def start_session(http: httpx.Client, agent: str, show: bool = True) -> str:
     r = http.post("/sessions", headers=HEADERS, json={"agent_id": agent, "message": "go"})
     assert r.status_code == 201, r.text
+    if show:  # search the logs and the Temporal UI (http://localhost:8233) for this id
+        print(f"  session_id = {r.json()['session_id']}", flush=True)
     return r.json()["session_id"]
 
 
@@ -220,6 +222,10 @@ def demo_kill(http: httpx.Client, workers: WorkerProcesses) -> None:
     say(f"executor pid {pid} is running the call. kill -9 {pid}")
     procs[pid].kill()
     t0 = time.time()
+    mid = get(http, sid)
+    say(f"GET /sessions/{{id}} right after the kill -> {mid['status']}, tool_calls={mid['counters']['tool_calls'] if mid['counters'] else 'no answer yet'}")
+    print("  (still running: the send_email step is in progress, nothing has failed; the session has not moved on)")
+    check("right after the kill the session is still running, its tool call not counted yet", mid["status"] == "running" and not (mid["counters"] or {}).get("tool_calls"))
     say("the other executor should notice the silence (no heartbeat for ~3 s) and take the session over...")
     until(lambda: len(tools.attempts_with_pid(key)) > 1 or tools.state(key) == "done", 60)
     other = [p for p in tools.attempts_with_pid(key) if p[2] != pid]
@@ -300,7 +306,7 @@ def demo_waiting(http: httpx.Client, workers: WorkerProcesses, n: int) -> None:
     pid, rss0, cpu0 = worker_usage(w.pid)
     say(f"one executor (pid {pid}) is idle: memory {int(rss0) // 1024} MB, cpu time {cpu0}")
     t0 = time.time()
-    ids = [start_session(http, "patient") for _ in range(n)]
+    ids = [start_session(http, "patient", show=False) for _ in range(n)]
     say(f"POST /sessions x {n} took {time.time() - t0:.1f} s. Each agent asks a human a question and waits.")
     time.sleep(10)
     _, rss1, cpu1 = worker_usage(w.pid)
@@ -309,19 +315,23 @@ def demo_waiting(http: httpx.Client, workers: WorkerProcesses, n: int) -> None:
     _, rss2, cpu2 = worker_usage(w.pid)
     say(f"10 s later: memory {int(rss2) // 1024} MB, cpu time {cpu2}  (a waiting session is just a row in Temporal)")
     say(f"GET session 0 -> {get(http, ids[0])['status']}; no process or thread of ours is held for it")
+    listed = http.get("/sessions", headers=HEADERS).json()["sessions"]
+    say(f"GET /sessions (list all of the tenant's sessions) -> {len(listed)} listed, {sum(s['status'] == 'running' for s in listed)} running")
     say("now answer ONE of them: POST /sessions/{id}/replies on session 7")
     r = http.post(f"/sessions/{ids[7]}/replies", headers=HEADERS, json={"step": 0, "text": "yes, go on"})
     print(f"  -> {r.status_code}")
     body = wait_done(http, ids[7], 30)
     still = [get(http, ids[i])["status"] for i in (0, 1, n - 1)]
     say(f"session 7: {body['status']}.  Others (0, 1, {n - 1}): {still}, so {n - 1} are still waiting.")
-    check(f"{n} sessions waiting at once", True)
+    check(f"GET /sessions lists all {n} of them", {s["session_id"] for s in listed} >= set(ids))
     check("the worker's cpu did not grow while they waited", seconds(cpu2) - seconds(cpu1) < 0.5)
     check("answering session 7 finished it", r.status_code == 202 and body["status"] == "finished")
     check("the others are still waiting", still == ["running"] * 3)
-    for i, sid in enumerate(ids):  # tidy up so the dev server is not left with hundreds of open sessions
+    say("tidy up: stop the other sessions, so the next demo is not blocked by this tenant's quota")
+    for i, sid in enumerate(ids):
         if i != 7:
             http.post(f"/sessions/{sid}/stop", headers=HEADERS)
+    until(lambda: not any(x["status"] == "running" for x in http.get("/sessions", headers=HEADERS).json()["sessions"]), 180)
 
 
 def main() -> int:
@@ -345,6 +355,7 @@ def main() -> int:
     try:
         manager, url = start_manager(a.address, workers.task_queue, f"{data_dir}/manager.log")
         say(f"session manager (HTTP API) running at {url}")
+        print(f"  logs: {data_dir}/manager.log (API calls), {data_dir}/workers.log (executors)")
         with httpx.Client(base_url=url, timeout=30) as http:
             if a.demo == "waiting":
                 demo_waiting(http, workers, a.sessions)

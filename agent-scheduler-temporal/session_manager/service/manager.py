@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 from session_manager.repo.agent_repo import AgentRepo, UnknownAgent  # UnknownAgent is re-exported for the handler
-from session_manager.service.engine import SessionEngine, SessionEnded, SessionStatus, check_identifier
+from session_manager.service.engine import SessionEngine, SessionEnded, SessionStatus, SessionSummary, check_identifier
 
 
 __all__ = ["NotResponder", "QuotaExceeded", "Quotas", "SessionManager", "UnknownAgent", "UnknownSession"]
@@ -70,6 +70,12 @@ class SessionManager:
         if status == SessionStatus.NOT_FOUND:
             return status, None
         return status, await self._engine.counters(session_id)
+
+    async def list_sessions(self, tenant: str, limit: int) -> list[SessionSummary]:
+        """The tenant's sessions, newest first. Any user of the tenant may list them (ASSUMPTION, the same
+        as reading one). Another tenant's sessions are never in the list."""
+        check_identifier(tenant, "tenant")
+        return await self._engine.list_sessions(tenant, limit)
 
     # ---- interaction with a running session ----
 

@@ -140,6 +140,65 @@
   "openapi": "3.1.0",
   "paths": {
     "/sessions": {
+      "get": {
+        "description": "All of this tenant's sessions (up to `limit`, at most 1000), newest first. Id, who started it and status only; GET one for its counters.",
+        "operationId": "list_sessions_sessions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_.-]{1,64}$",
+              "title": "X-Tenant",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_.-]{1,64}$",
+              "title": "X-User",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Sessions"
+      },
       "post": {
         "operationId": "start_session_sessions_post",
         "parameters": [

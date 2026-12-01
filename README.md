@@ -52,7 +52,8 @@ Demos (each prints what it did and checks the result):
 
 | Command | What it shows |
 |---|---|
-| `make demo` | Starts the three servers, runs one session over HTTP, checks it finished and no tool effect happened twice (servers stay up) |
+| `make demo` | Runs every demo below one after the other (about 5 minutes), keeps going after a failure and lists the failed ones at the end |
+| `make demo-single` | Starts the three servers, runs one session over HTTP, checks it finished and no tool effect happened twice (servers stay up) |
 | `make demo-hitl` | A session that asks a human, waits with no tool run, refuses another user's reply (403), and finishes after the right user's reply |
 | `make demo-reject` / `demo-stop` / `demo-messages` | A human rejects, stops, or sends a message to a waiting session |
 | `make demo-kill` | A worker is killed mid tool call; another worker takes the session over |
@@ -357,6 +358,25 @@ What the numbers say, and what they do not:
   unexplained.
 - A shorter heartbeat timeout would make recovery faster, but also more false alarms on a slow worker.
   Only the 3 s value was measured.
+
+## Where I stopped
+
+Things I did not get to:
+
+- **Logging, tracing, monitoring.** No framework added. I did not read the server logs closely or add more
+  logs for debugging.
+- **The code tool is fake.** I wanted a simple real code executor, but did not add one.
+- **Tests.** I did not review the integration and unit tests.
+- **Code review and restructuring.** The agent executor code and the shared folder need another pass.
+- **A real Temporal cluster.** I only used a local dev server.
+- **Deploying the services on a cluster.** Including running several session-manager pods. With more than one
+  pod, the small lock that checks the quota would not be enough.
+- **A real database, an env file, Docker images and deployment files.**
+- **Database change management** (migrations).
+- **Load test** with many agents running at once.
+- **Data cleanup.** Nothing removes old sessions or their data.
+- **Long-running agent chat.** Not built for very long conversations (see "Not built at all" above).
+- ...and more.
 
 ## Time spent
 

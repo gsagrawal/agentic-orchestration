@@ -528,3 +528,20 @@ async def test_status_of_a_session_with_a_large_history_does_not_read_the_histor
         assert r.status_code == 200
         assert r.json()["status"] == "finished"
         assert r.json()["counters"]["tool_calls"] == 50
+
+
+async def test_list_sessions__is_tenant_scoped(make_api):
+    # No worker runs, so every session stays running.
+    acme, globex = uniq("acme"), uniq("globex")
+    api = make_api(Quotas(default_max_active=5), uniq("q"))
+    mine = [(await start(api, acme)).json()["session_id"] for _ in range(2)]
+    other = (await start(api, globex)).json()["session_id"]
+    h = {"X-Tenant": acme, "X-User": "u1"}
+    listed = {s["session_id"]: s for s in (await api.get("/sessions", headers=h)).json()["sessions"]}
+    for _ in range(50):  # visibility is updated a moment after a start
+        if set(listed) == set(mine):
+            break
+        await asyncio.sleep(0.1)
+        listed = {s["session_id"]: s for s in (await api.get("/sessions", headers=h)).json()["sessions"]}
+    assert set(listed) == set(mine) and other not in listed
+    assert all(s["status"] == "running" and s["started_by"] == "u1" for s in listed.values())

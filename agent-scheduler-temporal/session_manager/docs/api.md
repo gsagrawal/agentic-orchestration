@@ -9,6 +9,7 @@ The machine-readable version is `openapi.json` in this folder. It is generated f
 | Call | What it does | Errors |
 |------|--------------|--------|
 | `POST /sessions` `{agent_id, version, message}` | Check the quota, then start a session. Returns `201 {session_id}`. Returns `202 {session_id, status: "unknown"}` if we could not tell whether it started (see below). | 429 over quota, 404 unknown agent, 422 bad tenant or user id |
+| `GET /sessions` | List all of the caller's tenant's sessions, newest first: `{sessions: [{session_id, started_by, status}]}`. Optional `?limit=` is 1 to 1000 (default 1000); there is no paging yet. No counters (GET one session for those). Another tenant's sessions are never listed. It may lag a moment behind a start. | 422 bad tenant, user or limit |
 | `GET /sessions/{session_id}` | Returns `{session_id, status, counters}`. | 404 not this tenant's |
 | `POST /sessions/{session_id}/replies` `{step, text}` | Answer the question the session is waiting on. | 404, 403 not the user who started it, 409 not the open step, 410 ended, 503 no answer |
 | `POST /sessions/{session_id}/rejections` `{step, reason}` | Say no to that question. The session ends as `rejected`. | same as replies |

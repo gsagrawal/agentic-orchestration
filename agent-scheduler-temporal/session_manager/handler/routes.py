@@ -1,6 +1,6 @@
 """The session manager's HTTP routes (FastAPI). This layer only turns HTTP into calls on the service
 layer and the service's errors into HTTP status codes; it holds no rules of its own."""
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from session_manager.handler.schemas import (
@@ -51,6 +51,12 @@ def create_app(manager: SessionManager) -> FastAPI:
         except EngineUnavailable as e:
             raise HTTPException(status_code=503, detail=str(e))
         return {"accepted": True}
+
+    @app.get("/sessions")
+    async def list_sessions(limit: int = Query(1000, ge=1, le=1000), x_tenant: str = TENANT, x_user: str = USER):
+        """All of this tenant's sessions (up to `limit`, at most 1000), newest first. Id, who started it and status only; GET one for its counters."""
+        sessions = await manager.list_sessions(x_tenant, limit)
+        return {"sessions": [{"session_id": s.session_id, "started_by": s.started_by, "status": s.status.value} for s in sessions]}
 
     @app.get("/sessions/{session_id}")
     async def get_session(session_id: str, x_tenant: str = TENANT, x_user: str = USER):

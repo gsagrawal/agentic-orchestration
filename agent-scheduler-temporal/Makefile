@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench docs \
+.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench docs \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -61,7 +61,7 @@ servers-stop: manager-stop executor-stop temporal-stop
 # The exit code is the script's: 0 if every check passed.
 
 # One session that runs to the end on its own.
-demo:
+demo-single:
 	@$(MAKE) --no-print-directory servers-start
 	@sleep 2
 	@$(PY) -m scripts.demo run; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
@@ -99,6 +99,15 @@ demo-hang: temporal-start
 # 500 sessions waiting for a human cost nothing; answer one.
 demo-waiting: temporal-start
 	@$(PY) -m scripts.demo waiting
+
+# `make demo`: every demo above, one after the other (about 5 minutes). Keeps going after a failure and lists the failed ones at the end.
+DEMOS := demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting
+demo:
+	@failed=""; for d in $(DEMOS); do \
+		echo; echo "################ make $$d"; \
+		$(MAKE) --no-print-directory $$d || failed="$$failed $$d"; \
+	done; echo; \
+	if [ -z "$$failed" ]; then echo "ALL DEMOS PASSED"; else echo "FAILED DEMOS:$$failed"; exit 1; fi
 
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
