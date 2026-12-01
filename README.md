@@ -97,9 +97,9 @@ My own time, from [time_tracking.md](time_tracking.md). It does not count the ti
 
 - Requirements discussion: 1 hr 20 min
 - Architecture and design discussion / proposal: 3 hr
-- Code, review and fixes: 2 hr 15 min
+- Code, review and fixes: 3 hr
 - Documentation, demo prep and cleanup: 1 hr 30 min
-- **Total: about 8 hr 20 min**
+- **Total: about 8 hr 50 min**
 
 ## More
 
