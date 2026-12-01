@@ -36,11 +36,12 @@ def test_entry_needs_a_valid_step_and_attempt():
     "Authorization: Bearer abcdef1234567890", "key AKIAABCDEFGHIJKLMNOP end", "token ghp_abcdefghijklmnopqrstuvwx",
     "sk-abcdefghijklmnopqrstuvwxyz", "api_key=hunter22hunter", 'password: "swordfish123"',
     "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==", 'password = "my secret pass"', "token: 'two words'",
 ])
 def test_scrub_removes_secrets(secret):
     cleaned = scrub_text(f"output: {secret}")
     assert REDACTED in cleaned
-    for part in ("abcdef1234567890", "AKIAABCDEFGHIJKLMNOP", "hunter22hunter", "swordfish123", "MIIabc"):
+    for part in ("abcdef1234567890", "AKIAABCDEFGHIJKLMNOP", "hunter22hunter", "swordfish123", "MIIabc", "dXNlcjpwYXNzd29yZA", "secret pass", "two words"):
         assert part not in cleaned
 
 
@@ -63,6 +64,12 @@ def test_cipher_round_trips_and_binds_the_tenant():
         cipher.decrypt("globex", key_id, blob)
     with pytest.raises(KeyError):
         cipher.decrypt("acme", "other-key", blob)
+    key_id, placed = cipher.encrypt("acme", b"x", "s1/4")
+    assert cipher.decrypt("acme", key_id, placed, "s1/4") == b"x"
+    with pytest.raises(ValueError):  # the same tenant, but moved to another session or position
+        cipher.decrypt("acme", key_id, placed, "s2/4")
+    with pytest.raises(ValueError):
+        cipher.decrypt("acme", key_id, placed, "s1/8")
     tampered = blob[:-1] + bytes([blob[-1] ^ 1])
     with pytest.raises(ValueError):
         cipher.decrypt("acme", key_id, tampered)
@@ -100,6 +107,7 @@ def test_blob_store_round_trip_delete_and_traversal(tmp_path):
 
 def test_config_file_is_loaded_and_checked(tmp_path):
     cfg = load_config()  # the shipped config/session_log.toml
+    assert Path(cfg.blob_dir).is_absolute()  # the same folder wherever a process is started from
     assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30 and cfg.unclosed_grace_days == 14
     custom = tmp_path / "c.toml"
     custom.write_text("[payload]\nthreshold_bytes = 100\n[retention]\ndefault_days = 7\n[retention.tenants]\nacme = 90\n")

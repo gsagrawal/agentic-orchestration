@@ -53,7 +53,7 @@ class PostgresSessionLog:
         # what the platform must replay exactly, so they are stored as they are.
         stored_payload = scrub(entry.payload) if entry.kind is Kind.TOOL_RESULT else entry.payload
         plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
-        key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext)
+        key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext, f"{entry.session_id}/{entry.seq}")
         blob_ref = None
         if len(plaintext) > self._threshold:
             # Unique per write: a concurrent writer with the same attempt number must never share (or delete) our blob.
@@ -86,7 +86,8 @@ class PostgresSessionLog:
         late write from a replaced worker landing in data that the purge job is about to delete.)"""
         conn.execute("INSERT INTO session_log_sessions (tenant_id, session_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                      (entry.tenant, entry.session_id))
-        (ended_at,) = conn.execute("SELECT ended_at FROM session_log_sessions WHERE tenant_id = %s AND session_id = %s",
+        # FOR SHARE: waits for a close_session that is running, so a write cannot slip in just after the session ended.
+        (ended_at,) = conn.execute("SELECT ended_at FROM session_log_sessions WHERE tenant_id = %s AND session_id = %s FOR SHARE",
                                    (entry.tenant, entry.session_id)).fetchone()
         if ended_at is not None:
             raise SessionClosed(f"{entry.session_id} ended at {ended_at}")
@@ -127,7 +128,7 @@ class PostgresSessionLog:
     def _entry(self, tenant: str, session_id: str, row) -> Entry:
         step, kind, attempt, key_id, payload, blob_ref = row
         body = bytes(payload) if payload is not None else self._blobs.get(blob_ref)
-        plaintext = self._cipher.decrypt(tenant, key_id, body)
+        plaintext = self._cipher.decrypt(tenant, key_id, body, f"{session_id}/{seq_for(step, Kind(kind))}")
         return Entry(tenant, session_id, step, Kind(kind), attempt, json.loads(plaintext))
 
 
@@ -146,7 +147,7 @@ class SessionLogPurger:
     def purge_expired(self, now: datetime) -> int:
         """Returns how many sessions were deleted. Each tenant's own retention applies. A session that ended is
         deleted once its tenant's retention has passed; one that never ended (its workflow was killed) once the
-        retention plus the grace period have passed since it started."""
+        retention plus the grace period have passed since it started and nothing has been written since."""
         with self._pool.connection() as conn:
             tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions").fetchall()]
         purged = 0
@@ -157,9 +158,12 @@ class SessionLogPurger:
             while True:
                 with self._pool.connection() as conn:
                     sessions = [r[0] for r in conn.execute(
-                        "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND"
-                        " ((ended_at IS NOT NULL AND ended_at < %s) OR (ended_at IS NULL AND started_at < %s)) LIMIT %s",
-                        (tenant, ended_before, started_before, self._batch)).fetchall()]
+                        "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND"
+                        " ((s.ended_at IS NOT NULL AND s.ended_at < %s) OR (s.ended_at IS NULL AND s.started_at < %s"
+                        # a session that never closed but is still writing is alive, however old it is
+                        "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
+                        "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
+                        (tenant, ended_before, started_before, started_before, self._batch)).fetchall()]
                 if not sessions:
                     break
                 self._delete(tenant, sessions)

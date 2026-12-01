@@ -11,8 +11,9 @@ _PATTERNS = [
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    # name = value / name: value, for names that look like secrets
-    re.compile(r"(?i)((?:api[_-]?key|secret|token|passw(?:or)?d|authorization)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{4,}"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=]{8,}"),
+    # name = value / name: value, for names that look like secrets: a quoted value (spaces allowed) or one word
+    re.compile(r"(?i)((?:api[_-]?key|secret|token|passw(?:or)?d)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]{4,})"),
 ]
 
 

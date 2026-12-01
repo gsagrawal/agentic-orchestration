@@ -130,6 +130,12 @@ class Activities:
     async def mark_expired(self, session_id: str) -> None:
         await asyncio.to_thread(self._notifier.expire, session_id)
 
+    def close(self) -> None:
+        """Releases the session log's connections (called when the worker shuts down)."""
+        close = getattr(self._log, "close", None)
+        if close is not None:
+            close()
+
     @property
     def all(self):
         return [

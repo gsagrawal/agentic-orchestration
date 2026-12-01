@@ -175,11 +175,14 @@ def test_two_writers_with_the_same_attempt_number_cannot_damage_each_others_blob
 def test_a_session_that_never_ended_is_purged_after_retention_plus_the_grace_period(parts, pg_db):
     log, purger, blobs, owner = parts
     log.append(entry(session="killed", v="k" * 500))
-    with psycopg.connect(owner) as conn:  # pretend it started 44 days ago (30 retention + 14 grace = 44)
-        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=43),))
+    def age(days):  # started and last wrote this many days before NOW (30 retention + 14 grace = 44)
+        with psycopg.connect(owner) as conn:
+            conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=days),))
+            conn.execute("UPDATE session_log_entries SET created_at = %s", (NOW - timedelta(days=days),))
+
+    age(43)
     assert purger.purge_expired(NOW) == 0
-    with psycopg.connect(owner) as conn:
-        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=45),))
+    age(45)
     assert purger.purge_expired(NOW) == 1
     assert log.read("acme", "killed") == [] and blobs.delete_prefix("acme/killed/") == 0
 
@@ -198,3 +201,24 @@ def test_bad_ids_are_refused_before_any_sql(parts):
         log.read("acme", "a/b")
     with pytest.raises(ValueError):
         log.get("", "s1", 0, Kind.MODEL_REPLY)
+
+
+def test_a_row_moved_to_another_session_does_not_decrypt(parts, pg_db):
+    log, _, _, owner = parts
+    log.append(entry(session="a", v="from session a"))
+    log.append(entry(session="b", v="from session b"))
+    with psycopg.connect(owner) as conn:  # someone with database access swaps the bodies
+        (pa,) = conn.execute("SELECT payload FROM session_log_entries WHERE session_id = 'a'").fetchone()
+        conn.execute("UPDATE session_log_entries SET payload = %s WHERE session_id = 'b'", (pa,))
+    with pytest.raises(ValueError):
+        log.get("acme", "b", 0, Kind.MODEL_REPLY)
+
+
+def test_a_running_session_is_not_purged_just_because_it_is_old(parts, pg_db):
+    log, purger, _, owner = parts
+    log.append(entry(session="longrun", v="old"))
+    with psycopg.connect(owner) as conn:  # started 100 days ago, but wrote again 5 days ago
+        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=100),))
+        conn.execute("UPDATE session_log_entries SET created_at = %s", (NOW - timedelta(days=5),))
+    assert purger.purge_expired(NOW) == 0
+    assert len(log.read("acme", "longrun")) == 1

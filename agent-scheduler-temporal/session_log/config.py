@@ -4,7 +4,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_log.toml"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PATH = PROJECT_ROOT / "config" / "session_log.toml"
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,9 @@ def load_config(path: str | Path = DEFAULT_PATH) -> SessionLogConfig:
         default_retention_days=int(data.get("retention", {}).get("default_days", 30)),
         unclosed_grace_days=int(data.get("retention", {}).get("unclosed_session_grace_days", 14)),
         tenant_retention_days={k: int(v) for k, v in data.get("retention", {}).get("tenants", {}).items()},
-        blob_dir=str(data.get("blobs", {}).get("dir", ".run/blobs")),
+        # Relative paths are from the project root, so the executor and the purge job find the same folder
+        # wherever they are started from.
+        blob_dir=str(PROJECT_ROOT / data.get("blobs", {}).get("dir", ".run/blobs")),
     )
     if cfg.payload_threshold_bytes < 1 or cfg.default_retention_days < 1 or cfg.unclosed_grace_days < 1 or any(d < 1 for d in cfg.tenant_retention_days.values()):
         raise ValueError("the threshold and every retention period must be at least 1")

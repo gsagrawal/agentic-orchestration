@@ -59,12 +59,15 @@ async def run_worker(
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):  # a polite stop; kill -9 is the case the tests use
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-    async with Worker(
-        client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all,
-        sticky_queue_schedule_to_start_timeout=STICKY_TIMEOUT,
-        graceful_shutdown_timeout=graceful_shutdown,
-    ):
-        await stop.wait()
+    try:
+        async with Worker(
+            client, task_queue=task_queue, workflows=[AgentSession], activities=acts.all,
+            sticky_queue_schedule_to_start_timeout=STICKY_TIMEOUT,
+            graceful_shutdown_timeout=graceful_shutdown,
+        ):
+            await stop.wait()
+    finally:
+        acts.close()
 
 
 if __name__ == "__main__":

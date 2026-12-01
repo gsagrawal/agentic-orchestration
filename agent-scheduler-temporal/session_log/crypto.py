@@ -2,7 +2,7 @@
 
 The MVP uses one shared key; the target is a key per tenant. Every ciphertext records the `key_id` it was made
 with, and the tenant id is bound into it (as associated data), so moving to per-tenant keys changes only the
-KeyProvider, and a row copied under another tenant's id will not decrypt.
+KeyProvider, and a row copied under another tenant, session or position will not decrypt.
 """
 import base64
 import os
@@ -12,6 +12,10 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 NONCE_BYTES = 12
+
+
+def _aad(tenant: str, context: str) -> bytes:
+    return f"{tenant}\x00{context}".encode()
 
 
 class KeyProvider(Protocol):
@@ -53,14 +57,16 @@ class Cipher:
     def __init__(self, keys: KeyProvider):
         self._keys = keys
 
-    def encrypt(self, tenant: str, plaintext: bytes) -> tuple[str, bytes]:
+    def encrypt(self, tenant: str, plaintext: bytes, context: str = "") -> tuple[str, bytes]:
+        """`context` (for example "session/seq") is bound into the ciphertext too, so a row moved to another
+        place in the same tenant does not decrypt either."""
         key_id, key = self._keys.current(tenant)
         nonce = os.urandom(NONCE_BYTES)
-        return key_id, nonce + AESGCM(key).encrypt(nonce, plaintext, tenant.encode())
+        return key_id, nonce + AESGCM(key).encrypt(nonce, plaintext, _aad(tenant, context))
 
-    def decrypt(self, tenant: str, key_id: str, blob: bytes) -> bytes:
+    def decrypt(self, tenant: str, key_id: str, blob: bytes, context: str = "") -> bytes:
         key = self._keys.get(tenant, key_id)
         try:
-            return AESGCM(key).decrypt(blob[:NONCE_BYTES], blob[NONCE_BYTES:], tenant.encode())
+            return AESGCM(key).decrypt(blob[:NONCE_BYTES], blob[NONCE_BYTES:], _aad(tenant, context))
         except InvalidTag:
             raise ValueError("the entry cannot be decrypted for this tenant") from None
