@@ -57,6 +57,7 @@ To start the servers yourself, use `make servers-start` (pid and logs are in `.r
 - The sandbox controller and the notification service.
 - The agent definitions (`agents.json` stands in for agent-crud-service).
 - Ingress and auth: the `X-Tenant` and `X-User` headers are trusted.
+- Kubernetes: not used; the process boundary stands in for the pod boundary.
 - Real secret manager, database, metrics and tracing: none exist.
 
 ## Known gaps
