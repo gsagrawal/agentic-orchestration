@@ -1,6 +1,6 @@
 # Observability & Cost Monitoring — Open Discussion
 
-Status: **OPEN** — not yet discussed in depth.
+Status: background notes. The service layout is in [service-architecture.md](../service-architecture.md); Langfuse Cloud is a POC shortcut (OBS-1).
 
 
 ## Why this decision matters
@@ -61,7 +61,7 @@ run status? Answer splits cleanly in two:
   durable-execution engine itself (Temporal Visibility API / workflow query,
   or the custom `AGENT_RUN`/`STEP` table). Live status is an
   engine-layer concern, decided by
-  [durable-execution-engine.md](durable-execution-engine.md), not something
+  [durable-execution-engine.md](../service-architecture.md), not something
   this discussion can solve independently.
 
 Resulting architecture — three independently-metered layers, joined on
@@ -114,14 +114,14 @@ the trace-tool choice isn't a lock-in and isn't a rewrite if revisited later.
   real tenant data flows through it. Since instrumentation sits behind our
   own thin interface (see above), this should be a backend swap, not a
   re-instrumentation. Tracked as **OBS-1** in
-  [poc-vs-production.md](poc-vs-production.md) — see that tracker for the
+  [poc-vs-production.md](../poc-vs-production.md) — see that tracker for the
   full list of POC-phase exceptions across all topics, not just this one.
 
 ## Deprioritized (not blocking)
 
 - **Sandbox/compute metering**: real, but LLM spend is expected to dominate
   total cost, so this is parked as a todo rather than a blocker. Depends on
-  [sandbox-design.md](sandbox-design.md) once that's discussed.
+  [sandbox-design.md](../service-architecture.md) once that's discussed.
 
 ## Still open
 
@@ -136,7 +136,7 @@ the trace-tool choice isn't a lock-in and isn't a rewrite if revisited later.
 - Live status and audit views need to filter/join by triggering user (FR14),
   not just tenant and agent — the `USER` entity added to the ERD needs to
   flow through to whatever surfaces "what has agent X cost so far."
-- Per [assumptions.md](assumptions.md) (FR16), the LLM-call gateway sees
+- Per [assumptions.md](../assumptions.md) (FR16), the LLM-call gateway sees
   every model call from every agent shape, including internal calls that
   never become a tool call and are invisible to the durability engine. That
   gives a cheap liveness signal for live-status views ("last model call N
