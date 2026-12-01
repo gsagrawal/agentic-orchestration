@@ -287,14 +287,39 @@ is accepted. It is also acceptable as the audit-writer's *buffer or index*, but 
 
 ---
 
-## 5. Open questions
+## 5. Encryption keys (design)
+
+MVP uses shared keys (DESIGN.pdf); the target is per-tenant keys. Build the schema for the target now so
+the switch is not a data migration.
+
+- **Envelope encryption.** One key-encryption key (KEK) per tenant in a KMS; data-encryption keys (DEK)
+  generated per tenant (for example per day or per session) and stored wrapped by the KEK. Cache DEKs in
+  memory to avoid a KMS call per entry.
+- **Postgres:** no per-tenant transparent encryption, so encrypt the payload columns in the application with
+  the tenant DEK. Keep ids and timestamps in clear for indexing. Every row has `key_id`.
+- **Object store:** server-side encryption with a per-tenant KMS key, set per object by tenant prefix.
+- **Audit stream:** encrypt only the sensitive fields (command arguments); keep agent, tool, time and
+  outcome searchable.
+- **Access:** the executor is shared code, so bind each KMS grant to an encryption context of `tenant_id`.
+  KMS then refuses to decrypt tenant B's data for a request carrying tenant A's context, even if the loop has a bug.
+- **Rotation:** re-wrap the DEKs under the new KEK; do not re-encrypt the data.
+- **Erasure:** disabling or deleting a tenant's key makes its session log and backups unreadable
+  (crypto-shredding). Audit data under legal hold is not shredded.
+- **MVP:** one shared KEK, but `key_id` and the encrypted payload column exist from day one.
+
+## 6. Decisions on audit availability and testing
+
+- **Audit is mandatory (decided).** If the broker cannot confirm the entry, the tool call does not run
+  (fail closed). The producer retries with backoff up to a configurable limit; past it, the call fails with an
+  "audit unavailable" error and no effect happens. No local buffering and then proceeding.
+- **Load targets for tests:** the design's 10k calls/min (~167/s) as the target and 10x (~1,670/s) as the
+  stress case. Correctness tests do not need a "real" rate. Real rates and entry sizes are measured in the
+  POC to size production, not to write the tests.
+
+## 7. Open questions
 
 1. Is the deployment AWS only, or must it stay portable? **Not blocking.** The current choices (Kafka, Postgres, an S3-compatible object store) run anywhere. Only SQS and DynamoDB are AWS-only, and both are currently not chosen. Revisit if either comes back.
 2. Retention: settled (section 1.5, DB-3). Only the compliance framework that might override the audit defaults is open. **Not blocking**; adjust the defaults if one applies.
-3. Does Temporal history replace the session log for resume?
-4. Real call rate and average entry sizes. Measure them in the POC before sizing, since section 1.2 is
-   an upper bound.
+3. Session log vs Temporal history: settled (DB-3).
+4. Real call rate and average entry sizes: measure in the POC to size production. **Not blocking.**
 5. Who reads the audit store, and how fast must "last Tuesday" return (seconds for 90 days, minutes for older)?
-6. Per-tenant encryption keys are the target and shared keys the MVP (DESIGN.pdf). Does the audit store
-   need per-tenant keys on day one?
-7. Fail-closed on broker outage: is the product willing to stop tool calls when the audit stream is down?
