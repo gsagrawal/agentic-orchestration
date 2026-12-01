@@ -93,7 +93,7 @@ HIPAA 6 years, SOX/financial 7 years, FedRAMP about 1 year. Confirm with complia
 |---|---|---|
 | DB-1 | Audit entries are streamed (Kafka or SQS) and separate consumer services persist them | **Decided** (direction); broker open, lean Kafka |
 | DB-2 | Audit store: two independent consumers of the same stream. **Postgres consumer built first**; S3 Parquet archive consumer is future work (tracked as AUDIT-3) | **Decided** (sequencing); ClickHouse is a later third consumer |
-| DB-3 | Session log store | Open, lean: Postgres (partitioned) + object store for large payloads |
+| DB-3 | Session log: independent store, source of truth for conversation content; Temporal holds progress only | **Decided** (direction); retention and payload threshold open |
 | DB-4 | Retention is per tenant, tiered, with legal hold | Proposed |
 | DB-5 | DynamoDB as primary store | Not chosen as primary; see section 4 |
 
@@ -191,19 +191,54 @@ Engine options considered:
 Sequencing: Postgres consumer first, S3 Parquet archive consumer next (AUDIT-3), ClickHouse only if
 analytics demand it.
 
-### DB-3. Session log store (options)
+### DB-3. Session log: an independent store
 
-Access is always by `(session_id, seq)`, executor-only. Large payloads dominate size.
+**Decision (direction).** The session log is the source of truth for conversation content. Temporal holds
+only progress: `session_id`, current `seq`, step state, timers, human waits, retries. Each activity reads
+its context from the log by `session_id` up to `seq`, so Temporal history stays small whatever the step
+size. The audit store stays separate.
+
+Why not Temporal history as the log: steps can be large; history is capped (about 50K events / 50 MB,
+payloads about 2 MB; verify for the version in use); passing the whole conversation to each activity grows
+history quadratically; Continue-As-New carries state as a size-limited input; large payloads would load
+Temporal's database (the hardest store to scale, ~17k events/s at 10x); and keeping the only copy of the
+conversation there makes leaving Temporal costly (D2 lists "history grows too large" as a reason to leave).
+
+**Store.** Postgres (partitioned by time) for entry rows keyed by `(session_id, seq)`, plus the object store
+for large bodies (threshold open, for example 64 KB) with a pointer in the row. Options considered:
 
 | Option | Fit | Concerns |
 |---|---|---|
-| **Postgres** (partitioned, payload offloaded to object store) | Simple, transactional, already likely in the stack for Temporal and agent-crud | Keep rows small; blobs in S3 |
-| **DynamoDB** | Natural key-value fit, no operations, TTL | 400 KB item limit; AWS-only (section 4) |
-| **Cassandra/ScyllaDB** | Same access pattern, portable | Operational weight |
-| **Temporal history only** | No extra store | History has size/event limits; DESIGN.pdf lists this as an open risk |
+| **Postgres + object store** | Simple, transactional, already in the stack for Temporal and agent-crud | Keep rows small; blobs in the object store. **Lean** |
+| DynamoDB | Natural key-value fit, TTL, no operations | 400 KB item limit; AWS-only (section 4) |
+| Cassandra/ScyllaDB | Same access pattern, portable | Operational weight |
+| Temporal history only | No extra store | Rejected: limits and coupling above |
 
-Lean: **Postgres + object store**. First settle whether Temporal history can replace the session log for
-resume (DESIGN.pdf open item). The audit store stays separate either way.
+**What is written, and when.** An entry is written at each state change, about three per step:
+
+1. **Model reply**, when the model returns and before any tool is dispatched. A retry reads it from the log and does not pay for the model call twice.
+2. **Tool call request** (arguments and idempotency key), before the tool runs. A request with no result after a crash means the effect may have happened, so a non-idempotent tool is reported as "outcome unknown" instead of being run twice. The request and result cannot be merged into one write.
+3. **Tool result**, after the tool returns; large outputs go to the object store with a pointer.
+
+Writes are idempotent by `(session_id, seq)`: a retry that finds the entry reuses it.
+
+**Consistency with Temporal.** The two can disagree after a crash. Rule: the log is append-only and keyed
+by `seq`, and every retry checks whether the entry exists before doing the work.
+
+**Security.** The session log holds the most sensitive content in the platform (prompts, files, tool
+outputs), so it needs more than the audit log does.
+
+| Concern | Control |
+|---|---|
+| Who can access | Only the agent-executor's service identity (own database role). No human access by default; a break-glass path whose every use is itself an audit event |
+| Tenant isolation | `tenant_id` on every row, enforced by Postgres row-level security with the tenant set per transaction, not only by a `WHERE` in code. The executor is shared multi-tenant code (LOOP-1), so the database is the second line of defence. Object store: per-tenant prefix and per-tenant access policy |
+| Encryption at rest | Database and object store encrypted. MVP: shared keys. Target: per-tenant keys (envelope encryption with a KMS), which also allow crypto-shredding on erasure or offboarding |
+| Encryption in transit | DESIGN.pdf leaves service-to-service hops unencrypted for the MVP. Recommend TLS to the session log database and object store even in the MVP, because of what it carries (decision for the owner) |
+| Credentials | Never stored: the model and sandbox hold placeholders only, and the proxy scrubs API responses. Sandbox command output can still print a secret (AUDIT-1, open), so add secret-pattern scrubbing before write as defence in depth |
+| Integrity | Application role has INSERT and SELECT only; deletion only by the retention job. The log is not tamper-evident (the audit log is). Unique `(session_id, seq)` rejects duplicates; also check the writer's attempt number so a frozen, stale worker that wakes cannot append (same fencing as tool calls) |
+| Retention and erasure | Short retention after a session ends (about 30 days, assumption). Per-tenant retention setting; delete by session or tenant; backups follow the same retention; per-tenant keys give crypto-shredding. Legal hold overrides |
+| Trace and metrics | Ids only; never copy log content into traces or logs (DESIGN.pdf) |
+| Cross-tenant bugs | Residual risk: a bug in shared loop code could request another tenant's session. The tenant is taken from the workflow's session, not from the request, and RLS refuses a mismatch |
 
 ---
 
