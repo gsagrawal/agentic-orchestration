@@ -61,8 +61,21 @@ def make_event(*, event_id, ts, tenant, user, agent_id, agent_version, session_i
     # The tool name of a denied call comes from the model, so it is stored as text (cut to a sane length), not trusted.
     if not isinstance(args, dict):  # the arguments come from the model: wrap anything that is not an object
         args = {} if args is None else {"value": args}
-    return AuditEvent(event_id, str(ts)[:64], tenant, str(user)[:200], str(agent_id)[:200], agent_version, session_id, step, log_point,
-                      scrub_text(str(tool))[:300], decision, scrub_text(str(reason))[:300], bound_args(scrub(args)))
+    args = clean(args)
+    return AuditEvent(event_id, str(ts)[:64], tenant, clean(str(user))[:200], clean(str(agent_id))[:200], agent_version, session_id, step,
+                      log_point, clean(scrub_text(str(tool)))[:300], decision, clean(scrub_text(str(reason)))[:300], bound_args(scrub(args)))
+
+
+def clean(value):
+    """Text that every store can keep: a NUL character becomes U+FFFD and a lone surrogate (not valid text) becomes "?". Model-supplied
+    strings can contain either, and Postgres refuses both, so they are fixed here, where the event is made."""
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd").encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {clean(k) if isinstance(k, str) else k: clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean(v) for v in value]
+    return value
 
 
 def bound_args(args: dict) -> dict:
