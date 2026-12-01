@@ -28,6 +28,8 @@ High-level, one row per working session — not per topic or per message.
 | 2026-12-01 | — | — | 15 min | Ran all the demos one after the other (`make demo`), fixed the one that blocked the next |
 | 2026-12-01 | — | — | 30 min | More code reviews, demos and cleanup |
 | 2026-12-01 | — | — | 15 min | More code review and fixes |
+| 2026-12-01 | — | — | 15 min | Final review of the code and design, and minor edits |
+| 2026-12-01 | — | — | 30 min | Design doc cleanup |
 
 ## How to use this
 
