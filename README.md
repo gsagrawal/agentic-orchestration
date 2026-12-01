@@ -263,7 +263,9 @@ the code, and a test fails if it is out of date (`make docs` refreshes it).
 
 ### Not built at all
 
-- Memory checkpoints, summarising the history when it gets too long, and handling a large number of tools.
+- Keeping a long session small. Today the whole conversation history is passed to the model on every step.
+  We do not save checkpoints, shorten old history into a summary, or cope with an agent that has a very large
+  number of tools.
 - Real versions of: agent-crud-service, login and ingress, sandbox, model, secret-manager, network proxy.
 - Cancelling a human wait (other than by stop or reject), and separate worker pools per tenant.
 - Metrics, tracing and an audit store. Per-session counters exist, but there are no tokens, cost, retry
