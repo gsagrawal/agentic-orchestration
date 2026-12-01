@@ -1,6 +1,6 @@
 # Language & Framework Choice — Open Discussion
 
-Status: **OPEN** — leaning Go for the control plane, final call not made.
+Status: background notes. Leaning Go, not final (see [service-architecture.md](../service-architecture.md)).
 
 
 ## Why this decision matters
@@ -22,7 +22,7 @@ work generally.
 
 **Go is better-supported here than the doubt suggests:**
 - Temporal (the leading durable-execution candidate, see
-  [durable-execution-engine.md](durable-execution-engine.md)) was built in
+  [durable-execution-engine.md](../service-architecture.md)) was built in
   Go; its Go SDK is its most mature, most idiomatic SDK.
 - Anthropic publishes an official Go SDK alongside Python/TypeScript.
 - MCP has Go SDK support, though Python/TypeScript have more existing
@@ -63,7 +63,7 @@ lifecycle, Temporal workers), given the Temporal-Go fit and the
 throughput/footprint profile. Not finalized — open to a split/polyglot
 approach if specific capabilities warrant Python.
 
-- **Depends on [agent-model.md](agent-model.md)**: the ecosystem-gap argument
+- **Depends on [agent-model.md](../service-architecture.md)**: the ecosystem-gap argument
   above assumed away the question of whether an open-source agent framework's
   own execution engine (e.g. LangGraph) gets composed into this system at
   all. That assumption was wrong — it's a genuinely open question, not
