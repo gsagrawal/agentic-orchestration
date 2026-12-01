@@ -31,11 +31,11 @@ def scrub_text(text: str) -> str:
 
 def scrub(value):
     """Scrubs every string in a JSON-like value (dicts, lists, strings); other values pass through. In a dict, a
-    value under a key such as "password", "api_key" or "access_token" is redacted outright (nested dicts and lists are still walked)."""
+    string value under a key such as "password", "api_key" or "access_token" is redacted outright (nested dicts and lists are still walked)."""
     if isinstance(value, str):
         return scrub_text(value)
     if isinstance(value, dict):
-        return {k: (REDACTED if isinstance(k, str) and _SECRET_KEY.search(k) and isinstance(v, (str, int, float)) and v != ""
+        return {k: (REDACTED if isinstance(k, str) and _SECRET_KEY.search(k) and isinstance(v, str) and v != ""
                     else scrub(v)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [scrub(v) for v in value]

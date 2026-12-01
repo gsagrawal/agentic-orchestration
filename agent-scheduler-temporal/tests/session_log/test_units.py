@@ -17,7 +17,7 @@ def test_seq_is_deterministic_and_ordered_within_a_step():
     assert seq_for(3, Kind.TOOL_RESULT) == seq_for(3, Kind.TOOL_RESULT)
 
 
-@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb"])
+@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb", "abc\n"])
 def test_unsafe_ids_are_refused(bad):
     with pytest.raises(ValueError):
         check_id("tenant", bad)
@@ -49,9 +49,9 @@ def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
     prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
     assert scrub_text(prose) == prose
     assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": "",
-                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5}) == {
+                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5, "max_tokens": 1024}) == {
         "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": "",
-        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5}
+        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5, "max_tokens": 1024}
 
 
 def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():
@@ -106,8 +106,14 @@ def test_blob_store_round_trip_delete_and_traversal(tmp_path):
     store.put("acme/s1/8-1", b"two")
     store.put("acme/s2/4-1", b"three")
     assert store.get("acme/s1/4-1") == b"one"
-    assert store.delete_prefix("acme/s1/") == 2
+    store.put("acme/s1/4-1abc", b"sibling")
+    store.delete("acme/s1/4-1")
+    store.delete("acme/s1/4-1")  # already gone: not an error
+    assert store.delete_prefix("acme/s1/") == 2  # a plain string prefix: both remaining blobs of the session
     assert store.delete_prefix("acme/s1/") == 0
+    store.put("acme/s3/5-1-ab", b"x")
+    store.put("acme/s3/5-1-abcdef", b"y")
+    assert store.delete_prefix("acme/s3/5-1-ab") == 2 and store.delete_prefix("acme/s3/5-1-ab") == 0  # true prefix semantics
     assert store.get("acme/s2/4-1") == b"three"
     for bad in ("../escape", "acme/../../escape"):
         with pytest.raises(ValueError):

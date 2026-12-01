@@ -13,7 +13,8 @@ class SessionLogConfig:
     payload_threshold_bytes: int = 64 * 1024  # bodies larger than this go to the object store
     default_retention_days: int = 30  # after the session ends
     # A session that never closed (its workflow was terminated or failed hard) is purged this many days later still,
-    # counted from its start. Must be longer than the longest session (the agent's active limit, 7 days by default).
+    # counted from its start, and only if nothing was written for that long either. Must be longer than the longest
+    # session (the agent's active limit, 7 days by default).
     unclosed_grace_days: int = 14
     tenant_retention_days: dict[str, int] = field(default_factory=dict)
     blob_dir: str = ".run/blobs"

@@ -151,7 +151,17 @@ class Activities:
             raise
         outcome = {"status": result.status, "value": result.value}
         if self._log is not None:
-            outcome = (await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, outcome))).payload
+            try:
+                # The log keeps a scrubbed copy; the workflow gets the real result, so turning the log on changes nothing
+                # for the agent.
+                await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, outcome))
+            except ApplicationError:
+                raise  # stale attempt or ended session: this worker must stop
+            except Exception:
+                # The effect has happened. Failing the activity now would retry it, burn the retry budget and could tell
+                # the model a call that succeeded did not. A lost log entry is the lesser harm; the result is still in
+                # the workflow history.
+                activity.logger.warning("session log write failed after the tool ran; carrying on", exc_info=True)
         return outcome
 
     @activity.defn

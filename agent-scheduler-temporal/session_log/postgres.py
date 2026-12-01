@@ -72,7 +72,7 @@ class PostgresSessionLog:
             written = inserted  # only once the transaction has committed
         finally:
             if blob_ref and not written:
-                self._blobs.delete_prefix(blob_ref)  # lost the race, or failed: no row points at this blob
+                self._blobs.delete(blob_ref)  # lost the race, or failed: no row points at this blob
         if written:
             return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, stored_payload)
         if existing is None:  # cannot happen unless the row was deleted between the two statements
@@ -152,7 +152,7 @@ class SessionLogPurger:
     def purge_expired(self, now: datetime) -> int:
         """Returns how many sessions were deleted. Each tenant's own retention applies. A session that ended is
         deleted once its tenant's retention has passed; one that never ended (its workflow was killed) once the
-        retention plus the grace period have passed since it started and nothing has been written since."""
+        retention plus the grace period have passed since it started and nothing has been written for the grace period."""
         with self._pool.connection() as conn:
             tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions").fetchall()]
         purged, failures = 0, []
@@ -170,6 +170,7 @@ class SessionLogPurger:
         retention = timedelta(days=self._config.retention_days(tenant))
         ended_before = now - retention
         started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
+        quiet_since = now - timedelta(days=self._config.unclosed_grace_days)  # silent this long: not running any more
         while True:
             with self._pool.connection() as conn:
                 sessions = [r[0] for r in conn.execute(
@@ -178,7 +179,7 @@ class SessionLogPurger:
                     # a session that never closed but is still writing is alive, however old it is
                     "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
                     "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
-                    (tenant, ended_before, started_before, started_before, self._batch)).fetchall()]
+                    (tenant, ended_before, started_before, quiet_since, self._batch)).fetchall()]
             if not sessions:
                 break
             self._delete(tenant, sessions)

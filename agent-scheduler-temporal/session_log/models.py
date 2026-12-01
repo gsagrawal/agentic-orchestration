@@ -32,7 +32,7 @@ class StaleAttempt(Exception):
 
 
 def check_id(name: str, value: str) -> str:
-    if not isinstance(value, str) or not _SAFE_ID.match(value) or set(value) == {"."}:  # "." and ".." are paths
+    if not isinstance(value, str) or not _SAFE_ID.fullmatch(value) or set(value) == {"."}:  # "." and ".." are paths
         raise ValueError(f"{name} {value!r} is empty or has characters that are not allowed")
     return value
 

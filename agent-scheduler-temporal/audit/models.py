@@ -31,7 +31,7 @@ class AuditEvent:
 
     def __post_init__(self):
         for name in ("event_id", "tenant", "session_id"):
-            if not _ID.match(getattr(self, name)):
+            if not _ID.fullmatch(getattr(self, name)):
                 raise ValueError(f"audit event {name} {getattr(self, name)!r} is empty or has characters that are not allowed")
         if self.decision not in (DECISION_ALLOWED, DECISION_DENIED):
             raise ValueError(f"unknown decision {self.decision!r}")

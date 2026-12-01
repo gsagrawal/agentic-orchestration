@@ -89,6 +89,34 @@ async def test_a_tool_call_writes_its_request_before_the_effect_and_its_result_a
     assert log.get("acme", "s1", 0, Kind.TOOL_REQUEST).payload["args"] == {"k": "a", "v": "1"}
 
 
+async def test_the_workflow_gets_the_real_result_and_the_log_the_scrubbed_one(acts, log):
+    acts._tools.execute = lambda *a, **k: __import__("tool_service.service", fromlist=["ToolResult"]).ToolResult("ok", {"out": "api_key=hunter22hunter"})
+    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "acme"))
+    assert result["value"] == {"out": "api_key=hunter22hunter"}  # the agent sees what the tool returned, log on or off
+    assert "hunter22hunter" not in str(log.get("acme", "s1", 0, Kind.TOOL_RESULT).payload)
+
+
+async def test_a_log_failure_after_the_effect_does_not_fail_the_call(acts, log):
+    real = log.append
+
+    def flaky(entry):
+        if entry.kind is Kind.TOOL_RESULT:
+            raise RuntimeError("the session log database dropped the connection")
+        return real(entry)
+
+    log.append = flaky
+    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert result["status"] == "ok"  # the email was sent; the model must not be told it failed
+    assert acts._tools.ledger.count("s1:0") == 1
+
+
+async def test_a_log_failure_before_the_effect_fails_the_call_before_anything_happens(acts, log):
+    log.append = lambda entry: (_ for _ in ()).throw(RuntimeError("down"))
+    with pytest.raises(RuntimeError):
+        await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert acts._tools.ledger.count("s1:0") == 0
+
+
 async def test_a_finished_tool_call_is_not_run_again_on_retry(acts, log):
     call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
     first = await on_attempt(1).run(acts.run_tool, call)

@@ -1,7 +1,6 @@
 """Where bodies over the size threshold go. Ciphertext only. LocalBlobStore is a FAKE of an object store
 (S3, GCS, MinIO) with the same small interface; keys are `<tenant>/<session>/<seq>-<attempt>`."""
 import os
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Protocol
@@ -12,8 +11,12 @@ class BlobStore(Protocol):
 
     def get(self, key: str) -> bytes: ...
 
+    def delete(self, key: str) -> None:
+        """Deletes one blob; a missing one is not an error."""
+
     def delete_prefix(self, prefix: str) -> int:
-        """Deletes every blob whose key starts with `prefix` (a whole directory here); returns how many."""
+        """Deletes every blob whose key starts with `prefix` (a plain string prefix, as in an object store);
+        returns how many."""
 
 
 class LocalBlobStore:
@@ -42,10 +45,14 @@ class LocalBlobStore:
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
 
+    def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
+
     def delete_prefix(self, prefix: str) -> int:
-        path = self._path(prefix.rstrip("/"))
-        if not path.exists():
+        start = self._path(prefix.rsplit("/", 1)[0]) if "/" in prefix else self._root  # the deepest folder the prefix names
+        if not start.is_dir():
             return 0
-        count = sum(1 for p in path.rglob("*") if p.is_file()) if path.is_dir() else 1
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
-        return count
+        doomed = [p for p in start.rglob("*") if p.is_file() and p.relative_to(self._root).as_posix().startswith(prefix)]
+        for p in doomed:
+            p.unlink(missing_ok=True)
+        return len(doomed)
