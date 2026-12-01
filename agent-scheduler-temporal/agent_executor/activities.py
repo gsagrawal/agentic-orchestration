@@ -13,7 +13,7 @@ from agent_executor.models import HEARTBEAT_INTERVAL_S, HumanRequest, ModelReque
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt, check_id
 from session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
@@ -40,9 +40,16 @@ class Activities:
         self._log = session_log  # None: the executor runs without a session log
 
     @staticmethod
-    def _require_tenant(tenant: str) -> None:
-        if not tenant:  # a data error: retrying cannot help, and the activity retries are unbounded
+    def _require_ids(tenant: str, session_id: str) -> None:
+        """A tenant or session id the session log would refuse is a data error: retrying cannot help, and the
+        activity retries are unbounded, so fail the activity for good."""
+        if not tenant:
             raise ApplicationError("the session log needs the tenant", type="MissingTenant", non_retryable=True)
+        try:
+            check_id("tenant", tenant)
+            check_id("session_id", session_id)
+        except ValueError as e:
+            raise ApplicationError(str(e), type="BadId", non_retryable=True)
 
     async def _log_get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
         return await asyncio.to_thread(self._log.get, tenant, session_id, step, kind)  # blocking I/O: off the loop
@@ -60,7 +67,7 @@ class Activities:
     async def call_model(self, req: ModelRequest) -> dict:
         if self._log is None:
             return self._model.call(req)
-        self._require_tenant(req.tenant)
+        self._require_ids(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
         stored = await self._log_get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
@@ -72,7 +79,7 @@ class Activities:
     @activity.defn
     async def close_session_log(self, end: SessionEnd) -> None:
         if self._log is not None:
-            self._require_tenant(end.tenant)
+            self._require_ids(end.tenant, end.session_id)
             await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
@@ -90,7 +97,7 @@ class Activities:
         key = f"{call.session_id}:{call.step}"
         attempt = activity.info().attempt
         if self._log is not None:
-            self._require_tenant(call.tenant)
+            self._require_ids(call.tenant, call.session_id)
             done = await self._log_get(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT)
             if done is not None:  # an earlier attempt finished and stored the result: do not touch the tool again
                 return done.payload

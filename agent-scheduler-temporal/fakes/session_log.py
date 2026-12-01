@@ -18,7 +18,7 @@ class InMemorySessionLog:
 
     def append(self, entry: Entry) -> Entry:
         key = (entry.tenant, entry.session_id, entry.seq)
-        if entry.kind is Kind.TOOL_RESULT:  # as the real log does: only tool output is scrubbed
+        if entry.kind is not Kind.MODEL_REPLY:  # as the real log does: records are scrubbed, replayed replies are not
             entry = dataclasses.replace(entry, payload=scrub(entry.payload))
         with self._lock:
             if (entry.tenant, entry.session_id) in self.ended:

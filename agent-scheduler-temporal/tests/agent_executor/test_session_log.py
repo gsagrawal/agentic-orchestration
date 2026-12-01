@@ -124,6 +124,13 @@ async def test_a_write_after_the_session_ended_is_refused_for_good(acts, log):
     assert e.value.type == "SessionClosed" and e.value.non_retryable
 
 
+@pytest.mark.parametrize("tenant,session", [("acme corp", "s1"), ("a/b", "s1"), ("acme", "../x"), ("x" * 300, "s1")])
+async def test_an_id_the_log_would_refuse_fails_for_good_instead_of_retrying_forever(acts, tenant, session):
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.call_model, ModelRequest(session, 0, [], [tool("lookup")], False, tenant))
+    assert e.value.non_retryable and e.value.type == "BadId"
+
+
 async def test_closing_with_no_tenant_is_not_retried(acts):
     with pytest.raises(ApplicationError) as e:
         await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", ""))

@@ -65,15 +65,15 @@ def test_bodies_are_encrypted_in_the_database(parts):
     assert b"plainly-visible-text" not in bytes(payload) and key_id == "shared-1"
 
 
-def test_tool_output_is_scrubbed_but_model_replies_and_requests_are_stored_exactly(parts):
+def test_records_are_scrubbed_but_a_model_reply_is_stored_exactly(parts):
     log, *_ = parts
-    result = log.append(entry(kind=Kind.TOOL_RESULT, out="done, api_key=hunter22hunter"))
-    assert "hunter22hunter" not in str(result.payload)
+    result = log.append(entry(kind=Kind.TOOL_RESULT, out="done, api_key=hunter22hunter", data={"password": "s3cret-value"}))
+    assert "hunter22hunter" not in str(result.payload) and "s3cret-value" not in str(result.payload)
     assert "hunter22hunter" not in str(log.get("acme", "s1", 0, Kind.TOOL_RESULT).payload)
-    # What the platform replays must be exact: a tool argument that looks like a secret is still the argument.
-    request = log.append(entry(kind=Kind.TOOL_REQUEST, args={"token": "token=abc12345"}))
+    request = log.append(entry(kind=Kind.TOOL_REQUEST, args={"headers": {"Authorization": "Bearer ghp_abcdefghijklmnopqrstuvwxyz"}}))
+    assert "ghp_" not in str(request.payload)  # a record only: nothing is run from it
+    # A model reply is acted on and replayed exactly, so it is not touched.
     reply = log.append(entry(kind=Kind.MODEL_REPLY, step=1, action={"args": {"q": "api_key=abc12345"}}))
-    assert request.payload == {"args": {"token": "token=abc12345"}}
     assert log.get("acme", "s1", 1, Kind.MODEL_REPLY).payload == reply.payload == {"action": {"args": {"q": "api_key=abc12345"}}}
 
 
@@ -222,3 +222,21 @@ def test_a_running_session_is_not_purged_just_because_it_is_old(parts, pg_db):
         conn.execute("UPDATE session_log_entries SET created_at = %s", (NOW - timedelta(days=5),))
     assert purger.purge_expired(NOW) == 0
     assert len(log.read("acme", "longrun")) == 1
+
+
+def test_a_purge_that_fails_part_way_is_finished_by_the_next_run(parts):
+    log, purger, blobs, _ = parts
+    log.append(entry(session="p1", v="z" * 500))
+    log.close_session("acme", "p1", NOW - timedelta(days=40))
+    real = blobs.delete_prefix
+
+    def failing(prefix):
+        raise OSError("the object store is down")
+
+    blobs.delete_prefix = failing
+    with pytest.raises(OSError):
+        purger.purge_expired(NOW)
+    assert log.read("acme", "p1") == []  # the entries are gone, nothing points at a deleted blob
+    blobs.delete_prefix = real
+    assert purger.purge_expired(NOW) == 1  # the session row was kept, so the next run finishes the job
+    assert real("acme/p1/") == 0 and purger.purge_expired(NOW) == 0

@@ -5,30 +5,37 @@ import re
 
 REDACTED = "[REDACTED]"
 
+_TOKEN = r"[A-Za-z0-9._~+/=-]"
+# (pattern, replacement). \g<1> keeps the part before the secret, such as the name.
 _PATTERNS = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=]{8,}"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), REDACTED),
+    # "bearer" or "basic" is also an ordinary word, so require a token-like value: a digit in it, or the header name before it.
+    (re.compile(rf"(?i)\bbearer\s+(?={_TOKEN}*\d){_TOKEN}{{12,}}"), REDACTED),
+    (re.compile(r"(?i)(\bauthorization[\"']?\s*[:=]\s*[\"']?)(?:basic|bearer|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\g<1>" + REDACTED),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), REDACTED),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), REDACTED),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), REDACTED),
     # name = value / name: value, for names that look like secrets: a quoted value (spaces allowed) or one word
-    re.compile(r"(?i)((?:api[_-]?key|secret|token|passw(?:or)?d)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]{4,})"),
+    (re.compile(r"(?i)((?:api[_-]?key|secret|token|passw(?:or)?d)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]{4,})"), r"\g<1>" + REDACTED),
 ]
+# A dict key that names a secret: its value is redacted whatever it looks like.
+_SECRET_KEY = re.compile(r"(?i)api[_-]?key|secret|token|passw(?:or)?d|authorization|credential|private[_-]?key")
 
 
 def scrub_text(text: str) -> str:
-    for pattern in _PATTERNS[:-1]:
-        text = pattern.sub(REDACTED, text)
-    return _PATTERNS[-1].sub(lambda m: m.group(1) + REDACTED, text)
+    for pattern, replacement in _PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def scrub(value):
-    """Scrubs every string in a JSON-like value (dicts, lists, strings); other values pass through."""
+    """Scrubs every string in a JSON-like value (dicts, lists, strings); other values pass through. In a dict, a
+    value under a key such as "password" or "api_key" is redacted outright (nested dicts and lists are still walked)."""
     if isinstance(value, str):
         return scrub_text(value)
     if isinstance(value, dict):
-        return {k: scrub(v) for k, v in value.items()}
+        return {k: (REDACTED if isinstance(k, str) and _SECRET_KEY.search(k) and isinstance(v, (str, int, float)) and v != ""
+                    else scrub(v)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [scrub(v) for v in value]
     return value

@@ -49,9 +49,9 @@ class PostgresSessionLog:
             yield conn
 
     def append(self, entry: Entry) -> Entry:
-        # Only tool output can carry a secret nobody put there on purpose; a model reply and a tool request are
-        # what the platform must replay exactly, so they are stored as they are.
-        stored_payload = scrub(entry.payload) if entry.kind is Kind.TOOL_RESULT else entry.payload
+        # A tool request and a tool result are records: nothing is ever run or replayed from them, so they are scrubbed.
+        # A model reply is replayed exactly on a retry (the workflow acts on it), so it is stored as it is.
+        stored_payload = entry.payload if entry.kind is Kind.MODEL_REPLY else scrub(entry.payload)
         plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
         key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext, f"{entry.session_id}/{entry.seq}")
         blob_ref = None
@@ -67,8 +67,9 @@ class PostgresSessionLog:
                     entry.tenant, entry.session_id, entry.seq, entry.step, entry.kind.value, entry.attempt, key_id,
                     None if blob_ref else ciphertext, blob_ref, len(plaintext),
                 ))
-                written = cur.rowcount == 1
-                existing = None if written else self._select(conn, entry.tenant, entry.session_id, entry.seq)
+                inserted = cur.rowcount == 1
+                existing = None if inserted else self._select(conn, entry.tenant, entry.session_id, entry.seq)
+            written = inserted  # only once the transaction has committed
         finally:
             if blob_ref and not written:
                 self._blobs.delete_prefix(blob_ref)  # lost the race, or failed: no row points at this blob
@@ -171,9 +172,12 @@ class SessionLogPurger:
         return purged
 
     def _delete(self, tenant: str, sessions: list[str]) -> None:
-        # Blobs, then rows, then blobs again: if a row delete fails nothing is orphaned (the next run retries), and the
-        # second pass removes a blob a straggler wrote in between. An ended session refuses new writes, so this
-        # only matters for the rare session that never ended.
+        # Entries first, then blobs, then the session rows. The session row is what the purge looks for, so if a step
+        # fails the next run finds the session again and finishes the job: nothing is orphaned, and no entry is
+        # left pointing at a deleted blob. An ended session refuses new writes; the entries are deleted again with
+        # the session row in case a straggler wrote to one that never ended.
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
         for session_id in sessions:
             self._blobs.delete_prefix(blob_prefix(tenant, session_id))
         with self._pool.connection() as conn, conn.transaction():

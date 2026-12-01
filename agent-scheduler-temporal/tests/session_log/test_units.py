@@ -36,13 +36,20 @@ def test_entry_needs_a_valid_step_and_attempt():
     "Authorization: Bearer abcdef1234567890", "key AKIAABCDEFGHIJKLMNOP end", "token ghp_abcdefghijklmnopqrstuvwx",
     "sk-abcdefghijklmnopqrstuvwxyz", "api_key=hunter22hunter", 'password: "swordfish123"',
     "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
-    "Authorization: Basic dXNlcjpwYXNzd29yZA==", 'password = "my secret pass"', "token: 'two words'",
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==", "bearer eyJhbGciOiJIUzI1NiJ9.abc123", 'password = "my secret pass"', "token: 'two words'",
 ])
 def test_scrub_removes_secrets(secret):
     cleaned = scrub_text(f"output: {secret}")
     assert REDACTED in cleaned
     for part in ("abcdef1234567890", "AKIAABCDEFGHIJKLMNOP", "hunter22hunter", "swordfish123", "MIIabc", "dXNlcjpwYXNzd29yZA", "secret pass", "two words"):
         assert part not in cleaned
+
+
+def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
+    prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
+    assert scrub_text(prose) == prose
+    assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": ""}) == {
+        "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": ""}
 
 
 def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():
