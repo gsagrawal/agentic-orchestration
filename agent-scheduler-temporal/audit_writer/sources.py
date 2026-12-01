@@ -85,7 +85,7 @@ class FileSource:
                 try:
                     batch.events.append(AuditEvent.from_json(text))
                     batch.positions.append(here)
-                except (ValueError, TypeError, KeyError) as e:  # bad JSON, a missing field, an invalid value
+                except (ValueError, TypeError, KeyError, RecursionError) as e:  # bad JSON, a missing field, an invalid value, absurd nesting
                     batch.dead_letters.append(DeadLetter(here, text[:10_000], f"{type(e).__name__}: {e}"))
         batch.next_position = f"{stat.st_ino}:{offset}" if offset != start else None
         return batch

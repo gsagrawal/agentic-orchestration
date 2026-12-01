@@ -83,15 +83,76 @@ def test_removing_a_stored_row_is_detected(audit_db, store):
     assert any("head" in p for p in store.verify_chain("acme"))
 
 
-def test_a_failure_part_way_stores_nothing_and_does_not_move_the_position(audit_db, store):
+def test_a_database_failure_part_way_stores_nothing_and_does_not_move_the_position(audit_db, store):
     store.write_batch(SRC, [event(0)], "10", [])
-    broken = event(1)
-    object.__setattr__(broken, "decision", "maybe")  # the database's check refuses it, after the first insert of this batch
-    with pytest.raises(psycopg.errors.CheckViolation):
-        store.write_batch(SRC, [event(2), broken], "99", [DeadLetter("5", "raw", "err")])
-    assert rows(audit_db[0]) == ["acme-s:0:executor.authorize"]  # event 2 was rolled back with it
+    real = store._store_events
+
+    def then_the_connection_drops(conn, good, careful):
+        real(conn, good, careful)  # the rows are written inside the transaction...
+        raise psycopg.OperationalError("connection lost")  # ...and then the database fails: everything must roll back
+
+    store._store_events = then_the_connection_drops
+    with pytest.raises(psycopg.OperationalError):
+        store.write_batch(SRC, [event(2), event(3)], "99", [DeadLetter("5", "raw", "err")])
+    assert rows(audit_db[0]) == ["acme-s:0:executor.authorize"]
     assert store.position(SRC) == "10" and rows(audit_db[0], "SELECT count(*) FROM audit_dead_letters") == [0]
+    store._store_events = real
+    assert store.write_batch(SRC, [event(2), event(3)], "99", [DeadLetter("5", "raw", "err")]) == 2  # the retry stores them
     assert store.verify_chain("acme") == []
+
+
+def test_an_event_the_database_refuses_is_set_aside_by_itself_and_the_rest_of_the_batch_is_stored(audit_db, store):
+    broken = event(1)
+    object.__setattr__(broken, "decision", "maybe")  # passes every check made beforehand; the table's own CHECK refuses it
+    assert store.write_batch(SRC, [event(0), broken, event(2)], "50", [], positions=["0", "10", "20"]) == 2
+    assert rows(audit_db[0]) == ["acme-s:0:executor.authorize", "acme-s:2:executor.authorize"]
+    (letter,) = rows(audit_db[0], "SELECT position || '|' || error FROM audit_dead_letters")
+    assert letter.startswith("10|") and "CheckViolation" in letter
+    assert store.position(SRC) == "50" and store.dead_lettered == 1 and store.verify_chain("acme") == []  # the chain skipped it cleanly
+
+
+@pytest.mark.parametrize("over", [{"args": {"x": float("nan")}}, {"agent_version": 3_000_000_000}, {"step": -1}, {"user": 5}])
+def test_values_postgres_would_refuse_are_set_aside_beforehand(audit_db, store, over):
+    bad = dataclasses.replace(event(1), **over)
+    assert store.write_batch(SRC, [event(0), bad, event(2)], "9", []) == 2 and store.dead_lettered == 1
+    assert store.verify_chain("acme") == []
+
+
+def test_a_time_at_the_edge_of_the_range_is_a_dead_letter_not_a_crash(audit_db, store):
+    assert store.write_batch(SRC, [event(0), event(1, ts="0001-01-01T00:00:00+05:00")], "9", []) == 1
+    assert "outside the range" in rows(audit_db[0], "SELECT error FROM audit_dead_letters")[0]
+
+
+def test_unreadable_bytes_in_a_dead_letter_do_not_stop_the_writer(audit_db, store):
+    store.write_batch(SRC, [], "9", [DeadLetter("1", "a\x00b\ud800", "NUL in \x00 there")])
+    assert rows(audit_db[0], "SELECT raw FROM audit_dead_letters") == ["a\ufffdb?"]
+
+
+def test_two_tenants_with_the_same_event_id_are_both_kept(audit_db, store):
+    a, b = event(0, tenant="acme"), event(0, tenant="globex")
+    object.__setattr__(b, "event_id", a.event_id)  # the same id, in another tenant
+    assert store.write_batch(SRC, [a, b], "9", []) == 2
+    assert store.verify_chain("acme") == [] and store.verify_chain("globex") == []
+
+
+def test_the_migration_cuts_partitions_at_utc_midnight_whatever_the_servers_time_zone(pg_admin_dsn, audit_roles):
+    from tests import pg
+    from tests.audit_writer.conftest import ALEMBIC_INI
+
+    with psycopg.connect(pg_admin_dsn, autocommit=True) as conn:
+        conn.execute("ALTER ROLE postgres SET timezone = 'Asia/Kolkata'")
+    try:
+        with pg.migrated_database(pg_admin_dsn, ALEMBIC_INI) as (name, owner):
+            created = ensure_partitions(owner, datetime.now(timezone.utc), 5)  # all of these days exist already: no overlap error
+            assert created == []
+            with psycopg.connect(owner) as conn:
+                conn.execute("SET timezone = 'UTC'")  # show the bounds in UTC whatever the server's own zone
+                (bound,) = conn.execute("SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c WHERE c.relname = %s",
+                                        (f"audit_events_{datetime.now(timezone.utc):%Y%m%d}",)).fetchone()
+            assert bound.startswith("FOR VALUES FROM ('") and "00:00:00+00'" in bound  # UTC midnight, not a local one
+    finally:
+        with psycopg.connect(pg_admin_dsn, autocommit=True) as conn:
+            conn.execute("ALTER ROLE postgres RESET timezone")
 
 
 def test_unreadable_records_and_unusable_times_are_kept_as_dead_letters(audit_db, store):
