@@ -92,6 +92,7 @@ Not done:
 - A real load test
 - Data cleanup
 - Very long conversations
+- Trimming the design document further
 
 My own time, from [time_tracking.md](time_tracking.md). It does not count the time the AI agent spent writing code.
 
