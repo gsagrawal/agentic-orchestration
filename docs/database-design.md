@@ -79,9 +79,9 @@ executor-controlled and short-lived, so it is not evidence.
 6. Cheap long-term retention (up to 7 years for regulated tenants).
 7. Credentials never stored (ids and credential names only).
 
-### 1.5 Retention tiers (proposal, pending compliance input)
+### 1.5 Retention (defaults, per-tenant configurable)
 
-Hot 90 days (searchable), warm 1 year, cold 7 years in WORM storage. Per-tenant tier setting from day one.
+Audit log defaults: hot 90 days (searchable, Postgres consumer), warm 1 year, cold 7 years in WORM storage (S3 consumer, future, AUDIT-3). Session log: 30 days after the session ends (decided in DB-3). Both are per-tenant settings from day one.
 Legal hold overrides deletion (AUDIT-2). Typical drivers: SOC 2 12 months, PCI DSS 12 months (3 hot),
 HIPAA 6 years, SOX/financial 7 years, FedRAMP about 1 year. Confirm with compliance before locking.
 
@@ -290,7 +290,7 @@ is accepted. It is also acceptable as the audit-writer's *buffer or index*, but 
 ## 5. Open questions
 
 1. Is the deployment AWS only, or must it stay portable? **Not blocking.** The current choices (Kafka, Postgres, an S3-compatible object store) run anywhere. Only SQS and DynamoDB are AWS-only, and both are currently not chosen. Revisit if either comes back.
-2. Which compliance framework applies first, and what is the retention per tenant tier?
+2. Retention: settled (section 1.5, DB-3). Only the compliance framework that might override the audit defaults is open. **Not blocking**; adjust the defaults if one applies.
 3. Does Temporal history replace the session log for resume?
 4. Real call rate and average entry sizes. Measure them in the POC before sizing, since section 1.2 is
    an upper bound.
