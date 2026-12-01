@@ -4,12 +4,17 @@ A proof of concept for an agent scheduler and runtime, written in Python on Temp
 sessions, runs each one as a long-lived Temporal workflow, and recovers when a worker dies.
 
 **The promise it is built to prove:** if a worker is killed in the middle of a tool call, the session
-carries on from another worker, the old worker can no longer change anything, and no tool effect
+carries on from another worker, the old worker can no longer change anything through the tool service, and no tool effect
 happens twice.
 
 ## Why this slice
+It covers the core of agent orchestration, and I wanted to test how far my design holds under real failure: a worker or pod dying mid-tool-call, a node being lost, and a session that waits days for a human. I had not built human-in-the-loop before, so it was also the part I knew least. The slice retires the risk that a session cannot survive a dead worker without repeating a tool effect: every call carries an idempotency key and Temporal's attempt number, stale attempts are rejected, and after a crash the model is told "outcome unknown" instead of a non-idempotent call being repeated. The demos and tests kill and freeze real worker processes and check that exactly one effect happens.
 
-_(to be added)_
+### What I learned
+Temporal is a good fit for agent orchestration. It gives durable state, retries, timers and human waits for free, but it doesn't make tool effects safe on its own. Fencing is harder than it looks and cannot cover a worker that freezes after the check, so an effect can land late. Heartbeats matter: Temporal only notices a dead worker in seconds if the activity heartbeats and I set a heartbeat timeout, otherwise it waits for the tool's whole timeout. So the platform helps, but correctness still depends on my own design: idempotency keys, fencing and heartbeats.
+
+### What I would build next
+the real sandbox for code tools, since the design's isolation claims (credentials never visible, no network except the proxy) rest on it. I also haven't solved how gRPC and raw TCP calls from sandboxed code get credentials. The proxy can inject into HTTP, but not into those. With more time I'd also run it with a real model, long conversations and many tool calls.
 
 ## Run it
 
