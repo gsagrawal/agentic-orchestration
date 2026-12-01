@@ -1,6 +1,6 @@
 # PoC details
 
-The short version is in the [README](../README.md). The design is in [DESIGN.MD](../DESIGN.MD), the
+The short version is in the [README](../README.md). The design is in [DESIGN.pdf](../DESIGN.pdf), the
 flows in [user-flow-diagram.md](user-flow-diagram.md), the choices in
 [design-choices.md](design-choices.md), and what each test proves in [test-coverage.md](test-coverage.md).
 This file holds the rest. Code paths are relative to `agent-scheduler-temporal/`.
@@ -47,7 +47,7 @@ The full API guide is in `session_manager/docs/api.md`. The running server also 
 
 ## Where this code differs from the design
 
-This is Option A in [DESIGN.MD](../DESIGN.MD) (Temporal, decision D2). On purpose:
+This is Option A in [DESIGN.pdf](../DESIGN.pdf) (Temporal, decision D2). On purpose:
 
 - A human's response or rejection is an **update** with a validator, not a signal, so the caller learns at
   once whether it was taken.

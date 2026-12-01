@@ -1,6 +1,6 @@
 # User flow diagrams
 
-The pictures for the design in [DESIGN.MD](../DESIGN.MD): who talks to whom when an agent is managed, a run starts, and a human answers a waiting session. The services, decisions and security model are in the design doc, not here.
+The pictures for the design in [DESIGN.pdf](../DESIGN.pdf): who talks to whom when an agent is managed, a run starts, and a human answers a waiting session. The services, decisions and security model are in the design doc, not here.
 
 ## Overview
 

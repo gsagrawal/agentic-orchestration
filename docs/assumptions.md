@@ -5,7 +5,7 @@ decisions to re-litigate. Given as
 framing, with two explicit resolutions argued below.
 
 Resolves open questions
-in [DESIGN.MD](../DESIGN.MD).
+in [DESIGN.pdf](../DESIGN.pdf).
 
 ## The core assumption: agents are opaque for durability and bookkeeping only
 
@@ -115,7 +115,7 @@ anywhere, unobserved).
 
 ## Consequences elsewhere
 
-- [DESIGN.MD](../DESIGN.MD): durability-ownership question resolved
+- [DESIGN.pdf](../DESIGN.pdf): durability-ownership question resolved
   (platform-owned); its decision log updated accordingly.
 - The [ERD](https://claude.ai/artifact/3hDY2yjae6a6yJB4SvdtjF#da588cf8-4f84.mgg5jg4tjhj.11079) (originally drafted as `AGENT_RUN`/`STEP`): `TOOL_DEFINITION.category` gains
   `agent` as a third value; multi-agent composition needs no bespoke `STEP`
@@ -127,7 +127,7 @@ anywhere, unobserved).
   routes through the LLM-call gateway, regardless of agent shape) and FR17
   (agent process is fully sandboxed, no egress outside the two choke
   points).
-- [DESIGN.MD](../DESIGN.MD): FR17 is now a decided
+- [DESIGN.pdf](../DESIGN.pdf): FR17 is now a decided
   requirement on *what* the sandbox must guarantee (no egress outside the
   two choke points); *which* sandbox technology delivers that is still open.
 - [other/observability-and-cost-monitoring.md](other/observability-and-cost-monitoring.md):
@@ -138,7 +138,7 @@ anywhere, unobserved).
   changed — native-steps-vs-framework-engine is now specifically a question
   about what happens *inside* the opaque-agent boundary, which the platform
   never needs to see.
-- [DESIGN.MD](../DESIGN.MD) (MC-5): this document states the
+- [DESIGN.pdf](../DESIGN.pdf) (MC-5): this document states the
   two-choke-point contract as a principle; agent-runtime.md is where it's
   made real in code (sandbox egress policy, LLM proxy, MCP tool gateway).
 

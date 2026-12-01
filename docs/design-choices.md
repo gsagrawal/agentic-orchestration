@@ -1,7 +1,7 @@
 # Design choices: agent-scheduler-temporal
 
 The choices made while building the proof of concept, and what was rejected instead. The services and why Temporal are in
-[DESIGN.MD](../DESIGN.MD), and the flows in [user-flow-diagram.md](user-flow-diagram.md). Gaps are listed in the project `README.md` under
+[DESIGN.pdf](../DESIGN.pdf), and the flows in [user-flow-diagram.md](user-flow-diagram.md). Gaps are listed in the project `README.md` under
 "What is not built". Numbers here are assumptions, not tuned values.
 
 ## Tool service (no duplicate effects, no zombie writes)

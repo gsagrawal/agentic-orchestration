@@ -104,5 +104,5 @@ My own time, from [time_tracking.md](time_tracking.md). It does not count the ti
 ## More
 
 - [docs/poc-details.md](docs/poc-details.md): the full gap list, measurements, and how this code differs from the design.
-- [DESIGN.MD](DESIGN.MD): the design.
+- [DESIGN.pdf](DESIGN.pdf): the design.
 - [AI_LOG.md](AI_LOG.md): how AI was used.
