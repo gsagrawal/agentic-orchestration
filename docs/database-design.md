@@ -93,7 +93,7 @@ HIPAA 6 years, SOX/financial 7 years, FedRAMP about 1 year. Confirm with complia
 |---|---|---|
 | DB-1 | Audit entries are streamed (Kafka or SQS) and separate consumer services persist them | **Decided** (direction); broker open, lean Kafka |
 | DB-2 | Audit store: two independent consumers of the same stream. **Postgres consumer built first**; S3 Parquet archive consumer is future work (tracked as AUDIT-3) | **Decided** (sequencing); ClickHouse is a later third consumer |
-| DB-3 | Session log: independent store, source of truth for conversation content; Temporal holds progress only | **Decided** (direction); retention and payload threshold open |
+| DB-3 | Session log: independent store, source of truth for conversation content; Temporal holds progress only | **Decided**; see "Decisions" under DB-3 |
 | DB-4 | Retention is per tenant, tiered, with legal hold | Proposed |
 | DB-5 | DynamoDB as primary store | Not chosen as primary; see section 4 |
 
@@ -204,6 +204,11 @@ history quadratically; Continue-As-New carries state as a size-limited input; la
 Temporal's database (the hardest store to scale, ~17k events/s at 10x); and keeping the only copy of the
 conversation there makes leaving Temporal costly (D2 lists "history grows too large" as a reason to leave).
 
+**Decisions (confirmed).**
+- **TLS is on** for all connections to the session log database and object store, including in the MVP.
+- **Large-payload threshold is configuration**, not code. Default 64 KB; bodies over it go to the object store with a pointer in the row.
+- **Retention is 30 days after a session ends** by default, configurable per tenant. Legal hold overrides.
+
 **Store.** Postgres (partitioned by time) for entry rows keyed by `(session_id, seq)`, plus the object store
 for large bodies (threshold open, for example 64 KB) with a pointer in the row. Options considered:
 
@@ -233,10 +238,10 @@ outputs), so it needs more than the audit log does.
 | Who can access | Only the agent-executor's service identity (own database role). No human access by default; a break-glass path whose every use is itself an audit event |
 | Tenant isolation | `tenant_id` on every row, enforced by Postgres row-level security with the tenant set per transaction, not only by a `WHERE` in code. The executor is shared multi-tenant code (LOOP-1), so the database is the second line of defence. Object store: per-tenant prefix and per-tenant access policy |
 | Encryption at rest | Database and object store encrypted. MVP: shared keys. Target: per-tenant keys (envelope encryption with a KMS), which also allow crypto-shredding on erasure or offboarding |
-| Encryption in transit | DESIGN.pdf leaves service-to-service hops unencrypted for the MVP. Recommend TLS to the session log database and object store even in the MVP, because of what it carries (decision for the owner) |
+| Encryption in transit | TLS to the session log database and object store, including in the MVP (decided), even though DESIGN.pdf leaves other service-to-service hops unencrypted for the MVP, because of what this store carries |
 | Credentials | Never stored: the model and sandbox hold placeholders only, and the proxy scrubs API responses. Sandbox command output can still print a secret (AUDIT-1, open), so add secret-pattern scrubbing before write as defence in depth |
 | Integrity | Application role has INSERT and SELECT only; deletion only by the retention job. The log is not tamper-evident (the audit log is). Unique `(session_id, seq)` rejects duplicates; also check the writer's attempt number so a frozen, stale worker that wakes cannot append (same fencing as tool calls) |
-| Retention and erasure | Short retention after a session ends (about 30 days, assumption). Per-tenant retention setting; delete by session or tenant; backups follow the same retention; per-tenant keys give crypto-shredding. Legal hold overrides |
+| Retention and erasure | 30 days after a session ends by default (decided), configurable per tenant; delete by session or tenant; backups follow the same retention; per-tenant keys give crypto-shredding. Legal hold overrides |
 | Trace and metrics | Ids only; never copy log content into traces or logs (DESIGN.pdf) |
 | Cross-tenant bugs | Residual risk: a bug in shared loop code could request another tenant's session. The tenant is taken from the workflow's session, not from the request, and RLS refuses a mismatch |
 
