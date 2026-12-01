@@ -76,19 +76,24 @@ To start the servers yourself, use `make servers-start` (pid and logs are in `.r
 
 ## Where I stopped and time spent
 
-Not done: logging, tracing and monitoring; a real code tool; a review of the tests; a code review of the
-executor and shared folders; a real Temporal cluster and deployment (several manager pods, Docker, a real
-database, migrations); a real load test; data cleanup; very long conversations.
+Not done:
+
+- Logging, tracing and monitoring
+- A real code tool
+- A review of the tests
+- A code review of the executor and shared folders
+- A real Temporal cluster and deployment (several manager pods, Docker, a real database, migrations)
+- A real load test
+- Data cleanup
+- Very long conversations
 
 My own time, from [time_tracking.md](time_tracking.md). It does not count the time the AI agent spent writing code.
 
-| Activity | Time |
-|----------|------|
-| Requirements discussion | 1 hr 20 min |
-| Architecture and design discussion / proposal | 3 hr |
-| Code, review and fixes | 2 hr 15 min |
-| Documentation, demo prep and cleanup | 1 hr |
-| **Total** | **about 7 hr 35 min** |
+- Requirements discussion: 1 hr 20 min
+- Architecture and design discussion / proposal: 3 hr
+- Code, review and fixes: 2 hr 15 min
+- Documentation, demo prep and cleanup: 1 hr
+- **Total: about 7 hr 35 min**
 
 ## More
 
