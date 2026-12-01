@@ -20,6 +20,7 @@ High-level, one row per working session — not per topic or per message.
 | 2026-11-30 | — | — | 30 min | Updated and reviewed/edited the ERD, with changes made for Temporal as the first choice |
 | 2026-11-30 | — | — | 15 min | First code review of agent-scheduler using Temporal |
 | 2026-11-30 | — | — | 30 min | Demo preparation |
+| 2026-12-01 | — | — | 30 min | Submission prep: wrote the AI usage log ([docs/ai_usage.md](docs/ai_usage.md)) from the detailed log, reviewed the ERD again for missing pieces, cases for demo |
 
 ## How to use this
 

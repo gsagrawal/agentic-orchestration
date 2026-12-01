@@ -1,0 +1,61 @@
+# AI Usage Log
+
+## Tools and models used
+
+| Tool | Model | Used for |
+|---|---|---|
+| Claude Code | Opus | Devil's advocate on the design and code, brainstorming |
+| Claude Code | Sonnet 5.5 | Writing code, writing documents |
+
+## Log
+
+| # | What you asked AI to do | What it produced | What you did with it |
+|---|---|---|---|
+| 1 | Discuss requirements, starting from the problem statement. | Several suggestions. It highlighted the critical requirements around scale and security. | Used them as the base for the design proposal. |
+| 2 | Discuss the language choice (Go vs. Python) and which language suits which service. | A brainstorm of the trade-offs per service. | Used Python for the current scheduler implementation, but my own choice would be Go: better performance and a very small memory footprint. |
+| 3 | Propose a high-level design. | A very complex design, full of jargon and many services. | Overrode it completely. After an hour of debate I wrote my own set of services and models and asked the AI to write the design from them. |
+| 4 | Discuss the design in detail. | Many suggestions that improved several sections, such as a separate sandbox manager service. | Accepted the ones that helped and kept discussing the rest. |
+| 5 | Write the design document. | First draft: .md files with a poor structure. | Gave feedback several times. In the end it created an artifact file. |
+| 6 | Play devil's advocate on the design. | Pointed out errors and gaps in the design. | Fixed them, again with AI help. |
+| 7 | Propose how to stop secrets reaching the agent, especially in tool calls. | A network proxy that holds the real credentials. It flagged problem cases (gRPC, raw TCP, HTTPS) and how complex this is. | Accepted the proxy. Recorded gRPC and TCP as known limitations. I had only thought about connectors, not network calls from code. |
+| 8 | Decide where the agent loop runs. | It pushed for running the whole loop in the sandbox, in case tenants bring their own loop code. | Rejected. We write the loop, so the platform runs it. Only the code tool runs in a sandbox, so no sandbox sits idle while an agent waits. |
+| 9 | Decide how to build agent-session-manager: Temporal or a state table. | It strongly favoured a custom solution on a state table, with epochs. | Chose Temporal for faster delivery, fewer bugs and less maintenance. |
+| 10 | Brainstorm which slice of the system to build first, and which would be faster. | It leaned towards sandbox execution: the scheduler would take longer, while execution could be done in 2-3 hours. | Picked the scheduler anyway, because I found that problem more exciting. |
+| 11 | Build the scheduler and runtime on Temporal with tests, review the PR and fix issues until satisfied, then refactor into a proper structure. | The code, bug fixes it found itself, and many tests covering all scenarios. | Accepted, with a note that the design still needs improving. |
+| 12 | Improve the code design and write more demo cases (I gave explicit asks for each). | It made the design changes and generated the demo cases. | Accepted. |
+
+## Three places I overrode or corrected AI output
+
+1. **Temporal vs. a custom state table for agent-session-manager**
+   **What AI said:** It strongly favoured a custom solution built on a state table, with epochs to fence out old executors.
+   **What I did instead:** I chose Temporal and built the solution on it.
+   **Why:** Temporal gives a faster start, fewer bugs and less maintenance than a custom state-table solution. It was the right trade for the initial build.
+
+2. **High-level design**
+   **What AI said:** Its first design proposal was very complex, full of technical jargon and many services.
+   **What I did instead:** I spent an hour debating it, then overrode it completely. I wrote my own set of services and models and asked the AI to write the design from those.
+   **Why:** The proposal was too complex to build or explain. A simple design I understood was more useful. 
+
+3. **Where the agent loop runs**
+   **What AI said:** For a long time it pushed to run the whole agent loop inside the sandbox, because tenants might bring their own loop code someday.
+   **What I did instead:** I pushed back. We write the loop, so running it is the platform's job. Only the code tool runs in the sandbox, created when needed.
+   **Why:** This also settled the question of a sandbox per tool call versus one for the whole agent. No sandbox sits idle while an agent waits. It was an important call.
+
+## One place AI was clearly better than I would have been alone
+
+**Example: building the scheduler and runtime**
+
+- **What it did:** I asked it to build the scheduler and runtime on Temporal with tests, then to review the PR and fix issues, repeating until satisfied. I also followed its suggestion to refactor the code into a proper structure. It generated the code, fixed several bugs on its own, and added many test cases covering all the scenarios.
+- **What I did with it:** Accepted, with a note that the design still needs improving.
+- **Why it beat me:** Writing this much code and this many tests myself would have taken far longer, and I would definitely have missed several integration test cases. (ai_log.md rows 67–69)
+
+**Another example: keeping secrets away from the agent (network proxy)**
+
+- **What it did:** I asked for a proposal on how to stop secrets reaching the agent, especially in tool calls. It proposed a network proxy that holds the real credentials. It also pointed out the problem cases: gRPC and raw TCP can't have a credential injected, and HTTPS needs extra handling. It made clear how complex the whole thing is.
+- **What I did with it:** I discussed it at length, recorded gRPC and TCP as known limitations, and accepted the proxy proposal.
+- **Why it beat me:** I thought this would be easy. I was only thinking of connectors, like adding a Slack or email connector. I hadn't considered that code running in the sandbox can make its own network calls that need secrets too. I didn't know the complexity or the cases behind it. (ai_log.md rows 53–56, 60–62)
+
+## One thing I deliberately did without AI
+
+- **What:** The design and the entity models. I first tried to vibe-code them with AI and it failed badly. I wrote my own design and architecture, then asked the AI to review it.
+- **Why:** I wanted the design to be mine. I learnt from the failed attempt that the AI can review a design well but should not be the one to come up with it.
