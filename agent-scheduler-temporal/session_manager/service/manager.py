@@ -46,6 +46,7 @@ class SessionManager:
         # for the same tenant cannot both see room for the last slot. Across processes (or on an engine
         # whose count lags) a few extra sessions can still slip in; that is a limit of counting in the
         # engine instead of in a store with a transaction, and it is written down in the README.
+        #TODO: with multiple processes, the lock should be in a store (Redis, etc.) so that it is cross-process. For now, the lock is only in-process, so if there are multiple processes, they can exceed the quota
         self._tenant_locks: dict[str, asyncio.Lock] = {}
 
     async def start(self, tenant: str, user: str, agent_id: str, version: int, message: str) -> str:
