@@ -302,5 +302,38 @@
         }
       ]
     }
+  },
+  "looper": {
+    "1": {
+      "tools": [
+        "run_code",
+        "lookup"
+      ],
+      "grants": [
+        "code",
+        "read"
+      ],
+      "step_cap": 20,
+      "script": [
+        {
+          "do": "tool",
+          "tool": "run_code",
+          "args": {
+            "cmd": "while True: pass",
+            "hang": true
+          }
+        },
+        {
+          "do": "tool",
+          "tool": "lookup",
+          "args": {
+            "q": "weather"
+          }
+        },
+        {
+          "do": "finish"
+        }
+      ]
+    }
   }
 }

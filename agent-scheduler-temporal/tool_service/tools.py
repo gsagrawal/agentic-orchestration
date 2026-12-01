@@ -18,7 +18,7 @@ class FakeTools:
     """FAKED tools. `delay_s` is slept *before* the effect so a test can land a
     kill mid-call; it is slept in the tool service, never in workflow code.
 
-    Failures on purpose: args {"fail": "args"} or {"fail": "tool"} raise ToolFailure (a tool error);
+    Failures on purpose: args {"hang": true} never returns; args {"fail": "args"} or {"fail": "tool"} raise ToolFailure (a tool error);
     `infra_failures=n` makes the first n runs of every key raise ConnectionError (infrastructure)."""
 
     def __init__(self, delay_s: float = 0.0, infra_failures: int = 0):
@@ -28,6 +28,9 @@ class FakeTools:
 
     def run(self, ledger, spec: ToolSpec, key: str, attempt: int, args: dict) -> dict:
         time.sleep(self.delay_s)
+        if args.get("hang"):  # the code never ends (demo): only the call's timeout stops waiting for it
+            while True:
+                time.sleep(0.2)
         if args.get("fail") == "args":
             raise ToolFailure(f"invalid arguments for {spec.name}: {args}")
         if args.get("fail") == "tool":

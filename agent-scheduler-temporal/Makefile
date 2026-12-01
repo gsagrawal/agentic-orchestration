@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-hitl bench docs \
+.PHONY: test test-integration demo demo-hitl demo-kill demo-zombie demo-hang demo-waiting bench docs \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -71,6 +71,20 @@ demo-hitl:
 	@$(MAKE) --no-print-directory servers-start
 	@sleep 2
 	@$(PY) -m scripts.demo --hitl; rc=$$?; echo "servers left running; stop them with: make servers-stop"; exit $$rc
+
+# Live failure demos. Each needs only Temporal and starts its own workers (see scripts/live_demo.py).
+# Kill a worker mid tool call; the other worker takes the session over.
+demo-kill: temporal-start
+	@$(PY) -m scripts.live_demo kill
+# Freeze a worker (kill -STOP) mid tool call, let another finish, wake it: its late write is rejected.
+demo-zombie: temporal-start
+	@$(PY) -m scripts.live_demo zombie
+# Code that never ends: the tool call hits its timeout, the model is told, the session carries on.
+demo-hang: temporal-start
+	@$(PY) -m scripts.live_demo hang
+# 500 sessions waiting for a human cost nothing; answer one.
+demo-waiting: temporal-start
+	@$(PY) -m scripts.live_demo waiting
 
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
