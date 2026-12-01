@@ -116,3 +116,13 @@ def test_each_event_remembers_where_it_was_read_from(path):
         pub.publish(event(n))
     batch = FileSource(path).read(None, 10)
     assert [int(p) for p in batch.positions] == [0, len(event(0).to_json()) + 1, 2 * (len(event(0).to_json()) + 1)]
+
+
+def test_absurdly_nested_json_is_a_dead_letter_not_a_crash(path):
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(b"[" * 100_000 + b"\n")
+    pub.publish(event(1))
+    batch = FileSource(path).read(None, 10)
+    assert [e.step for e in batch.events] == [0, 1] and len(batch.dead_letters) == 1

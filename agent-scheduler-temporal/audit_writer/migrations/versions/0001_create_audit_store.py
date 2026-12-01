@@ -18,7 +18,7 @@ STATEMENTS = [
          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'audit_reader') THEN CREATE ROLE audit_reader NOLOGIN; END IF;
        END $$""",
     # Partitioned by day on the event time, which the executor takes from the workflow clock: a retried event is identical, so
-    # (ts, event_id) is a real unique key. "body" is the event's canonical JSON, the exact text the chain hash covers; the other
+    # (ts, tenant_id, event_id) is a real unique key. "body" is the event's canonical JSON, the exact text the chain hash covers; the other
     # columns are for queries (and verify_chain checks they still agree with it).
     """CREATE TABLE audit_events (
          ts            timestamptz NOT NULL,
@@ -39,7 +39,7 @@ STATEMENTS = [
          prev_hash     bytea       NOT NULL,
          hash          bytea       NOT NULL,
          ingested_at   timestamptz NOT NULL DEFAULT now(),
-         PRIMARY KEY (ts, event_id)
+         PRIMARY KEY (ts, tenant_id, event_id)
        ) PARTITION BY RANGE (ts)""",
     # Events of a day with no partition land here instead of failing (see ensure_partitions).
     "CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT",
@@ -48,7 +48,7 @@ STATEMENTS = [
     """DO $$ DECLARE d date; BEGIN
          FOR d IN SELECT generate_series((now() AT TIME ZONE 'UTC')::date - 1, (now() AT TIME ZONE 'UTC')::date + 30, interval '1 day')::date LOOP
            EXECUTE format('CREATE TABLE audit_events_%s PARTITION OF audit_events FOR VALUES FROM (%L) TO (%L)',
-                          to_char(d, 'YYYYMMDD'), d::timestamptz, (d + 1)::timestamptz);
+                          to_char(d, 'YYYYMMDD'), (d::timestamp AT TIME ZONE 'UTC'), ((d + 1)::timestamp AT TIME ZONE 'UTC'));
          END LOOP;
        END $$""",
     "CREATE INDEX audit_events_by_agent ON audit_events (tenant_id, agent_id, ts)",
@@ -73,7 +73,8 @@ STATEMENTS = [
     "GRANT USAGE ON SEQUENCE audit_dead_letters_id_seq TO audit_writer",
     "GRANT SELECT ON audit_events TO audit_reader",
     "ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY",
-    "ALTER TABLE audit_events FORCE ROW LEVEL SECURITY",
+    # No FORCE: the table's owner (the migration and partition-maintenance role) is not subject to the policies, as it could drop the table
+    # anyway, and the default-partition repair must be able to move rows. The writer and reader roles are.
     "CREATE POLICY writer_insert ON audit_events FOR INSERT TO audit_writer WITH CHECK (true)",
     "CREATE POLICY writer_read ON audit_events FOR SELECT TO audit_writer USING (true)",
     "CREATE POLICY reader_own_tenant ON audit_events FOR SELECT TO audit_reader USING (tenant_id = current_setting('app.tenant_id', true))",

@@ -4,6 +4,7 @@ One transaction per batch: the events, the tenants' chain heads, the source posi
 together or not at all. A duplicate event (the stream delivers at least once) is recognised by its id and skipped; it
 is never chained, so a replayed batch changes nothing."""
 import json
+import re
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
@@ -41,11 +42,40 @@ def _bad_text(value) -> str | None:
     return None
 
 
-def unstorable(event: AuditEvent) -> str | None:
-    """Why Postgres could never store this event, or None. Text and jsonb columns refuse a NUL character and a lone surrogate: either
-    would make the batch fail on every retry and stop the writer for good, so such an event is set aside as a dead letter instead."""
-    problem = _bad_text(asdict(event))
-    return f"ValueError: {problem}" if problem else None
+INT4_MAX = 2**31 - 1
+
+
+# What to look for in an event's JSON before bothering to walk it: the escapes for a NUL and for a surrogate, and NaN or Infinity. Almost
+# no event matches, so the exact (slower) check below runs on almost none.
+_SUSPECT = re.compile(r"\\u0000|\\u[dD][89a-fA-F][0-9a-fA-F]{2}|NaN|Infinity")
+
+
+def unstorable(event: AuditEvent, body: str) -> str | None:
+    """Why Postgres could never store this event (`body` is its JSON), or None. Text and jsonb columns refuse a NUL character and a lone
+    surrogate, jsonb refuses NaN and Infinity, and the integer columns have a range: any of these would make the batch fail on every
+    retry and stop the writer for good, so such an event is set aside as a dead letter instead."""
+    if _SUSPECT.search(body):
+        problem = _bad_text(asdict(event))
+        if problem:
+            return f"ValueError: {problem}"
+        try:
+            json.dumps(event.args, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as e:
+            return f"ValueError: the arguments cannot be stored as JSON ({e})"
+    for name in ("agent_version", "step"):
+        value = getattr(event, name)
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= INT4_MAX:
+            return f"ValueError: {name} {value!r} is not an integer between 0 and {INT4_MAX}"
+    for name in ("user", "agent_id", "tool", "reason", "log_point", "ts"):
+        if not isinstance(getattr(event, name), str):
+            return f"ValueError: {name} is not text"
+    return None
+
+
+def pg_text(value) -> str:
+    """Text Postgres will keep: a NUL character becomes U+FFFD and a lone surrogate "?" (used for the dead letters, which hold whatever
+    could not be read, so they hold whatever bytes it had)."""
+    return str(value).replace("\x00", "\ufffd").encode("utf-8", "replace").decode("utf-8")
 
 
 def parse_ts(ts: str) -> datetime:
@@ -53,7 +83,10 @@ def parse_ts(ts: str) -> datetime:
     parsed = datetime.fromisoformat(ts)
     if parsed.tzinfo is None:
         raise ValueError(f"time {ts!r} has no time zone")
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:  # a time at the edge of the range that does not exist in UTC
+        raise ValueError(f"time {ts!r} is outside the range that can be stored") from None
 
 
 class PostgresAuditStore:
@@ -72,58 +105,83 @@ class PostgresAuditStore:
     def write_batch(self, source_id: str, events: list[AuditEvent], next_position: str | None,
                     dead_letters: list[DeadLetter], positions: list[str] | None = None) -> int:
         """Stores a batch and moves the source position, atomically. Returns how many events were new. `positions` says where each
-        event was read from; an event the database could never take (see unstorable) is kept as a dead letter at that place instead
-        of failing the batch for ever."""
-        good: list[tuple[AuditEvent, datetime]] = []
+        event was read from. An event the database cannot take is kept as a dead letter at that place instead of failing the batch for
+        ever: the ones that can be recognised beforehand (see unstorable) are set aside first, and if Postgres still refuses something
+        (a data error or a constraint) the batch is redone one event at a time under savepoints so only the offender is set aside. A
+        failure that is the database's own (it is down, a timeout) is raised, and the whole batch is retried by the caller."""
+        good: list[tuple[AuditEvent, datetime, str, str]] = []
+        set_aside: list[DeadLetter] = []
         for i, event in enumerate(events):
-            problem = unstorable(event)
+            where = positions[i] if positions and i < len(positions) else str(next_position)
+            try:
+                body = event.to_json()
+            except (ValueError, TypeError, RecursionError) as e:  # arguments that are not even JSON
+                set_aside.append(DeadLetter(where, repr(event)[:10_000], f"{type(e).__name__}: {e}"))
+                continue
+            problem = unstorable(event, body)
             if problem is None:
                 try:
-                    good.append((event, parse_ts(event.ts)))
+                    good.append((event, parse_ts(event.ts), where, body))
                     continue
                 except ValueError as e:
                     problem = f"ValueError: {e}"
-            where = positions[i] if positions and i < len(positions) else str(next_position)
-            dead_letters = [*dead_letters, DeadLetter(where, event.to_json()[:10_000], problem)]
-            self.dead_lettered += 1
-        new = 0
+            set_aside.append(DeadLetter(where, body[:10_000], problem))
+        try:
+            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=False)
+        except (psycopg.errors.DataError, psycopg.errors.IntegrityError):
+            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=True)
+        self.dead_lettered += len(set_aside) + rejected  # counted once the batch has committed, not on every retry
+        return new
+
+    def _write(self, source_id, good, next_position, dead_letters, careful: bool) -> tuple[int, int]:
+        """One transaction. Returns (new events, events set aside by the savepoints in careful mode)."""
+        new, rejected = 0, []
         with self._pool.connection() as conn, conn.transaction():
             if good:
-                new = self._store_events(conn, good)
-            for dl in dead_letters:
+                new, rejected = self._store_events(conn, good, careful)
+            for dl in [*dead_letters, *rejected]:
                 conn.execute("INSERT INTO audit_dead_letters (source_id, position, raw, error) VALUES (%s, %s, %s, %s)",
-                             (source_id, dl.position, dl.raw, dl.error))
+                             (source_id, pg_text(dl.position), pg_text(dl.raw), pg_text(dl.error)))
             if next_position is not None:
                 conn.execute(
                     "INSERT INTO audit_offsets (source_id, position) VALUES (%s, %s)"
                     " ON CONFLICT (source_id) DO UPDATE SET position = EXCLUDED.position, updated_at = now()",
                     (source_id, next_position))
-        return new
+        return new, len(rejected)
 
-    def _store_events(self, conn, good: list[tuple[AuditEvent, datetime]]) -> int:
-        tenants = sorted({e.tenant for e, _ in good})
+    def _store_events(self, conn, good, careful: bool) -> tuple[int, list[DeadLetter]]:
+        tenants = sorted({e.tenant for e, _, _, _ in good})
         for tenant in tenants:  # make sure each tenant has a chain head, then lock them in a fixed order (no deadlocks)
             conn.execute("INSERT INTO audit_chain_heads (tenant_id, seq, hash) VALUES (%s, 0, %s) ON CONFLICT DO NOTHING",
                          (tenant, GENESIS))
         heads = {t: (seq, bytes(h)) for t, seq, h in conn.execute(
             "SELECT tenant_id, seq, hash FROM audit_chain_heads WHERE tenant_id = ANY(%s) ORDER BY tenant_id FOR UPDATE", (tenants,))}
-        known = {r[0] for r in conn.execute("SELECT event_id FROM audit_events WHERE event_id = ANY(%s)", ([e.event_id for e, _ in good],))}
-        new = 0
-        for event, ts in good:
-            if event.event_id in known:
+        # A duplicate is the same event id in the same tenant: two tenants may well have a session of the same name.
+        known = {(t, i) for t, i in conn.execute("SELECT tenant_id, event_id FROM audit_events WHERE event_id = ANY(%s)",
+                                                 ([e.event_id for e, _, _, _ in good],))}
+        new, rejected = 0, []
+        for event, ts, where, body in good:
+            if (event.tenant, event.event_id) in known:
                 continue  # a duplicate (earlier batch, or earlier in this one): never chained twice
-            known.add(event.event_id)
             seq, prev = heads[event.tenant]
-            body = event.to_json()
             digest = link(prev, body)
-            conn.execute(INSERT_EVENT, (
-                ts, event.event_id, event.tenant, event.user, event.agent_id, event.agent_version, event.session_id, event.step,
-                event.log_point, event.tool, event.decision, event.reason, json.dumps(event.args), body, seq + 1, prev, digest))
+            row = (ts, event.event_id, event.tenant, event.user, event.agent_id, event.agent_version, event.session_id, event.step,
+                   event.log_point, event.tool, event.decision, event.reason, json.dumps(event.args, allow_nan=False), body, seq + 1, prev, digest)
+            if careful:
+                try:
+                    with conn.transaction():  # a savepoint: a refused row is undone and the rest of the batch carries on
+                        conn.execute(INSERT_EVENT, row)
+                except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as e:
+                    rejected.append(DeadLetter(where, body[:10_000], f"{type(e).__name__}: {e}"))
+                    continue
+            else:
+                conn.execute(INSERT_EVENT, row)
+            known.add((event.tenant, event.event_id))
             heads[event.tenant] = (seq + 1, digest)
             new += 1
         for tenant, (seq, digest) in heads.items():
             conn.execute("UPDATE audit_chain_heads SET seq = %s, hash = %s WHERE tenant_id = %s", (seq, digest, tenant))
-        return new
+        return new, rejected
 
     def verify_chain(self, tenant: str, check_head: bool = True) -> list[str]:
         """Re-computes a tenant's chain from the stored rows. Returns what is wrong (empty means intact): a gap or reorder in
