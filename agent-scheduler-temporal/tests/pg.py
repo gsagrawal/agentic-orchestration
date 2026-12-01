@@ -1,0 +1,88 @@
+"""Helpers for tests that need a real Postgres: a throwaway server, the roles a Docker init script creates, and the
+migrations of one service. Used by the session log and audit writer tests.
+
+TEST_POSTGRES_ADMIN_DSN (a superuser connection string, for example the Docker one from `make db-start`) is used if set.
+Otherwise a temporary cluster is started from the Postgres binaries on the machine and removed afterwards."""
+import glob
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _as_postgres(cmd: list[str]) -> list[str]:
+    return ["su", "postgres", "-s", "/bin/bash", "-c", " ".join(cmd)] if os.geteuid() == 0 else cmd  # postgres refuses root
+
+
+@contextmanager
+def server():
+    """Yields a superuser DSN, or skips the test if there is no Postgres to be had."""
+    if os.environ.get("TEST_POSTGRES_ADMIN_DSN"):
+        yield os.environ["TEST_POSTGRES_ADMIN_DSN"]
+        return
+    bins = sorted(glob.glob("/usr/lib/postgresql/*/bin"))
+    if not bins:
+        pytest.skip("no Postgres available (set TEST_POSTGRES_ADMIN_DSN or install it)")
+    bin_dir, port = bins[-1], _free_port()
+    work = Path(tempfile.mkdtemp(prefix="pgtest-"))
+    work.chmod(0o755)
+    if os.geteuid() == 0:
+        shutil.chown(work, "postgres", "postgres")
+    data = work / "data"
+    run = lambda cmd: subprocess.run(_as_postgres(cmd), check=True, capture_output=True, text=True)
+    run([f"{bin_dir}/initdb", "-D", str(data), "-A", "trust", "-U", "postgres"])
+    run([f"{bin_dir}/pg_ctl", "-D", str(data), "-w", "-l", str(work / "log"),
+         "-o", f"'-p {port} -k {work} -c listen_addresses=127.0.0.1'", "start"])
+    try:
+        yield f"postgresql://postgres@127.0.0.1:{port}/postgres"
+    finally:
+        subprocess.run(_as_postgres([f"{bin_dir}/pg_ctl", "-D", str(data), "-m", "immediate", "stop"]), capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_script(admin_dsn: str, path: Path) -> None:
+    """Runs a plain SQL script (what a Docker init script does): comment lines are dropped, statements split on ';'."""
+    script = "\n".join(l for l in path.read_text().splitlines() if not l.startswith("--"))
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        for statement in script.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+
+
+def with_user(dsn: str, user: str, dbname: str) -> str:
+    base = dsn.split("@", 1)[1].split("/", 1)[0]
+    return f"postgresql://{user}@{base}/{dbname}"
+
+
+@contextmanager
+def migrated_database(admin_dsn: str, alembic_ini: Path):
+    """A fresh database with a service's migrations applied. Yields (database name, owner dsn)."""
+    name = f"t_{uuid.uuid4().hex[:10]}"
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{name}"')
+    owner = with_user(admin_dsn, "postgres", name)
+    cfg = Config(str(alembic_ini))
+    cfg.set_main_option("sqlalchemy.url", owner)
+    command.upgrade(cfg, "head")
+    try:
+        yield name, owner
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE "{name}" WITH (FORCE)')

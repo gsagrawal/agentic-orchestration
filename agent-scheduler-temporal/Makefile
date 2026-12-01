@@ -1,4 +1,4 @@
-.PHONY: db-start db-stop db-migrate purge-session-log test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
+.PHONY: db-start db-stop db-migrate purge-session-log audit-db-migrate audit-partitions audit-writer-start audit-writer-stop test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -117,10 +117,11 @@ bench:
 	$(PY) -m scripts.bench
 
 # ---- databases (Docker) ------------------------------------------------------------------------------
-# Postgres for the session log on localhost:5433. Run `make db-migrate` once after the first start.
+# Postgres for the session log on localhost:5433 and for the audit store on localhost:5434. Run `make db-migrate` and
+# `make audit-db-migrate` once after the first start.
 SESSION_LOG_OWNER_DSN := postgresql://postgres:dev@localhost:5433/session_log
 db-start:
-	docker compose up -d --wait session-log-db
+	docker compose up -d --wait session-log-db audit-db
 db-stop:
 	docker compose down
 # To run the executor with the session log on, export SESSION_LOG_DSN and SESSION_LOG_KEY first (see README).
@@ -129,3 +130,17 @@ db-migrate:
 # Deletes sessions past their retention. Needs SESSION_LOG_RETENTION_DSN (the retention role) in the environment.
 purge-session-log:
 	$(PY) -m session_log.purge
+
+# The audit writer (a separate service): reads the executor's audit file and stores the events in the audit database.
+AUDIT_OWNER_DSN := postgresql://postgres:dev@localhost:5434/audit
+AUDIT_WRITER_DEFAULT_DSN := postgresql://audit_writer:dev-writer-password@localhost:5434/audit
+audit-db-migrate:
+	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m alembic -c audit_writer/alembic.ini upgrade head
+# Creates the next 14 days' partitions of the audit table; run it daily, as the schema owner.
+audit-partitions:
+	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m audit_writer.partitions
+# Reads AUDIT_FAKE_FILE (default .run/audit.jsonl); give the executor the same file. AUDIT_WRITER_DSN overrides the database.
+audit-writer-start:
+	$(call start,audit-writer,env AUDIT_FAKE_FILE=$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl) AUDIT_WRITER_DSN=$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN)) $(PY) -m audit_writer.main)
+audit-writer-stop:
+	$(call stop,audit-writer)

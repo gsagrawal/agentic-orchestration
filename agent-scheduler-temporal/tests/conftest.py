@@ -31,3 +31,12 @@ def workers(dev_env, tmp_path):
     w = WorkerProcesses(dev_env.client.service_client.config.target_host, tmp_path)
     yield w
     w.cleanup()
+
+
+@pytest.fixture(scope="session")
+def pg_admin_dsn():
+    """A superuser connection string for a throwaway Postgres (see tests/pg.py)."""
+    from tests import pg
+
+    with pg.server() as dsn:
+        yield dsn

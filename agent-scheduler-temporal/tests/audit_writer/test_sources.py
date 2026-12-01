@@ -1,0 +1,74 @@
+"""Reading the audit file: positions, partial lines, unreadable records."""
+import pytest
+
+from audit.models import make_event
+from audit_writer.sources import FileSource, SourceError
+from fakes.audit_publisher import FileAuditPublisher
+
+
+def event(n, tenant="acme", **over):
+    fields = dict(event_id=f"s1:{n}:executor.authorize", ts=f"2026-01-01T00:00:{n:02d}+00:00", tenant=tenant, user="u1",
+                  agent_id="researcher", agent_version=1, session_id="s1", step=n, log_point="executor.authorize",
+                  tool="lookup", decision="allowed", args={"q": "x"})
+    fields.update(over)
+    return make_event(**fields)
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "audit.jsonl")
+
+
+def test_a_missing_file_is_just_empty(path):
+    assert len(FileSource(path).read(None, 10)) == 0
+
+
+def test_it_reads_in_batches_and_continues_from_the_position(path):
+    pub = FileAuditPublisher(path)
+    for n in range(5):
+        pub.publish(event(n))
+    src = FileSource(path)
+    first = src.read(None, 2)
+    assert [e.step for e in first.events] == [0, 1] and first.next_position is not None
+    second = src.read(first.next_position, 10)
+    assert [e.step for e in second.events] == [2, 3, 4]
+    assert len(src.read(second.next_position, 10)) == 0 and src.read(second.next_position, 10).next_position is None
+    pub.publish(event(5))  # new data after catching up
+    assert [e.step for e in src.read(second.next_position, 10).events] == [5]
+
+
+def test_a_line_still_being_written_is_left_for_later(path):
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(event(1).to_json().encode()[:20])  # no newline yet
+    src = FileSource(path)
+    batch = src.read(None, 10)
+    assert [e.step for e in batch.events] == [0]
+    with open(path, "ab") as f:
+        f.write(event(1).to_json().encode()[20:] + b"\n")
+    assert [e.step for e in src.read(batch.next_position, 10).events] == [1]
+
+
+def test_an_unreadable_record_becomes_a_dead_letter_and_does_not_stop_the_rest(path):
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(b"this is not json\n")
+        f.write(b'{"event_id": "x"}\n')  # JSON, but not an event
+        f.write(b"\n")  # a blank line is skipped, not a dead letter
+    pub.publish(event(2))
+    batch = FileSource(path).read(None, 10)
+    assert [e.step for e in batch.events] == [0, 2]
+    assert [d.raw for d in batch.dead_letters] == ["this is not json", '{"event_id": "x"}']
+    assert all(d.error and d.position.isdigit() for d in batch.dead_letters)
+
+
+def test_a_file_that_shrank_is_an_error_not_a_silent_restart(path):
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    src = FileSource(path)
+    position = src.read(None, 10).next_position
+    open(path, "wb").close()  # truncated
+    with pytest.raises(SourceError):
+        src.read(position, 10)

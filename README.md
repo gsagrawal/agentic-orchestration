@@ -70,8 +70,21 @@ The stream is behind the `AuditPublisher` interface (`audit/publisher.py`). The 
 appends one JSON line per event to a file; turn it on with `AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start`.
 Without it the executor runs unaudited and says so in its log; with `AUDIT_REQUIRED=1` (the setting for a real deployment) a worker
 without a publisher refuses to start.
-A separate service that stores the events in Postgres, and a Kafka publisher, come next
-([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
+
+The **audit writer** (`audit_writer/`) is a separate service: it reads the stream and stores the events in a Postgres audit
+database, append-only for its role, each tenant's events hash-chained so a changed or removed row is detectable
+(`python -m audit_writer.verify --tenant acme`). It reads and writes in batches and keeps its position in the database
+in the same transaction as the events, so a restart never loses or doubles an event, and an event it cannot read is kept
+as a dead letter instead of blocking the rest. If it is down, events wait in the stream and no agent is held up.
+
+```
+make db-start && make audit-db-migrate     # Postgres on :5434 (Docker), then the Alembic migrations
+make audit-partitions                      # the next 14 days' partitions (run daily); a day with none still works
+AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start
+make audit-writer-start                    # reads the same file; stop with make audit-writer-stop
+```
+
+A Kafka publisher and reader come next ([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
 
 ## What is real and what is faked
 

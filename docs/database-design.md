@@ -305,6 +305,16 @@ reuse the tool activity's retries, which would have reported "outcome unknown" f
 after the effect ([log 2], [log 3]) belongs to the proxy and the sandbox, which are faked, so it is not emitted yet
 (AUDIT-4). The event id is `<session>:<step>:executor.authorize`, the same on every retry, for the writer's dedupe.
 
+PR 3 (audit writer): a separate service, `audit_writer/`, with its own database and migrations. It reads events through a
+source interface (the file fake for now), and in one transaction per batch stores the events, extends each tenant's hash
+chain, moves the stored source position and keeps unreadable records as dead letters. Duplicates are recognised by event id
+(the event time comes from the workflow clock, so a retried event is identical and `(ts, event_id)` is a real key). The table
+is partitioned by day with a default partition, so a missed partition job never loses an event; the writer role cannot update or
+delete, and a reader role sees only its own tenant (row-level security). `verify_chain` recomputes a tenant's chain.
+Measured on this container with a local Postgres (one writer, batches of 500, 100-byte arguments): about 8,000 events/s, above
+the 5,000/s estimated for 10x; a real network and replicated database will be slower, so measure there. Not done: encrypting
+the arguments per tenant, dropping old partitions for retention, and the S3 archive consumer (AUDIT-3, AUDIT-5).
+
 ## 5. Encryption keys (design)
 
 MVP uses shared keys (DESIGN.pdf); the target is per-tenant keys. Build the schema for the target now so

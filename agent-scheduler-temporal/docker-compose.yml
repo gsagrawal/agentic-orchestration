@@ -18,5 +18,23 @@ services:
       timeout: 3s
       retries: 20
 
+  audit-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: audit
+    ports:
+      - "5434:5432"
+    volumes:
+      - ./docker/postgres/audit-init.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
+      - audit-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d audit"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
 volumes:
   session-log-data:
+  audit-data:
