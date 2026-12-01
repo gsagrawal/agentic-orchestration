@@ -9,7 +9,7 @@ import os
 import signal
 import threading
 
-from audit_writer.sources import FileSource
+from audit_writer.sources import FileSource, SourceFatal
 from audit_writer.store import PostgresAuditStore
 from audit_writer.writer import AuditWriter
 
@@ -37,6 +37,8 @@ if __name__ == "__main__":
     print(f"audit writer: source={source.source_id}", flush=True)
     try:
         writer.run_forever(stop)
+    except SourceFatal as e:
+        raise SystemExit(f"audit writer stopped: {e}")  # a non-zero exit, so a supervisor notices
     finally:
         source.close()
         store.close()

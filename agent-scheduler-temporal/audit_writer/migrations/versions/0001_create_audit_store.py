@@ -43,6 +43,14 @@ STATEMENTS = [
        ) PARTITION BY RANGE (ts)""",
     # Events of a day with no partition land here instead of failing (see ensure_partitions).
     "CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT",
+    # A fresh install starts with a month of partitions (from yesterday), so its first events do not land in the default one.
+    # `make audit-partitions` (daily) keeps adding days.
+    """DO $$ DECLARE d date; BEGIN
+         FOR d IN SELECT generate_series((now() AT TIME ZONE 'UTC')::date - 1, (now() AT TIME ZONE 'UTC')::date + 30, interval '1 day')::date LOOP
+           EXECUTE format('CREATE TABLE audit_events_%s PARTITION OF audit_events FOR VALUES FROM (%L) TO (%L)',
+                          to_char(d, 'YYYYMMDD'), d::timestamptz, (d + 1)::timestamptz);
+         END LOOP;
+       END $$""",
     "CREATE INDEX audit_events_by_agent ON audit_events (tenant_id, agent_id, ts)",
     "CREATE INDEX audit_events_by_session ON audit_events (tenant_id, session_id, ts)",
     "CREATE INDEX audit_events_by_chain ON audit_events (tenant_id, chain_seq)",

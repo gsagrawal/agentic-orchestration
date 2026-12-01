@@ -2,7 +2,7 @@
 import pytest
 
 from audit.models import make_event
-from audit_writer.sources import FileSource, SourceError
+from audit_writer.sources import FileSource, SourceError, SourceFatal
 from fakes.audit_publisher import FileAuditPublisher
 
 
@@ -70,5 +70,49 @@ def test_a_file_that_shrank_is_an_error_not_a_silent_restart(path):
     src = FileSource(path)
     position = src.read(None, 10).next_position
     open(path, "wb").close()  # truncated
-    with pytest.raises(SourceError):
+    with pytest.raises(SourceFatal):  # truncated: not a transient error, a person must decide
         src.read(position, 10)
+    assert issubclass(SourceFatal, SourceError)
+
+
+def test_a_replaced_file_is_fatal_even_if_it_has_grown_past_the_old_position(path, tmp_path):
+    pub = FileAuditPublisher(path)
+    for n in range(3):
+        pub.publish(event(n))
+    src = FileSource(path)
+    position = src.read(None, 10).next_position
+    import os
+
+    os.replace(path, str(tmp_path / "rotated.jsonl"))  # rotated away; a new, longer file takes its place
+    new = FileAuditPublisher(path)
+    for n in range(10):
+        new.publish(event(n))
+    with pytest.raises(SourceFatal, match="different file"):
+        src.read(position, 10)
+
+
+def test_a_position_that_is_not_the_start_of_a_line_is_fatal(path):
+    FileAuditPublisher(path).publish(event(0))
+    import os
+
+    with pytest.raises(SourceFatal, match="start of a line"):
+        FileSource(path).read(f"{os.stat(path).st_ino}:5", 10)
+
+
+def test_a_file_that_disappears_after_being_read_is_fatal(path):
+    FileAuditPublisher(path).publish(event(0))
+    src = FileSource(path)
+    position = src.read(None, 10).next_position
+    import os
+
+    os.remove(path)
+    with pytest.raises(SourceFatal, match="gone"):
+        src.read(position, 10)
+
+
+def test_each_event_remembers_where_it_was_read_from(path):
+    pub = FileAuditPublisher(path)
+    for n in range(3):
+        pub.publish(event(n))
+    batch = FileSource(path).read(None, 10)
+    assert [int(p) for p in batch.positions] == [0, len(event(0).to_json()) + 1, 2 * (len(event(0).to_json()) + 1)]

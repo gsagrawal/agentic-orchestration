@@ -216,3 +216,70 @@ def test_run_forever_survives_a_database_outage_and_stops_on_request(audit_db, t
     t.join(5)
     store.close()
     assert writer.stored == 1 and not t.is_alive()
+
+
+def test_an_event_the_database_could_never_take_is_set_aside_with_its_own_position_and_the_batch_goes_on(audit_db, store):
+    nul = event(1, args={"cmd": "a\x00b"})  # Postgres refuses a NUL in text and jsonb
+    surrogate = event(2, tool="x\ud800y")  # and a lone surrogate
+    assert store.write_batch(SRC, [event(0), nul, surrogate, event(3)], "99", [], positions=["0", "10", "20", "30"]) == 2
+    assert rows(audit_db[0]) == ["acme-s:0:executor.authorize", "acme-s:3:executor.authorize"]
+    letters = rows(audit_db[0], "SELECT position || '|' || error FROM audit_dead_letters ORDER BY id")
+    assert [l.split("|")[0] for l in letters] == ["10", "20"] and "NUL" in letters[0] and "not valid text" in letters[1]
+    assert store.position(SRC) == "99" and store.dead_lettered == 2 and store.verify_chain("acme") == []
+
+
+def test_the_writer_counts_events_it_had_to_set_aside(audit_db, tmp_path):
+    from audit_writer.sources import FileSource
+
+    path = str(tmp_path / "audit.jsonl")
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    pub.publish(event(1, args={"cmd": "a\x00b"}))
+    store = PostgresAuditStore(audit_db[1])
+    writer = AuditWriter(FileSource(path), store)
+    while writer.run_once():
+        pass
+    store.close()
+    assert (writer.stored, writer.dead) == (1, 1)
+
+
+def test_a_fresh_install_has_partitions_for_today_so_events_do_not_land_in_the_default_one(audit_db, store):
+    now = datetime.now(timezone.utc)
+    store.write_batch(SRC, [event(0, ts=now.isoformat())], "1", [])
+    assert rows(audit_db[0], "SELECT tableoid::regclass::text FROM audit_events") == [f"audit_events_{now:%Y%m%d}"]
+
+
+def test_a_day_that_already_has_rows_in_the_default_partition_can_still_be_given_a_partition(audit_db, store):
+    owner = audit_db[0]
+    store.write_batch(SRC, [event(0, ts="2030-03-01T10:00:00+00:00"), event(1, ts="2030-03-01T11:00:00+00:00"),
+                            event(2, ts="2030-03-02T09:00:00+00:00")], "1", [])  # no partitions for these days yet
+    assert set(rows(owner, "SELECT tableoid::regclass::text FROM audit_events")) == {"audit_events_default"}
+    created = ensure_partitions(owner, datetime(2030, 3, 1, tzinfo=timezone.utc), 2)  # used to fail: the default partition has rows
+    assert created == ["audit_events_20300301", "audit_events_20300302"]
+    where = rows(owner, "SELECT event_id || ' ' || tableoid::regclass::text FROM audit_events ORDER BY ts")
+    assert where == ["acme-s:0:executor.authorize audit_events_20300301", "acme-s:1:executor.authorize audit_events_20300301",
+                     "acme-s:2:executor.authorize audit_events_20300302"]
+    assert store.write_batch(SRC, [event(3, ts="2030-03-01T12:00:00+00:00")], "2", []) == 1  # the writer carries on
+    assert store.verify_chain("acme") == []  # and nothing was lost or doubled by the move
+
+
+def test_a_damaged_body_is_reported_as_a_finding_not_a_crash(audit_db, store):
+    store.write_batch(SRC, [event(n) for n in range(3)], "9", [])
+    with psycopg.connect(audit_db[0]) as conn:
+        conn.execute("UPDATE audit_events SET body = '{not json' WHERE event_id = 'acme-s:1:executor.authorize'")
+    problems = store.verify_chain("acme")
+    assert any("not a valid event" in p for p in problems) and any("hash does not match" in p for p in problems)
+
+
+def test_a_writer_whose_source_needs_a_person_stops_instead_of_retrying_for_ever(audit_db, tmp_path):
+    from audit_writer.sources import FileSource, SourceFatal
+
+    path = str(tmp_path / "audit.jsonl")
+    FileAuditPublisher(path).publish(event(0))
+    store = PostgresAuditStore(audit_db[1])
+    writer = AuditWriter(FileSource(path), store, poll_interval_s=0.01)
+    writer.run_once()
+    open(path, "wb").close()  # truncated
+    with pytest.raises(SourceFatal):
+        writer.run_forever(threading.Event())
+    store.close()

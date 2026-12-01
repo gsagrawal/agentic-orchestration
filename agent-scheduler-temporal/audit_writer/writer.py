@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 
-from audit_writer.sources import EventSource
+from audit_writer.sources import EventSource, SourceFatal
 from audit_writer.store import PostgresAuditStore
 
 log = logging.getLogger("audit_writer")
@@ -26,10 +26,12 @@ class AuditWriter:
         batch = self._source.read(position, self._batch_size)
         if not len(batch) and batch.next_position is None:
             return 0
-        self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters)
-        self.dead += len(batch.dead_letters)
-        if batch.dead_letters:
-            log.warning("kept %d unreadable record(s) as dead letters", len(batch.dead_letters))
+        set_aside = self._store.dead_lettered
+        self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters, batch.positions)
+        dead = len(batch.dead_letters) + (self._store.dead_lettered - set_aside)  # unreadable records, and events the database could not take
+        self.dead += dead
+        if dead:
+            log.warning("kept %d record(s) that could not be stored as dead letters", dead)
         return len(batch)
 
     def run_forever(self, stop: threading.Event) -> None:
@@ -42,6 +44,9 @@ class AuditWriter:
                 backoff = self._poll_interval_s
                 if not busy:
                     stop.wait(self._poll_interval_s)
+            except SourceFatal:
+                log.critical("audit writer: the source is in a state that needs a person; stopping (nothing is stored until it is resolved)", exc_info=True)
+                raise
             except Exception:
                 log.exception("audit writer: batch failed, retrying in %.1fs", backoff)
                 stop.wait(backoff)
