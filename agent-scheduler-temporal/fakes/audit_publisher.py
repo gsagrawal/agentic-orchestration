@@ -18,13 +18,24 @@ class FileAuditPublisher:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
     def publish(self, event: AuditEvent) -> None:
-        line = event.to_json() + "\n"
+        line = (event.to_json() + "\n").encode()
         try:
-            with self._lock, open(self.path, "ab") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)  # between processes; the thread lock covers this process
-                f.write(line.encode())
-                f.flush()
-                os.fsync(f.fileno())
+            with self._lock:
+                fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)  # between processes; the thread lock covers this process
+                    size = os.fstat(fd).st_size
+                    if size and os.pread(fd, 1, size - 1) != b"\n":
+                        line = b"\n" + line  # an earlier write was torn (disk full, a kill): end its line, so this event stands alone
+                    try:
+                        if os.write(fd, line) != len(line):  # one write call, so a line is never split by another process
+                            raise OSError("short write")
+                        os.fsync(fd)
+                    except OSError:
+                        os.ftruncate(fd, size)  # take back a partial write, so a retry starts clean
+                        raise
+                finally:
+                    os.close(fd)  # also releases the lock
         except OSError as e:
             raise AuditUnavailable(f"could not write {self.path}: {e}") from e
 

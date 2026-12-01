@@ -1,5 +1,6 @@
 """One audit event. Plain data, no I/O. It carries metadata about a call (who, what, allowed or not), never a
-response body and never a credential value."""
+response body and never a credential value. "Allowed" means the call was granted and recorded before it was made, not that
+it ran: whether it ran is the outcome entry of the proxy or the sandbox ([log 2], [log 3])."""
 import json
 import re
 from dataclasses import asdict, dataclass, field
@@ -8,6 +9,10 @@ from shared.ids import SAFE_ID, check_id
 from shared.scrub import scrub
 
 _EVENT_ID = re.compile(SAFE_ID.pattern.replace("{1,200}", "{1,400}"))
+# The arguments come from the model and can be huge (a whole script). A real broker refuses a message over its size limit,
+# and that would wedge the session, so what is stored is bounded: past this many bytes of JSON the event keeps a preview.
+MAX_ARGS_BYTES = 16_000
+PREVIEW_CHARS = 2_000
 LOG_POINT_AUTHORIZE = "executor.authorize"  # [log 1] in DESIGN.pdf: the executor's grant check, before dispatch
 DECISION_ALLOWED = "allowed"
 DECISION_DENIED = "denied"
@@ -55,4 +60,12 @@ def make_event(*, event_id, ts, tenant, user, agent_id, agent_version, session_i
     """Builds an event, scrubbing the arguments (credential names are fine, values never)."""
     # The tool name of a denied call comes from the model, so it is stored as text (cut to a sane length), not trusted.
     return AuditEvent(event_id, ts, tenant, user, agent_id, agent_version, session_id, step, log_point, str(tool)[:300],
-                      decision, str(reason)[:300], scrub(args or {}))
+                      decision, str(reason)[:300], bound_args(scrub(args or {})))
+
+
+def bound_args(args: dict) -> dict:
+    """The arguments as they are, or, if their JSON is over MAX_ARGS_BYTES, a marker with the size and a preview."""
+    text = json.dumps(args, separators=(",", ":"), sort_keys=True, default=str)
+    if len(text.encode()) <= MAX_ARGS_BYTES:
+        return args
+    return {"_truncated": True, "_original_bytes": len(text.encode()), "_preview": text[:PREVIEW_CHARS]}

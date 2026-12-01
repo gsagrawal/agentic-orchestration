@@ -87,3 +87,36 @@ def test_a_long_but_valid_session_id_still_makes_a_valid_event():
     sid = "s" * 190
     e = event(session_id=sid, event_id=f"{sid}:0:executor.authorize")  # the id is longer than a plain id may be
     assert AuditEvent.from_json(e.to_json()) == e
+
+
+def test_huge_arguments_are_cut_to_a_preview_so_a_broker_would_still_take_the_event():
+    from audit.models import MAX_ARGS_BYTES
+
+    e = event(args={"script": "x" * 1_000_000, "api_key": "hunter22hunter"})
+    assert len(e.to_json()) < MAX_ARGS_BYTES and e.args["_truncated"] is True and e.args["_original_bytes"] > 1_000_000
+    assert "hunter22hunter" not in e.to_json()
+    assert event(args={"q": "short"}).args == {"q": "short"}  # small ones are untouched
+
+
+def test_a_torn_line_from_an_earlier_failed_write_does_not_swallow_the_next_event(tmp_path):
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"))
+    pub.publish(event(0))
+    with open(pub.path, "ab") as f:
+        f.write(event(1).to_json().encode()[:30])  # the disk filled up half way through a line
+    pub.publish(event(2))
+    lines = open(pub.path).read().splitlines()
+    assert len(lines) == 3 and AuditEvent.from_json(lines[2]) == event(2)  # the new event stands on its own line
+    with pytest.raises(ValueError):
+        AuditEvent.from_json(lines[1])  # the fragment is still just a bad line (a reader keeps it as a dead letter)
+
+
+def test_a_failed_write_is_taken_back(tmp_path, monkeypatch):
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"))
+    pub.publish(event(0))
+    size = (tmp_path / "audit.jsonl").stat().st_size
+    import fakes.audit_publisher as module
+
+    monkeypatch.setattr(module.os, "write", lambda fd, data: len(data) - 5)  # a short write
+    with pytest.raises(AuditUnavailable):
+        pub.publish(event(1))
+    assert (tmp_path / "audit.jsonl").stat().st_size == size  # nothing partial is left behind

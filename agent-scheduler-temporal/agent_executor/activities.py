@@ -4,6 +4,7 @@ Component: agent-executor (the worker process hosts these next to the workflow).
 Activities hold no secrets. The model, sandbox and tool service are injected.
 """
 import asyncio
+import logging
 from datetime import datetime, timezone
 
 from temporalio import activity
@@ -188,10 +189,17 @@ class Activities:
 
     def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        for part in (self._log, self._audit):
-            close = getattr(part, "close", None)
-            if close is not None:
-                close()
+        first_error = None
+        for part in (self._log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
+            try:
+                close = getattr(part, "close", None)
+                if close is not None:
+                    close()
+            except Exception as e:
+                logging.getLogger("agent_executor").warning("closing %r failed", part, exc_info=True)
+                first_error = first_error or e
+        if first_error is not None:
+            raise first_error
 
     @property
     def all(self):

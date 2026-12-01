@@ -7,6 +7,7 @@ shared by every worker process pointed at the same directory.
 """
 import argparse
 import asyncio
+import logging
 import os
 import signal
 from datetime import timedelta
@@ -42,9 +43,13 @@ GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
 def audit_from_env():
-    """The audit publisher for this process. AUDIT_FAKE_FILE: the file fake (one JSON line per event). Unset: no audit trail."""
+    """The audit publisher for this process. AUDIT_FAKE_FILE: the file fake (one JSON line per event). Unset: no audit trail,
+    and a warning says so, because a forgotten variable would otherwise mean unrecorded tool calls."""
     path = os.environ.get("AUDIT_FAKE_FILE")
-    return FileAuditPublisher(path) if path else None
+    if not path:
+        logging.getLogger("agent_executor").warning("AUDIT_FAKE_FILE is not set: tool calls are NOT being audited")
+        return None
+    return FileAuditPublisher(path)
 
 
 def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:

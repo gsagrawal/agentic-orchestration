@@ -144,3 +144,44 @@ async def test_the_user_who_started_the_session_through_the_api_is_in_the_event(
     events = sink.read_all()
     assert events and {e.user for e in events} == {"alice"} and {e.tenant for e in events} == {s.tenant}
     assert {e.agent_id for e in events} == {"setter"}
+
+
+async def test_a_session_with_no_tenant_is_told_the_entry_is_invalid_not_that_the_stream_is_down(env, tool_service, tmp_path, sink):
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    acts = Activities(tool_service, FakeSandboxController(str(tmp_path / "s.db")), audit=sink)
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "", agent([tool("lookup"), {"do": "finish"}]), "hi"), id=session_id,
+            task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    [reply] = [h for h in result.history if h["role"] == "tool"]
+    assert reply["status"] == "error" and "no valid audit entry" in reply["value"]["error"]
+    assert result.counters.audit_unavailable == 0 and result.counters.tool_calls == 0 and sink.read_all() == []
+
+
+def test_closing_closes_every_part_even_if_one_fails(tmp_path):
+    closed = []
+
+    class Part:
+        def __init__(self, name, fail=False):
+            self.name, self.fail = name, fail
+
+        def close(self):
+            closed.append(self.name)
+            if self.fail:
+                raise RuntimeError(self.name)
+
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")),
+                      session_log=Part("log", fail=True), audit=Part("audit"))
+    with pytest.raises(RuntimeError, match="log"):
+        acts.close()
+    assert closed == ["log", "audit"]  # the audit producer was still closed (flushed)
+
+
+def test_a_worker_without_audit_configured_says_so(monkeypatch, caplog):
+    from agent_executor.worker import audit_from_env
+
+    monkeypatch.delenv("AUDIT_FAKE_FILE", raising=False)
+    with caplog.at_level("WARNING"):
+        assert audit_from_env() is None
+    assert "NOT being audited" in caplog.text
