@@ -1,4 +1,4 @@
-# agent-scheduler-temporal
+# Agent scheduler
 
 A proof of concept for an agent scheduler and runtime, written in Python on Temporal. It admits agent
 sessions, runs each one as a long-lived Temporal workflow, and recovers when a worker dies.
