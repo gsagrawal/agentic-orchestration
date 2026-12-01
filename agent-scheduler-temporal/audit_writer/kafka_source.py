@@ -14,7 +14,7 @@ from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, TopicPartiti
 
 from audit.kafka_config import KafkaSettings
 from audit.models import AuditEvent
-from audit_writer.sources import Batch, DeadLetter, SourceError
+from audit_writer.sources import Batch, DeadLetter, SourceError, SourceFatal
 
 log = logging.getLogger("audit_writer")
 
@@ -60,7 +60,7 @@ class KafkaSource:
             if offset >= 0:  # data that expired before it was read cannot be recovered: stop and say so, do not skip it silently
                 low, _ = self._consumer.get_watermark_offsets(TopicPartition(self._topic, p), timeout=10)
                 if offset < low:
-                    raise SourceError(f"partition {p}: the writer is at offset {offset} but the oldest kept event is {low}: events "
+                    raise SourceFatal(f"partition {p}: the writer is at offset {offset} but the oldest kept event is {low}: events "
                                       "expired before they were stored. Decide what to do (alert, then set the position past them).")
         self._consumer.assign([TopicPartition(self._topic, p, o) for p, o in target.items()])
         return target
@@ -81,6 +81,7 @@ class KafkaSource:
                 nxt[p] = offset + 1
                 try:
                     batch.events.append(AuditEvent.from_json(m.value().decode("utf-8")))
+                    batch.positions.append(f"{p}:{offset}")
                 except (ValueError, TypeError, KeyError, AttributeError) as e:  # not JSON, not an event, bad value
                     raw = (m.value() or b"").decode("utf-8", errors="replace")[:10_000]
                     batch.dead_letters.append(DeadLetter(f"{p}:{offset}", raw, f"{type(e).__name__}: {e}"))

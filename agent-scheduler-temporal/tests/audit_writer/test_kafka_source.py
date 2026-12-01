@@ -7,7 +7,7 @@ from confluent_kafka import OFFSET_BEGINNING, KafkaError
 from audit.kafka_config import KafkaSettings
 from audit.models import make_event
 from audit_writer.kafka_source import KafkaSource, decode_position, encode_position
-from audit_writer.sources import SourceError
+from audit_writer.sources import SourceError, SourceFatal
 
 TOPIC = "audit-events"
 
@@ -77,6 +77,7 @@ def test_the_first_read_starts_at_the_beginning_of_every_partition_and_gives_a_p
     batch = src.read(None, 10)
     assert sorted(e.event_id for e in batch.events) == ["s1:0:executor.authorize", "s1:1:executor.authorize", "s2:2:executor.authorize"]
     assert decode_position(batch.next_position) == {0: 2, 1: 1} and src.source_id == "kafka:audit-events"
+    assert sorted(batch.positions) == ["0:0", "0:1", "1:0"]  # where each event came from, for dead letters
 
 
 def test_it_continues_from_the_position_without_seeking_again():
@@ -122,7 +123,7 @@ def test_a_consume_error_stops_the_batch_and_forces_a_seek_next_time():
 
 def test_events_that_expired_before_they_were_stored_are_reported_not_skipped():
     src, _ = source({0: values(*[event(n) for n in range(10)])}, low={0: 5})
-    with pytest.raises(SourceError, match="expired"):
+    with pytest.raises(SourceFatal, match="expired"):  # fatal: the writer stops and a person decides, it does not skip them
         src.read(encode_position({0: 2}), 10)  # the writer is at 2 but Kafka only has 5 and later
 
 
