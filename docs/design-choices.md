@@ -105,4 +105,4 @@ flows are in [service-architecture.md](service-architecture.md). Gaps are listed
   abstracted (there is no second engine to design against).
 - **A test enforces the import boundaries,** and was checked with deliberate violations. The executor importing the tool
   service directly is allowed on purpose (it stands in for the network proxy).
-- **`docs/openapi.json` is generated** (`make docs`). Tests fail if it is stale or the hand-written API guide drifts.
+- **The API guide is hand-written** (`session_manager/docs/api.md`). Tests fail if it lists a route that does not exist or leaves one out. The OpenAPI description is not committed; the running server serves it at `/openapi.json`.

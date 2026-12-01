@@ -118,9 +118,9 @@ The session manager reaches Temporal only through `SessionEngine` (`session_mana
 
 ## HTTP API
 
-Six calls: start a session, read its status, and reply, reject, message or stop it. The full guide is in
-`session_manager/docs/api.md`. A machine-readable copy, `session_manager/docs/openapi.json`, is generated from
-the code, and a test fails if it is out of date (`make docs` refreshes it).
+Seven calls: start a session, list a tenant's sessions, read one's status, and reply, reject, message or stop it.
+The full guide is in `session_manager/docs/api.md`. The running server also serves its own docs: Swagger UI at
+`/docs` and the OpenAPI description at `/openapi.json`.
 
 ## How the promise is kept
 
@@ -274,22 +274,9 @@ the code, and a test fails if it is out of date (`make docs` refreshes it).
 - Each tool call holds a thread for its whole duration (Python's default pool has a few per core). This
   limits concurrent tool calls per worker. Not tuned or measured.
 
-## Caveat: SQLite and a single-node dev server
+## Caveat: measurements
 
-SQLite and a single-node dev server with in-memory storage prove the logic. They do not prove how it
-behaves in production.
-
-With a real Temporal cluster you would also see:
-- history stored durably across several nodes;
-- real network delays and splits between workers and the server, so zombies would be common, not rare;
-- many workers on one queue, with work moving between them;
-- different timeout and retry behaviour under load.
-
-With a real database for the tool service you would also see:
-- network delay on every call;
-- a different locking model (SQLite allows one writer, and `BEGIN IMMEDIATE` is how this code uses it);
-- the need for real transactions across the effect and the ledger;
-- failover.
+What a real database and a real Temporal cluster would change is one row in [docs/poc-vs-production.md](docs/poc-vs-production.md) (STORE-1).
 
 The measurements below come from one 4-core machine where the server, the workers and the client all
 compete for the same CPU. They are not capacity numbers.

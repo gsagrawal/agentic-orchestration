@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench docs \
+.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -112,7 +112,3 @@ demo:
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
 	$(PY) -m scripts.bench
-
-# Refresh the generated OpenAPI file in session_manager/docs (a test fails if it is out of date).
-docs:
-	$(PY) -m scripts.export_openapi

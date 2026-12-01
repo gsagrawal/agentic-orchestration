@@ -3,8 +3,8 @@
 Login is faked. Every call carries `X-Tenant` and `X-User` headers, and they are trusted. Both must
 match `[A-Za-z0-9_.-]{1,64}`, otherwise the call is refused with 422 before anything runs.
 
-The machine-readable version is `openapi.json` in this folder. It is generated from the code
-(`python3 -m scripts.export_openapi`), and a test fails if it is out of date.
+The running server serves the machine-readable version at `/openapi.json` and a browsable one (Swagger UI) at
+`/docs`. A test fails if this guide lists a route that does not exist or misses one.
 
 | Call | What it does | Errors |
 |------|--------------|--------|
