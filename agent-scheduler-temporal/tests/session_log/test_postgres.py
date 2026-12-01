@@ -1,0 +1,166 @@
+"""The Postgres session log against a real Postgres (see conftest.py). Needs the migrations: that is also a test of them."""
+import os
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+import pytest
+
+from session_log.blobs import LocalBlobStore
+from session_log.config import SessionLogConfig
+from session_log.crypto import Cipher, SharedKeyProvider
+from session_log.models import Entry, Kind, StaleAttempt
+from session_log.postgres import PostgresSessionLog, SessionLogPurger
+
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def parts(pg_db, tmp_path):
+    owner, app_dsn, retention_dsn = pg_db
+    blobs = LocalBlobStore(str(tmp_path / "blobs"))
+    cfg = SessionLogConfig(payload_threshold_bytes=100, default_retention_days=30, tenant_retention_days={"long": 90})
+    log = PostgresSessionLog(app_dsn, Cipher(SharedKeyProvider(os.urandom(32))), blobs, cfg)
+    purger = SessionLogPurger(retention_dsn, blobs, cfg)
+    yield log, purger, blobs, owner
+    log.close()
+    purger.close()
+
+
+def entry(tenant="acme", session="s1", step=0, kind=Kind.MODEL_REPLY, attempt=1, **payload):
+    return Entry(tenant, session, step, kind, attempt, payload or {"x": 1})
+
+
+def test_append_then_get_and_read_in_order(parts):
+    log, *_ = parts
+    log.append(entry(step=1, kind=Kind.TOOL_RESULT, v="r"))
+    log.append(entry(step=0, kind=Kind.MODEL_REPLY, v="m"))
+    log.append(entry(step=0, kind=Kind.TOOL_REQUEST, v="q"))
+    assert log.get("acme", "s1", 0, Kind.TOOL_REQUEST).payload == {"v": "q"}
+    assert log.get("acme", "s1", 5, Kind.MODEL_REPLY) is None
+    assert [e.payload["v"] for e in log.read("acme", "s1")] == ["m", "q", "r"]
+    assert [e.payload["v"] for e in log.read("acme", "s1", up_to_seq=1)] == ["m", "q"]
+
+
+def test_a_retry_gets_back_the_first_write(parts):
+    log, *_ = parts
+    first = log.append(entry(attempt=1, v="first"))
+    again = log.append(entry(attempt=2, v="second"))  # a later attempt does not overwrite
+    assert first.payload == again.payload == {"v": "first"}
+    assert len(log.read("acme", "s1")) == 1
+
+
+def test_an_older_attempt_is_refused_once_a_newer_one_wrote(parts):
+    log, *_ = parts
+    log.append(entry(attempt=3, v="new"))
+    with pytest.raises(StaleAttempt):
+        log.append(entry(attempt=2, v="zombie"))
+    assert log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload == {"v": "new"}
+
+
+def test_bodies_are_encrypted_in_the_database(parts):
+    log, _, _, owner = parts
+    log.append(entry(v="plainly-visible-text"))
+    with psycopg.connect(owner) as conn:
+        (payload, key_id) = conn.execute("SELECT payload, key_id FROM session_log_entries").fetchone()
+    assert b"plainly-visible-text" not in bytes(payload) and key_id == "shared-1"
+
+
+def test_secrets_are_scrubbed_before_they_are_stored(parts):
+    log, *_ = parts
+    stored = log.append(entry(out="done, api_key=hunter22hunter"))
+    assert "hunter22hunter" not in str(stored.payload)
+    assert "hunter22hunter" not in str(log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload)
+
+
+def test_a_large_body_goes_to_the_object_store_and_reads_back(parts):
+    log, _, blobs, owner = parts
+    big = "x" * 5000
+    log.append(entry(v=big))
+    with psycopg.connect(owner) as conn:
+        payload, ref, size = conn.execute("SELECT payload, blob_ref, payload_size FROM session_log_entries").fetchone()
+    assert payload is None and ref.startswith("acme/s1/") and size > 5000
+    assert big.encode() not in blobs.get(ref)  # ciphertext there too
+    assert log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload == {"v": big}
+
+
+def test_a_losing_large_write_leaves_no_orphan_blob(parts, tmp_path):
+    log, _, blobs, owner = parts
+    log.append(entry(attempt=1, v="a" * 500))
+    log.append(entry(attempt=2, v="b" * 500))  # loses: the first write stays
+    with psycopg.connect(owner) as conn:
+        refs = [r[0] for r in conn.execute("SELECT blob_ref FROM session_log_entries")]
+    assert len(refs) == 1
+    files = [p for p in (tmp_path / "blobs").rglob("*") if p.is_file()]
+    assert [str(f.relative_to(tmp_path / "blobs")) for f in files] == refs
+
+
+def test_a_tenant_sees_only_its_own_sessions(parts):
+    log, *_ = parts
+    log.append(entry(tenant="acme", v="acme-data"))
+    assert log.get("globex", "s1", 0, Kind.MODEL_REPLY) is None  # same session id, other tenant: nothing
+    assert log.read("globex", "s1") == []
+    other = log.append(entry(tenant="globex", v="globex-data"))  # and its own entry is separate
+    assert other.payload == {"v": "globex-data"}
+    assert log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload == {"v": "acme-data"}
+
+
+def test_row_level_security_holds_even_without_the_applications_filter(parts, pg_db):
+    log, *_ = parts
+    log.append(entry(tenant="acme", v="a"))
+    log.append(entry(tenant="globex", v="g"))
+    _, app_dsn, _ = pg_db
+    with psycopg.connect(app_dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM session_log_entries").fetchone()[0] == 0  # no tenant set: nothing
+        conn.execute("SELECT set_config('app.tenant_id', 'acme', false)")
+        assert [r[0] for r in conn.execute("SELECT tenant_id FROM session_log_entries")] == ["acme"]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):  # and the rows cannot be written for another tenant
+            conn.execute("INSERT INTO session_log_entries VALUES ('globex','s9',0,0,'model_reply',1,'k',''::bytea,NULL,0,now())")
+
+
+def test_the_app_role_can_neither_update_nor_delete_entries(parts, pg_db):
+    log, *_ = parts
+    log.append(entry())
+    _, app_dsn, _ = pg_db
+    for sql in ("UPDATE session_log_entries SET attempt = 9", "DELETE FROM session_log_entries"):
+        with psycopg.connect(app_dsn) as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'acme', false)")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(sql)
+
+
+def test_the_retention_role_can_delete_but_not_insert(parts, pg_db):
+    log, *_ = parts
+    log.append(entry())
+    _, _, retention_dsn = pg_db
+    with psycopg.connect(retention_dsn) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("INSERT INTO session_log_entries VALUES ('a','s',0,0,'model_reply',1,'k',''::bytea,NULL,0,now())")
+
+
+def test_retention_deletes_only_sessions_ended_longer_ago_than_the_tenants_period(parts):
+    log, purger, blobs, _ = parts
+    for tenant, session, ended_days_ago in [("acme", "old", 31), ("acme", "recent", 29), ("long", "mid", 60), ("long", "older", 91)]:
+        log.append(entry(tenant=tenant, session=session, v="y" * 500))  # a blob each
+        log.close_session(tenant, session, NOW - timedelta(days=ended_days_ago))
+    log.append(entry(session="open", v="still running"))  # never ended: never purged
+    assert purger.purge_expired(NOW) == 2
+    assert log.read("acme", "old") == [] and log.read("long", "older") == []
+    assert len(log.read("acme", "recent")) == 1 and len(log.read("long", "mid")) == 1 and len(log.read("acme", "open")) == 1
+    assert blobs.delete_prefix("acme/old/") == 0 and blobs.delete_prefix("long/older/") == 0  # blobs gone too
+    assert purger.purge_expired(NOW) == 0
+
+
+def test_closing_a_session_twice_keeps_the_first_end(parts):
+    log, purger, *_ = parts
+    log.append(entry(session="s2"))
+    log.close_session("acme", "s2", NOW - timedelta(days=40))
+    log.close_session("acme", "s2", NOW)  # an activity retry must not restart the clock
+    assert purger.purge_expired(NOW) == 1
+
+
+def test_bad_ids_are_refused_before_any_sql(parts):
+    log, *_ = parts
+    with pytest.raises(ValueError):
+        log.read("acme", "a/b")
+    with pytest.raises(ValueError):
+        log.get("", "s1", 0, Kind.MODEL_REPLY)

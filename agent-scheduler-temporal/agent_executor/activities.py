@@ -4,14 +4,17 @@ Component: agent-executor (the worker process hosts these next to the workflow).
 Activities hold no secrets. The model, sandbox and tool service are injected.
 """
 import asyncio
+from datetime import datetime, timezone
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agent_executor.models import HEARTBEAT_INTERVAL_S, HumanRequest, ModelRequest, ToolCall
+from agent_executor.models import HEARTBEAT_INTERVAL_S, HumanRequest, ModelRequest, SessionEnd, ToolCall
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
+from session_log.models import Entry, Kind, StaleAttempt as LogStaleAttempt
+from session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
 
@@ -28,15 +31,46 @@ class Activities:
         sandbox: FakeSandboxController,
         notifier: FakeNotifier | None = None,
         model: ScriptedModel | None = None,
+        session_log: SessionLog | None = None,
     ):
         self._tools = tool_service
         self._sandbox = sandbox
         self._notifier = notifier or FakeNotifier(tool_service.path + ".notifier")
         self._model = model or ScriptedModel()
+        self._log = session_log  # None: the executor runs without a session log
+
+    @staticmethod
+    def _require_tenant(tenant: str) -> None:
+        if not tenant:  # a data error: retrying cannot help, and the activity retries are unbounded
+            raise ApplicationError("the session log needs the tenant", type="MissingTenant", non_retryable=True)
+
+    async def _log_get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
+        return await asyncio.to_thread(self._log.get, tenant, session_id, step, kind)  # blocking I/O: off the loop
+
+    async def _log_append(self, entry: Entry) -> Entry:
+        try:
+            return await asyncio.to_thread(self._log.append, entry)
+        except LogStaleAttempt as e:
+            # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
+            raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
-        return self._model.call(req)
+        if self._log is None:
+            return self._model.call(req)
+        self._require_tenant(req.tenant)
+        # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
+        stored = await self._log_get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
+        if stored is None:
+            action = self._model.call(req)
+            stored = await self._log_append(
+                Entry(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, {"action": action}))
+        return stored.payload["action"]
+
+    @activity.defn
+    async def close_session_log(self, end: SessionEnd) -> None:
+        if self._log is not None:
+            await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
     async def ensure_sandbox(self, session_id: str) -> bool:
@@ -52,6 +86,15 @@ class Activities:
         which rises on every retry, so the tool service can fence an older attempt."""
         key = f"{call.session_id}:{call.step}"
         attempt = activity.info().attempt
+        if self._log is not None:
+            self._require_tenant(call.tenant)
+            done = await self._log_get(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT)
+            if done is not None:  # an earlier attempt finished and stored the result: do not touch the tool again
+                return done.payload
+            # Before the effect. A request with no result after a crash means the effect may have happened.
+            await self._log_append(Entry(
+                call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
+                {"tool": call.tool, "args": call.args, "key": key}))
         try:
             # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
             # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
@@ -70,7 +113,10 @@ class Activities:
         except asyncio.CancelledError:
             running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
             raise
-        return {"status": result.status, "value": result.value}
+        outcome = {"status": result.status, "value": result.value}
+        if self._log is not None:
+            outcome = (await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, outcome))).payload
+        return outcome
 
     @activity.defn
     async def request_human(self, req: HumanRequest) -> bool:
@@ -85,5 +131,5 @@ class Activities:
     def all(self):
         return [
             self.call_model, self.ensure_sandbox, self.stop_sandbox, self.run_tool,
-            self.request_human, self.mark_expired,
+            self.request_human, self.mark_expired, self.close_session_log,
         ]

@@ -1,0 +1,111 @@
+"""The session log's building blocks that need no database."""
+import base64
+import os
+from pathlib import Path
+
+import pytest
+
+from session_log.blobs import LocalBlobStore
+from session_log.config import SessionLogConfig, load_config
+from session_log.crypto import Cipher, SharedKeyProvider
+from session_log.models import Entry, Kind, check_id, seq_for
+from session_log.scrub import REDACTED, scrub, scrub_text
+
+
+def test_seq_is_deterministic_and_ordered_within_a_step():
+    assert seq_for(0, Kind.MODEL_REPLY) < seq_for(0, Kind.TOOL_REQUEST) < seq_for(0, Kind.TOOL_RESULT) < seq_for(1, Kind.MODEL_REPLY)
+    assert seq_for(3, Kind.TOOL_RESULT) == seq_for(3, Kind.TOOL_RESULT)
+
+
+@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb"])
+def test_unsafe_ids_are_refused(bad):
+    with pytest.raises(ValueError):
+        check_id("tenant", bad)
+    with pytest.raises(ValueError):
+        Entry(bad, "s", 0, Kind.MODEL_REPLY, 1)
+
+
+def test_entry_needs_a_valid_step_and_attempt():
+    with pytest.raises(ValueError):
+        Entry("t", "s", -1, Kind.MODEL_REPLY, 1)
+    with pytest.raises(ValueError):
+        Entry("t", "s", 0, Kind.MODEL_REPLY, 0)
+
+
+@pytest.mark.parametrize("secret", [
+    "Authorization: Bearer abcdef1234567890", "key AKIAABCDEFGHIJKLMNOP end", "token ghp_abcdefghijklmnopqrstuvwx",
+    "sk-abcdefghijklmnopqrstuvwxyz", "api_key=hunter22hunter", 'password: "swordfish123"',
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+])
+def test_scrub_removes_secrets(secret):
+    cleaned = scrub_text(f"output: {secret}")
+    assert REDACTED in cleaned
+    for part in ("abcdef1234567890", "AKIAABCDEFGHIJKLMNOP", "hunter22hunter", "swordfish123", "MIIabc"):
+        assert part not in cleaned
+
+
+def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():
+    assert scrub_text("api_key=hunter22hunter") == f"api_key={REDACTED}"
+    assert scrub_text("ls -la /tmp and the weather is fine") == "ls -la /tmp and the weather is fine"
+    assert scrub({"a": ["x api_key=abcd1234", 5, None], "b": {"c": "ok"}}) == {"a": [f"x api_key={REDACTED}", 5, None], "b": {"c": "ok"}}
+
+
+def make_cipher() -> Cipher:
+    return Cipher(SharedKeyProvider(os.urandom(32)))
+
+
+def test_cipher_round_trips_and_binds_the_tenant():
+    cipher = make_cipher()
+    key_id, blob = cipher.encrypt("acme", b"secret text")
+    assert b"secret text" not in blob
+    assert cipher.decrypt("acme", key_id, blob) == b"secret text"
+    with pytest.raises(ValueError):  # the same row under another tenant's id does not decrypt
+        cipher.decrypt("globex", key_id, blob)
+    with pytest.raises(KeyError):
+        cipher.decrypt("acme", "other-key", blob)
+    tampered = blob[:-1] + bytes([blob[-1] ^ 1])
+    with pytest.raises(ValueError):
+        cipher.decrypt("acme", key_id, tampered)
+
+
+def test_two_encryptions_of_the_same_text_differ():
+    cipher = make_cipher()
+    assert cipher.encrypt("t", b"x")[1] != cipher.encrypt("t", b"x")[1]
+
+
+def test_key_comes_from_the_environment_and_must_be_32_bytes(monkeypatch):
+    monkeypatch.delenv("SESSION_LOG_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        SharedKeyProvider.from_env()
+    monkeypatch.setenv("SESSION_LOG_KEY", base64.b64encode(b"short").decode())
+    with pytest.raises(ValueError):
+        SharedKeyProvider.from_env()
+    monkeypatch.setenv("SESSION_LOG_KEY", base64.b64encode(os.urandom(32)).decode())
+    assert SharedKeyProvider.from_env().current("t")[0] == "shared-1"
+
+
+def test_blob_store_round_trip_delete_and_traversal(tmp_path):
+    store = LocalBlobStore(str(tmp_path / "blobs"))
+    store.put("acme/s1/4-1", b"one")
+    store.put("acme/s1/8-1", b"two")
+    store.put("acme/s2/4-1", b"three")
+    assert store.get("acme/s1/4-1") == b"one"
+    assert store.delete_prefix("acme/s1/") == 2
+    assert store.delete_prefix("acme/s1/") == 0
+    assert store.get("acme/s2/4-1") == b"three"
+    for bad in ("../escape", "acme/../../escape"):
+        with pytest.raises(ValueError):
+            store.put(bad, b"x")
+
+
+def test_config_file_is_loaded_and_checked(tmp_path):
+    cfg = load_config()  # the shipped config/session_log.toml
+    assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30
+    custom = tmp_path / "c.toml"
+    custom.write_text("[payload]\nthreshold_bytes = 100\n[retention]\ndefault_days = 7\n[retention.tenants]\nacme = 90\n")
+    cfg = load_config(custom)
+    assert cfg.payload_threshold_bytes == 100 and cfg.retention_days("acme") == 90 and cfg.retention_days("other") == 7
+    custom.write_text("[payload]\nthreshold_bytes = 0\n")
+    with pytest.raises(ValueError):
+        load_config(custom)
+    assert SessionLogConfig().retention_days("x") == 30

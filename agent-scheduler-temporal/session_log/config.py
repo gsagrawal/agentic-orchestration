@@ -1,0 +1,31 @@
+"""Settings from config/session_log.toml. Secrets (the database passwords, the encryption key) are never in the
+file; they come from the environment."""
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_log.toml"
+
+
+@dataclass(frozen=True)
+class SessionLogConfig:
+    payload_threshold_bytes: int = 64 * 1024  # bodies larger than this go to the object store
+    default_retention_days: int = 30  # after the session ends
+    tenant_retention_days: dict[str, int] = field(default_factory=dict)
+    blob_dir: str = ".run/blobs"
+
+    def retention_days(self, tenant: str) -> int:
+        return self.tenant_retention_days.get(tenant, self.default_retention_days)
+
+
+def load_config(path: str | Path = DEFAULT_PATH) -> SessionLogConfig:
+    data = tomllib.loads(Path(path).read_text())
+    cfg = SessionLogConfig(
+        payload_threshold_bytes=int(data.get("payload", {}).get("threshold_bytes", 64 * 1024)),
+        default_retention_days=int(data.get("retention", {}).get("default_days", 30)),
+        tenant_retention_days={k: int(v) for k, v in data.get("retention", {}).get("tenants", {}).items()},
+        blob_dir=str(data.get("blobs", {}).get("dir", ".run/blobs")),
+    )
+    if cfg.payload_threshold_bytes < 1 or cfg.default_retention_days < 1 or any(d < 1 for d in cfg.tenant_retention_days.values()):
+        raise ValueError("the threshold and every retention period must be at least 1")
+    return cfg

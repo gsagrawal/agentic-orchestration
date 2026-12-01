@@ -15,6 +15,7 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from agent_executor.activities import Activities
+from session_log.factory import session_log_from_env
 from shared.contract import TASK_QUEUE
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
@@ -45,6 +46,7 @@ def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
         ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
         FakeSandboxController(str(root / "sandbox.db")),
         FakeNotifier(str(root / "notifier.db")),
+        session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
     )
 
 

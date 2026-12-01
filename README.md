@@ -43,6 +43,22 @@ To start the servers yourself, use `make servers-start` (pid and logs are in `.r
 | `make demo-waiting` | 500 sessions waiting for a human cost nothing; one is answered |
 | `make demo-active` | 500 sessions making tool calls at once; all must finish (~1 min) |
 
+### Session log (optional, needs Postgres)
+
+The executor can record each step's model reply, tool request and tool result in a Postgres session log
+(design: [docs/database-design.md](docs/database-design.md), DB-3). It is off unless `SESSION_LOG_DSN` is set.
+
+```
+make db-start && make db-migrate    # Postgres in Docker on :5433, then the Alembic migrations
+export SESSION_LOG_DSN=postgresql://session_log_app:dev-app-password@localhost:5433/session_log
+export SESSION_LOG_KEY=$(python3 -c 'import os,base64;print(base64.b64encode(os.urandom(32)).decode())')
+make executor-start
+```
+
+Settings (the large-body threshold, retention days, per-tenant overrides) are in `config/session_log.toml`.
+`make purge-session-log` deletes sessions past their retention (set `SESSION_LOG_RETENTION_DSN` to the retention role).
+The session-log tests start a throwaway Postgres from the binaries on the machine, or use `TEST_POSTGRES_ADMIN_DSN`.
+
 ## What is real and what is faked
 
 **Real**
@@ -63,7 +79,8 @@ To start the servers yourself, use `make servers-start` (pid and logs are in `.r
 - The agent definitions (`agents.json` stands in for agent-crud-service).
 - Ingress and auth: the `X-Tenant` and `X-User` headers are trusted.
 - Kubernetes: not used; the process boundary stands in for the pod boundary.
-- Real secret manager, database, metrics and tracing: none exist.
+- The session log's object store (`LocalBlobStore` writes files; S3 is not wired) and its key (one shared key from the environment, not a KMS).
+- Real secret manager, metrics and tracing: none exist.
 
 ## Known gaps
 

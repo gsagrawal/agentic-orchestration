@@ -1,0 +1,149 @@
+"""The session log on Postgres (psycopg 3, a connection pool), with large bodies in the object store.
+
+Two database roles, so the writer cannot delete and the deleter cannot write:
+  - session_log_app (PostgresSessionLog): INSERT and SELECT on entries, tenant-isolated by row-level security.
+  - session_log_retention (SessionLogPurger): SELECT and DELETE, nothing else.
+Every transaction of the app role first sets `app.tenant_id`; a policy lets it see only that tenant's rows, so a
+bug in the shared loop code that asks for another tenant's session finds nothing instead of someone's data.
+"""
+import json
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+
+from psycopg_pool import ConnectionPool
+
+from session_log.blobs import BlobStore
+from session_log.config import SessionLogConfig
+from session_log.crypto import Cipher
+from session_log.models import Entry, Kind, StaleAttempt, check_id, seq_for
+from session_log.scrub import scrub
+
+INSERT_ENTRY = """
+INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, blob_ref, payload_size)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (tenant_id, session_id, seq) DO NOTHING
+"""
+SELECT_COLUMNS = "step, kind, attempt, key_id, payload, blob_ref"
+
+
+def blob_prefix(tenant: str, session_id: str) -> str:
+    return f"{tenant}/{session_id}/"
+
+
+class PostgresSessionLog:
+    def __init__(self, dsn: str, cipher: Cipher, blobs: BlobStore, config: SessionLogConfig, max_connections: int = 10):
+        self._cipher = cipher
+        self._blobs = blobs
+        self._threshold = config.payload_threshold_bytes
+        self._pool = ConnectionPool(dsn, min_size=1, max_size=max_connections, open=True)
+
+    def close(self) -> None:
+        self._pool.close()
+
+    @contextmanager
+    def _tenant_tx(self, tenant: str):
+        check_id("tenant", tenant)
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))  # true: this transaction only
+            yield conn
+
+    def append(self, entry: Entry) -> Entry:
+        stored_payload = scrub(entry.payload)
+        plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
+        key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext)
+        blob_ref = None
+        if len(plaintext) > self._threshold:
+            # The attempt is in the key, so a replaced worker's late write cannot overwrite the winner's blob.
+            blob_ref = f"{blob_prefix(entry.tenant, entry.session_id)}{entry.seq}-{entry.attempt}"
+            self._blobs.put(blob_ref, ciphertext)
+        with self._tenant_tx(entry.tenant) as conn:
+            cur = conn.execute(INSERT_ENTRY, (
+                entry.tenant, entry.session_id, entry.seq, entry.step, entry.kind.value, entry.attempt, key_id,
+                None if blob_ref else ciphertext, blob_ref, len(plaintext),
+            ))
+            if cur.rowcount == 1:
+                return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, stored_payload)
+            existing = self._select(conn, entry.tenant, entry.session_id, entry.seq)
+        if blob_ref:
+            self._blobs.delete_prefix(blob_ref)  # our blob lost the race; remove the orphan
+        if existing is None:  # cannot happen unless the row was deleted between the two statements
+            raise RuntimeError("the entry vanished while being written")
+        if existing.attempt > entry.attempt:
+            raise StaleAttempt(f"{entry.session_id} seq {entry.seq} was written by attempt {existing.attempt}")
+        return existing
+
+    def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
+        check_id("session_id", session_id)
+        with self._tenant_tx(tenant) as conn:
+            return self._select(conn, tenant, session_id, seq_for(step, kind))
+
+    def read(self, tenant: str, session_id: str, up_to_seq: int | None = None) -> list[Entry]:
+        check_id("session_id", session_id)
+        with self._tenant_tx(tenant) as conn:
+            rows = conn.execute(
+                f"SELECT {SELECT_COLUMNS} FROM session_log_entries WHERE tenant_id = %s AND session_id = %s"
+                " AND seq <= %s ORDER BY seq",
+                (tenant, session_id, up_to_seq if up_to_seq is not None else 2**31 - 1),
+            ).fetchall()
+        return [self._entry(tenant, session_id, row) for row in rows]
+
+    def close_session(self, tenant: str, session_id: str, ended_at: datetime) -> None:
+        check_id("session_id", session_id)
+        with self._tenant_tx(tenant) as conn:
+            # The first end wins: a repeated call (an activity retry) must not restart the retention clock.
+            conn.execute(
+                "INSERT INTO session_log_sessions (tenant_id, session_id, ended_at) VALUES (%s, %s, %s)"
+                " ON CONFLICT (tenant_id, session_id) DO UPDATE SET ended_at = EXCLUDED.ended_at"
+                " WHERE session_log_sessions.ended_at IS NULL",
+                (tenant, session_id, ended_at),
+            )
+
+    def _select(self, conn, tenant: str, session_id: str, seq: int) -> Entry | None:
+        row = conn.execute(
+            f"SELECT {SELECT_COLUMNS} FROM session_log_entries WHERE tenant_id = %s AND session_id = %s AND seq = %s",
+            (tenant, session_id, seq),
+        ).fetchone()
+        return self._entry(tenant, session_id, row) if row else None
+
+    def _entry(self, tenant: str, session_id: str, row) -> Entry:
+        step, kind, attempt, key_id, payload, blob_ref = row
+        body = bytes(payload) if payload is not None else self._blobs.get(blob_ref)
+        plaintext = self._cipher.decrypt(tenant, key_id, body)
+        return Entry(tenant, session_id, step, Kind(kind), attempt, json.loads(plaintext))
+
+
+class SessionLogPurger:
+    """Deletes the sessions whose retention has run out. Runs as its own role, on a schedule, not in the executor."""
+
+    def __init__(self, dsn: str, blobs: BlobStore, config: SessionLogConfig, batch: int = 500):
+        self._blobs = blobs
+        self._config = config
+        self._batch = batch
+        self._pool = ConnectionPool(dsn, min_size=1, max_size=2, open=True)
+
+    def close(self) -> None:
+        self._pool.close()
+
+    def purge_expired(self, now: datetime) -> int:
+        """Returns how many sessions were deleted. Each tenant's own retention applies."""
+        with self._pool.connection() as conn:
+            tenants = [r[0] for r in conn.execute(
+                "SELECT DISTINCT tenant_id FROM session_log_sessions WHERE ended_at IS NOT NULL").fetchall()]
+        purged = 0
+        for tenant in tenants:
+            cutoff = now - timedelta(days=self._config.retention_days(tenant))
+            while True:
+                with self._pool.connection() as conn:
+                    sessions = [r[0] for r in conn.execute(
+                        "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND ended_at < %s LIMIT %s",
+                        (tenant, cutoff, self._batch)).fetchall()]
+                if not sessions:
+                    break
+                for session_id in sessions:
+                    # Blobs first: if the row delete then fails, the next run retries; nothing is orphaned.
+                    self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+                with self._pool.connection() as conn, conn.transaction():
+                    conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+                    conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+                purged += len(sessions)
+        return purged

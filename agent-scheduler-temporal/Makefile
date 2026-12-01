@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
+.PHONY: db-start db-stop db-migrate purge-session-log test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -115,3 +115,16 @@ demo:
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
 	$(PY) -m scripts.bench
+
+# ---- databases (Docker) ------------------------------------------------------------------------------
+# Postgres for the session log on localhost:5433. Run `make db-migrate` once after the first start.
+SESSION_LOG_OWNER_DSN := postgresql://postgres:dev@localhost:5433/session_log
+db-start:
+	docker compose up -d --wait session-log-db
+db-stop:
+	docker compose down
+db-migrate:
+	SESSION_LOG_MIGRATE_DSN=$(SESSION_LOG_OWNER_DSN) $(PY) -m alembic -c session_log/alembic.ini upgrade head
+# Run the executor with the session log on: export the three variables first, see session_log/factory.py.
+purge-session-log:
+	$(PY) -m session_log.purge

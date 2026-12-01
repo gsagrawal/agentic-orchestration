@@ -209,8 +209,10 @@ conversation there makes leaving Temporal costly (D2 lists "history grows too la
 - **Large-payload threshold is configuration**, not code. Default 64 KB; bodies over it go to the object store with a pointer in the row.
 - **Retention is 30 days after a session ends** by default, configurable per tenant. Legal hold overrides.
 
-**Store.** Postgres (partitioned by time) for entry rows keyed by `(session_id, seq)`, plus the object store
-for large bodies (threshold open, for example 64 KB) with a pointer in the row. Options considered:
+**Store.** Postgres for entry rows keyed by `(session_id, seq)`, plus the object store
+for large bodies (threshold in `config/session_log.toml`, default 64 KB) with a pointer in the row.
+Not partitioned by time (decided while building it): retention is per session and per tenant, which does not line
+up with time partitions, so the purge job deletes by session instead. Options considered:
 
 | Option | Fit | Concerns |
 |---|---|---|
@@ -286,6 +288,14 @@ Where it does fit: the **session log** (key-value by session id, TTL for retenti
 is accepted. It is also acceptable as the audit-writer's *buffer or index*, but not as the system of record.
 
 ---
+
+## 4a. Implementation status
+
+PR 1 (session log): store, Alembic migration, row-level security, two database roles, encryption with `key_id`,
+scrubbing, large-body threshold and retention in config, the purge job, Docker Postgres, and the executor writing
+three entries per tool step with idempotent, fenced writes. Not yet done, tracked as SLOG-1 and SLOG-2 in
+poc-vs-production.md: reading the context back from the log instead of the workflow history, logging denied calls
+and human messages, a real object store, and per-tenant keys.
 
 ## 5. Encryption keys (design)
 
