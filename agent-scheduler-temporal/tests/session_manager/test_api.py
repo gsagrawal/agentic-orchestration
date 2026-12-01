@@ -545,3 +545,24 @@ async def test_list_sessions__is_tenant_scoped(make_api):
         listed = {s["session_id"]: s for s in (await api.get("/sessions", headers=h)).json()["sessions"]}
     assert set(listed) == set(mine) and other not in listed
     assert all(s["status"] == "running" and s["started_by"] == "u1" for s in listed.values())
+
+
+async def test_a_session_id_cannot_be_started_twice_even_after_the_first_session_ended(env, tmp_path):
+    from temporalio.exceptions import WorkflowAlreadyStartedError
+
+    from agent_executor.activities import Activities as _Activities
+    from agent_executor.workflow import AgentSession as _AgentSession
+    from shared.agent import AgentVersion
+    from shared.contract import SessionInput
+
+    s_id = uniq("reuse")
+    acts = _Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")))
+    agent = AgentVersion("a", 1, [], [], 5, [{"do": "finish"}])
+    async with Worker(env.client, task_queue="q-reuse", workflows=[_AgentSession], activities=acts.all):
+        from session_manager.client.temporal_client import TemporalClient as _Client
+
+        client = _Client(env.client, "q-reuse")
+        await client.start(s_id, uniq("t"), "u1", agent, "go")
+        await env.client.get_workflow_handle(s_id).result()  # the session is over
+        with pytest.raises(WorkflowAlreadyStartedError):
+            await client.start(s_id, uniq("t"), "u1", agent, "go")  # the same id again: refused, not run

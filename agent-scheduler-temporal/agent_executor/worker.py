@@ -66,13 +66,18 @@ def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
     audit = audit_from_env()  # first: it can refuse to start, and then no connection pool has been opened yet
-    return Activities(
-        ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
-        FakeSandboxController(str(root / "sandbox.db")),
-        FakeNotifier(str(root / "notifier.db")),
-        session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
-        audit=audit,  # None unless AUDIT_FAKE_FILE is set
-    )
+    try:
+        return Activities(
+            ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
+            FakeSandboxController(str(root / "sandbox.db")),
+            FakeNotifier(str(root / "notifier.db")),
+            session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
+            audit=audit,  # None unless an audit publisher is configured
+        )
+    except BaseException:
+        if audit is not None:  # setting up the session log failed: do not leave a producer (and its buffered events) behind
+            audit.close()
+        raise
 
 
 async def run_worker(
@@ -92,6 +97,9 @@ async def run_worker(
         ):
             await stop.wait()
     finally:
+        # Activities do their blocking I/O in threads that cannot be interrupted. Let those finish before the connection pool and the
+        # audit producer are closed under them (a result entry or an audit event could otherwise be lost after the tool ran).
+        await asyncio.get_running_loop().shutdown_default_executor(timeout=30)
         acts.close()
 
 

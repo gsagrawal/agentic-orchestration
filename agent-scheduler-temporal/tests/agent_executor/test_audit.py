@@ -228,3 +228,31 @@ async def test_an_event_the_stream_will_never_take_is_not_reported_as_an_outage(
     with pytest.raises(ApplicationError) as e:
         await ActivityEnvironment().run(acts.audit_tool_call, call())
     assert e.value.type == "BadAuditEvent" and e.value.non_retryable  # the workflow tells the model "invalid entry", not "audit unavailable"
+
+
+def test_a_failure_setting_up_the_session_log_does_not_leave_the_audit_publisher_open(monkeypatch, tmp_path):
+    import agent_executor.worker as worker
+
+    closed = []
+
+    class Pub:
+        def close(self):
+            closed.append("audit")
+
+    monkeypatch.setattr(worker, "audit_from_env", lambda: Pub())
+    monkeypatch.setattr(worker, "session_log_from_env", lambda: (_ for _ in ()).throw(RuntimeError("SESSION_LOG_KEY is not set")))
+    with pytest.raises(RuntimeError, match="SESSION_LOG_KEY"):
+        worker.build_activities(str(tmp_path))
+    assert closed == ["audit"]
+
+
+async def test_arguments_that_cannot_be_made_into_json_fail_for_good_not_as_an_outage(tmp_path, sink):
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=sink)
+    deep = current = []
+    for _ in range(5000):
+        current.append([])
+        current = current[0]
+    for args in ({"a": 1, 2: "x"}, {"deep": deep}):  # mixed key types; absurd nesting
+        with pytest.raises(ApplicationError) as e:
+            await ActivityEnvironment().run(acts.audit_tool_call, call(args=args))
+        assert e.value.type == "BadAuditEvent" and e.value.non_retryable

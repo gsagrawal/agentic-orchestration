@@ -94,3 +94,21 @@ def test_the_writer_process_exits_non_zero_when_its_source_needs_a_person(audit_
             proc.kill()
         proc.stdout.close()
         proc.stderr.close()
+
+
+def test_the_verify_command_works_for_the_least_privileged_reader_with_no_head_check(audit_db, tmp_path):
+    from audit_writer.store import PostgresAuditStore
+
+    owner, writer_dsn, reader_dsn = audit_db
+    store = PostgresAuditStore(writer_dsn)
+    store.write_batch("s", [event(0), event(1)], "1", [])
+    store.close()
+    run = lambda *extra, dsn=reader_dsn: subprocess.run(
+        [sys.executable, "-m", "audit_writer.verify", "--tenant", "acme", *extra], cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "AUDIT_VERIFY_DSN": dsn, "PYTHONPATH": str(ROOT)})
+    ok = run("--no-head-check")
+    assert ok.returncode == 0 and "intact" in ok.stdout
+    assert run().returncode != 0  # without the flag the reader cannot read the heads: it says so instead of claiming success
+    with psycopg.connect(owner) as conn:
+        conn.execute("UPDATE audit_events SET reason = 'edited'")
+    assert run("--no-head-check").returncode == 1  # and a tampered chain is reported with a non-zero exit

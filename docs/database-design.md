@@ -323,6 +323,10 @@ refuses to skip events that expired before they were stored, and reports its lag
 one-shot topic creator. What was verified without a broker is listed in the PR; the tests that need one are skipped unless
 `TEST_KAFKA_BOOTSTRAP` is set.
 
+Session ids are unique for the life of the system (the manager makes them, and the Temporal client now rejects a second start under an
+id that was used, even after the first session ended): the session log and the audit trail key their records by session id, and a reused id
+would meet the first session's closed records.
+
 ## 5. Encryption keys (design)
 
 MVP uses shared keys (DESIGN.pdf); the target is per-tenant keys. Build the schema for the target now so

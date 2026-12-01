@@ -104,8 +104,8 @@ class Activities:
                 tenant=call.tenant, user=call.user, agent_id=call.agent_id, agent_version=call.agent_version,
                 session_id=call.session_id, step=call.step, log_point=LOG_POINT_AUTHORIZE, tool=call.tool,
                 decision=call.decision, reason=call.reason, args=call.args)
-        except ValueError as e:  # a malformed id or decision: retrying cannot help
-            raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
+        except (ValueError, TypeError, RecursionError) as e:  # a malformed id or decision, or arguments that cannot be made into JSON
+            raise ApplicationError(f"{type(e).__name__}: {e}", type="BadAuditEvent", non_retryable=True)  # retrying cannot help
         try:
             await asyncio.to_thread(self._audit.publish, event)  # blocking I/O: off the event loop
         except AuditRejected as e:  # the stream will never take this event: not an outage, and a retry cannot help
