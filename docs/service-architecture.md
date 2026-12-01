@@ -56,6 +56,8 @@ Why A: it's the faster build. Retries, human waits, deadlines, rate limits, pod-
 
 The cost: a third-party dependency (hosted and billed per use, or self-run) on the critical path of every session, and workflow code must follow Temporal's rules (deterministic, versioned when changed). Cost and vendor reliance are the reasons we'd leave.
 
+Implementation choices for the Temporal version, and what was rejected, are in [design-choices.md](design-choices.md).
+
 **Keeping it replaceable:** agent-session-manager reaches Temporal only through its own interface (start, respond, reject, cancel, status), and the Temporal-specific code sits in one adapter on each side. Moving to Option B means writing a second adapter, not changing clients or other services.
 
 **Not chosen:** LangGraph as the engine. Its checkpointing and `interrupt()` cover human waits, but durability is secondary to its purpose of defining agent graphs, and its scaled story leans on a commercial platform. A custom-built engine is Option B. Changing engines later is a re-platform, which is why Temporal sits behind our own interface.

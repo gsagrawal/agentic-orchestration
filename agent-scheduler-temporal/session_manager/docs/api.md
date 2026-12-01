@@ -39,5 +39,5 @@ either way. There is no idempotency key, so a client should `GET` before it post
 ## Who may do what
 
 Any user of the session's tenant can read its status. Only the user who started the session can reply,
-reject, message or stop. This is an assumption (see `DESIGN_CHOICES.md`). A session of another tenant
+reject, message or stop. This is an assumption (see `docs/design-choices.md` in the repo root). A session of another tenant
 looks like it does not exist (404).
