@@ -18,7 +18,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 with workflow.unsafe.imports_passed_through():
     from agent_executor.activities import Activities
     from agent_executor.models import (
-        AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall,
+        AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, LOG_UNAVAILABLE, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall,
     )
     from audit.models import DECISION_ALLOWED, DECISION_DENIED
     from shared.contract import (
@@ -223,7 +223,11 @@ class AgentSession:
                     except ActivityError as e:
                         if isinstance(e.cause, ApplicationError) and e.cause.non_retryable:
                             raise  # a data error such as an unknown tool: the session fails, as before
-                        result = self._gave_up(spec)  # the retries ran out
+                        if isinstance(e.cause, ApplicationError) and e.cause.type == LOG_UNAVAILABLE:
+                            # The session log was down before the tool ran: the call was not made.
+                            result = {"status": "error", "value": {"error": "session log unavailable: the call was not made"}}
+                        else:
+                            result = self._gave_up(spec)  # the retries ran out
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1

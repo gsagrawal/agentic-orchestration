@@ -202,7 +202,8 @@ class SessionLogPurger:
         # session row is what the purge looks for, so if a step fails the next run finds the session again and finishes:
         # nothing is orphaned, and no entry is left pointing at a deleted blob. A session that never ended keeps its row
         # (now marked ended) and is removed by the normal rule one retention period later: until then a straggler
-        # cannot bring it back to life.
+        # cannot bring it back to life. (After the row is gone a write from a worker that was away for longer than
+        # the whole retention period would register the session afresh; the active limit makes that implausible.)
         with self._pool.connection() as conn, conn.transaction():
             conn.execute("UPDATE session_log_sessions SET ended_at = %s WHERE tenant_id = %s AND session_id = ANY(%s) AND ended_at IS NULL",
                          (now, tenant, sessions))

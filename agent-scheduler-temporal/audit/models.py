@@ -1,11 +1,13 @@
 """One audit event. Plain data, no I/O. It carries metadata about a call (who, what, allowed or not), never a
 response body and never a credential value."""
 import json
+import re
 from dataclasses import asdict, dataclass, field
 
-from shared.ids import check_id
+from shared.ids import SAFE_ID, check_id
 from shared.scrub import scrub
 
+_EVENT_ID = re.compile(SAFE_ID.pattern.replace("{1,200}", "{1,400}"))
 LOG_POINT_AUTHORIZE = "executor.authorize"  # [log 1] in DESIGN.pdf: the executor's grant check, before dispatch
 DECISION_ALLOWED = "allowed"
 DECISION_DENIED = "denied"
@@ -28,8 +30,10 @@ class AuditEvent:
     args: dict = field(default_factory=dict)  # scrubbed; for a command tool this is the command
 
     def __post_init__(self):
-        for name in ("event_id", "tenant", "session_id"):
+        for name in ("tenant", "session_id"):
             check_id(name, getattr(self, name))
+        if not _EVENT_ID.fullmatch(self.event_id):  # composed from the session id and more, so it may be longer than an id
+            raise ValueError(f"audit event event_id {self.event_id!r} is empty or has characters that are not allowed")
         if self.decision not in (DECISION_ALLOWED, DECISION_DENIED):
             raise ValueError(f"unknown decision {self.decision!r}")
 

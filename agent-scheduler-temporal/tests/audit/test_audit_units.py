@@ -81,3 +81,9 @@ def test_several_processes_can_share_one_file_without_interleaving_lines(tmp_pat
     [p.join() for p in procs]
     events = FileAuditPublisher(path).read_all()  # every line parses: none was torn
     assert len(events) == 200 and len({e.event_id for e in events}) == 200
+
+
+def test_a_long_but_valid_session_id_still_makes_a_valid_event():
+    sid = "s" * 190
+    e = event(session_id=sid, event_id=f"{sid}:0:executor.authorize")  # the id is longer than a plain id may be
+    assert AuditEvent.from_json(e.to_json()) == e

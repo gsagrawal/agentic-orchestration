@@ -48,6 +48,9 @@ def test_scrub_removes_secrets(secret):
 def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
     prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
     assert scrub_text(prose) == prose
+    assert scrub_text("max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234") == "max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234"
+    assert scrub({"credentials": {"user": "bob", "pw": "hunter2hunter2", "port": 5432}, "secrets": ["abc123", 7], "tags": ["a"]}) == {
+        "credentials": {"user": REDACTED, "pw": REDACTED, "port": 5432}, "secrets": [REDACTED, 7], "tags": ["a"]}
     assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": "",
                   "access_token": "zzz", "token_count": 1234, "tokens_used": 5, "max_tokens": 1024}) == {
         "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": "",

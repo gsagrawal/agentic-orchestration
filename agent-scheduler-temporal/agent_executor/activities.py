@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agent_executor.models import HEARTBEAT_INTERVAL_S, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall
+from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditUnavailable
 from fakes.notifier import FakeNotifier
@@ -134,9 +134,16 @@ class Activities:
             # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
             # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
             # evidence that the effect may have happened.
-            await self._log_append(Entry(
-                call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
-                {"tool": call.tool, "args": call.args, "key": key}))
+            try:
+                await self._log_append(Entry(
+                    call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
+                    {"tool": call.tool, "args": call.args, "key": key}))
+            except ApplicationError:
+                raise  # stale attempt or ended session
+            except Exception as e:
+                # Retried like any infrastructure failure; if the retries run out the workflow reads this type and tells
+                # the model the call was not made (it was not), instead of "outcome unknown".
+                raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE) from e
         try:
             # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
             # heartbeat from the loop while it runs so Temporal can tell this worker is alive.

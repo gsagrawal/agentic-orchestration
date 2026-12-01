@@ -112,9 +112,25 @@ async def test_a_log_failure_after_the_effect_does_not_fail_the_call(acts, log):
 
 async def test_a_log_failure_before_the_effect_fails_the_call_before_anything_happens(acts, log):
     log.append = lambda entry: (_ for _ in ()).throw(RuntimeError("down"))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ApplicationError) as e:
         await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert e.value.type == "SessionLogUnavailable" and not e.value.non_retryable  # retried, then the workflow reads the type
     assert acts._tools.ledger.count("s1:0") == 0
+
+
+async def test_when_the_log_stays_down_the_model_is_told_the_call_was_not_made_not_outcome_unknown(env, tmp_path, log):
+    log.append = lambda entry: (_ for _ in ()).throw(RuntimeError("down")) if entry.kind is Kind.TOOL_REQUEST else InMemorySessionLog.append(log, entry)
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    tools = ToolService(str(tmp_path / "t.db"))
+    acts = Activities(tools, FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    script = [tool("send_email", to="x"), {"do": "finish"}]  # not idempotent: "outcome unknown" would be the wrong answer
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    [reply] = [h for h in result.history if h["role"] == "tool"]
+    assert reply["status"] == "error" and "was not made" in reply["value"]["error"]
+    assert tools.ledger.counts() == {}
 
 
 async def test_a_retry_after_a_finished_tool_call_returns_the_same_result_without_a_second_effect(acts, log):
