@@ -76,3 +76,21 @@ def test_the_writer_chooses_its_source_from_the_environment(monkeypatch, tmp_pat
         assert source.source_id == "kafka:audit-events"
     finally:
         source.close()
+
+def test_the_writer_process_exits_non_zero_when_its_source_needs_a_person(audit_db, tmp_path):
+    owner, writer_dsn, _ = audit_db
+    path = str(tmp_path / "audit.jsonl")
+    FileAuditPublisher(path).publish(event(0))
+    env = {**os.environ, "AUDIT_FAKE_FILE": path, "AUDIT_WRITER_DSN": writer_dsn, "PYTHONPATH": str(ROOT)}
+    proc = subprocess.Popen([sys.executable, "-m", "audit_writer.main", "--poll-interval", "0.05"], cwd=ROOT, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert wait_for(lambda: count(owner) == 1)
+        open(path, "wb").close()  # truncated while it runs
+        assert proc.wait(timeout=20) == 1  # it stopped, loudly, instead of staying up and storing nothing
+        assert "needs a person" in proc.stderr.read() or "audit writer stopped" in proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.stderr.close()

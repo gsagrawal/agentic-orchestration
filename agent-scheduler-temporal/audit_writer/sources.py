@@ -11,7 +11,12 @@ from audit.models import AuditEvent
 
 
 class SourceError(Exception):
-    """The source is in a state the writer cannot read past (for example the file shrank). Needs a person."""
+    """The source could not be read right now (a broker hiccup, a missing topic). The writer retries with backoff."""
+
+
+class SourceFatal(SourceError):
+    """The source is in a state the writer must not read past (the file was replaced or truncated, events expired before they were
+    stored). Retrying cannot help and carrying on could skip or repeat events silently: the writer stops and a person decides."""
 
 
 @dataclass
@@ -24,6 +29,7 @@ class DeadLetter:
 @dataclass
 class Batch:
     events: list[AuditEvent] = field(default_factory=list)
+    positions: list[str] = field(default_factory=list)  # where each event was read from (parallel to events), for dead letters
     dead_letters: list[DeadLetter] = field(default_factory=list)
     next_position: str | None = None  # None: nothing was read, keep the old position
 
@@ -48,15 +54,24 @@ class FileSource:
         self.source_id = f"file:{self.path}"
 
     def read(self, position: str | None, max_events: int) -> Batch:
-        start = int(position or 0)
+        stored_inode, _, stored_offset = (position or "").rpartition(":")
+        start = int(stored_offset or 0)
         try:
-            size = os.path.getsize(self.path)
+            stat = os.stat(self.path)
         except FileNotFoundError:
+            if start:
+                raise SourceFatal(f"{self.path} is gone but the writer had read {start} bytes of it")
             return Batch()  # the publisher has not written anything yet
-        if size < start:
-            raise SourceError(f"{self.path} is smaller ({size}) than the stored position ({start}): it was truncated or replaced")
+        if stored_inode and int(stored_inode) != stat.st_ino:
+            raise SourceFatal(f"{self.path} is a different file from the one the stored position belongs to (rotated or replaced)")
+        if stat.st_size < start:
+            raise SourceFatal(f"{self.path} is smaller ({stat.st_size}) than the stored position ({start}): it was truncated")
         batch, offset = Batch(), start
         with open(self.path, "rb") as f:
+            if start:
+                f.seek(start - 1)
+                if f.read(1) != b"\n":  # a position is always just after a newline
+                    raise SourceFatal(f"{self.path}: the stored position {start} is not at the start of a line")
             f.seek(start)
             while len(batch) < max_events:
                 line = f.readline()
@@ -69,9 +84,10 @@ class FileSource:
                     continue
                 try:
                     batch.events.append(AuditEvent.from_json(text))
+                    batch.positions.append(here)
                 except (ValueError, TypeError, KeyError) as e:  # bad JSON, a missing field, an invalid value
                     batch.dead_letters.append(DeadLetter(here, text[:10_000], f"{type(e).__name__}: {e}"))
-        batch.next_position = str(offset) if offset != start else None
+        batch.next_position = f"{stat.st_ino}:{offset}" if offset != start else None
         return batch
 
     def close(self) -> None:
