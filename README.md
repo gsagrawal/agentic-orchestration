@@ -68,6 +68,8 @@ recorded too.
 
 The stream is behind the `AuditPublisher` interface (`audit/publisher.py`). The only implementation so far is a fake that
 appends one JSON line per event to a file; turn it on with `AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start`.
+Without it the executor runs unaudited and says so in its log; with `AUDIT_REQUIRED=1` (the setting for a real deployment) a worker
+without a publisher refuses to start.
 A separate service that stores the events in Postgres, and a Kafka publisher, come next
 ([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
 

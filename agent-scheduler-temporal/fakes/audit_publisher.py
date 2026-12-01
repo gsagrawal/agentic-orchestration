@@ -40,10 +40,18 @@ class FileAuditPublisher:
             raise AuditUnavailable(f"could not write {self.path}: {e}") from e
 
     def read_all(self) -> list[AuditEvent]:
+        """The events in the file, for tests. A line that is not an event (a torn write) is skipped, as the audit writer keeps
+        such a line aside as a dead letter instead of stopping on it."""
         if not os.path.exists(self.path):
             return []
+        events = []
         with open(self.path, "rb") as f:
-            return [AuditEvent.from_json(l.decode()) for l in f.read().splitlines() if l.strip()]
+            for line in f.read().splitlines():
+                try:
+                    events.append(AuditEvent.from_json(line.decode()))
+                except (ValueError, TypeError, KeyError):
+                    continue
+        return events
 
     def close(self) -> None:
         pass

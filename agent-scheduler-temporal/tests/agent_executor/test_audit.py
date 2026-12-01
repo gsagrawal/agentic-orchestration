@@ -185,3 +185,12 @@ def test_a_worker_without_audit_configured_says_so(monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         assert audit_from_env() is None
     assert "NOT being audited" in caplog.text
+
+
+def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monkeypatch):
+    from agent_executor.worker import audit_from_env
+
+    monkeypatch.delenv("AUDIT_FAKE_FILE", raising=False)
+    monkeypatch.setenv("AUDIT_REQUIRED", "1")
+    with pytest.raises(RuntimeError, match="AUDIT_REQUIRED"):
+        audit_from_env()

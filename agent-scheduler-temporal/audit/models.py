@@ -59,7 +59,8 @@ def make_event(*, event_id, ts, tenant, user, agent_id, agent_version, session_i
                reason="", args=None) -> AuditEvent:
     """Builds an event, scrubbing the arguments (credential names are fine, values never)."""
     # The tool name of a denied call comes from the model, so it is stored as text (cut to a sane length), not trusted.
-    return AuditEvent(event_id, ts, tenant, user, agent_id, agent_version, session_id, step, log_point, str(tool)[:300],
+    return AuditEvent(event_id, str(ts)[:64], tenant, str(user)[:200], str(agent_id)[:200], agent_version, session_id, step, log_point,
+                      str(tool)[:300],
                       decision, str(reason)[:300], bound_args(scrub(args or {})))
 
 

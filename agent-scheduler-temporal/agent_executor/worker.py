@@ -47,6 +47,8 @@ def audit_from_env():
     and a warning says so, because a forgotten variable would otherwise mean unrecorded tool calls."""
     path = os.environ.get("AUDIT_FAKE_FILE")
     if not path:
+        if os.environ.get("AUDIT_REQUIRED") == "1":  # the strict mode for a real deployment: no audit, no worker
+            raise RuntimeError("AUDIT_REQUIRED=1 but no audit publisher is configured (AUDIT_FAKE_FILE)")
         logging.getLogger("agent_executor").warning("AUDIT_FAKE_FILE is not set: tool calls are NOT being audited")
         return None
     return FileAuditPublisher(path)

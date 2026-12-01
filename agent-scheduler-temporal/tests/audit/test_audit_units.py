@@ -120,3 +120,17 @@ def test_a_failed_write_is_taken_back(tmp_path, monkeypatch):
     with pytest.raises(AuditUnavailable):
         pub.publish(event(1))
     assert (tmp_path / "audit.jsonl").stat().st_size == size  # nothing partial is left behind
+
+
+def test_read_all_skips_a_torn_line_instead_of_failing(tmp_path):
+    pub = FileAuditPublisher(str(tmp_path / "a.jsonl"))
+    pub.publish(event(0))
+    with open(pub.path, "ab") as f:
+        f.write(b'{"event_id": "torn')
+    pub.publish(event(1))
+    assert [e.step for e in pub.read_all()] == [0, 1]
+
+
+def test_an_oversized_user_or_agent_id_is_cut_not_trusted():
+    e = event(user="u" * 5000, agent_id="a" * 5000)
+    assert len(e.user) == 200 and len(e.agent_id) == 200

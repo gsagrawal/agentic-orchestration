@@ -130,8 +130,8 @@ class Activities:
         which rises on every retry, so the tool service can fence an older attempt."""
         key = f"{call.session_id}:{call.step}"
         attempt = activity.info().attempt
-        logging = self._logging(call.tenant, call.session_id)
-        if logging:
+        log_on = self._logging(call.tenant, call.session_id)
+        if log_on:
             # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
             # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
             # evidence that the effect may have happened.
@@ -164,7 +164,7 @@ class Activities:
             running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
             raise
         outcome = {"status": result.status, "value": result.value}
-        if logging:
+        if log_on:
             try:
                 # The log keeps a scrubbed copy; the workflow gets the real result, so turning the log on changes nothing
                 # for the agent.
