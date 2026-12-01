@@ -50,6 +50,25 @@ Upper bound: sustained peak, 24/7. Real average load will be lower.
 | Isolation | per tenant | per tenant, strict |
 | Retention | short: resume and debug window (open) | long: see section 2 |
 
+### 1.3a Session log vs audit log
+
+The two overlap in content but differ in purpose, reader and guarantees.
+
+| | Session log | Audit log |
+|---|---|---|
+| Purpose | Let the agent continue: resume, replay, debug | Prove who did what: compliance and security |
+| Content | Full content: model messages, tool arguments and outputs | Metadata: tenant, agent, user, session, step, tool or command, decision (allowed/denied), outcome, credential name. No response bodies |
+| Size per entry | Large (~10 KB, est.) | Small (~1 KB, est.) |
+| Written by | Executor only | Executor, proxy and sandbox exec log |
+| Read by | Executor only | Auditors, security |
+| Mutable | Deleted when retention ends | Never |
+| Retention | Short | Long |
+
+"Show me every command agent X ran last Tuesday" is an **audit** query. The session log cannot answer it
+reliably: sandbox code calls the proxy directly and never passes through the executor (DESIGN.pdf), so only
+the proxy's audit entry records those calls; denied calls are missing; and the session log is mutable,
+executor-controlled and short-lived, so it is not evidence.
+
 ### 1.4 Requirements the options are judged against
 
 1. Sustain ~5,000 writes/s on audit at 10x without losing an entry.
@@ -72,8 +91,8 @@ HIPAA 6 years, SOX/financial 7 years, FedRAMP about 1 year. Confirm with complia
 
 | # | Call | Status |
 |---|---|---|
-| DB-1 | Audit entries are streamed (Kafka or SQS) and a separate writer service persists them | **Decided** (direction); broker open |
-| DB-2 | Audit store engine | Open, lean: ClickHouse hot + S3 Object Lock cold |
+| DB-1 | Audit entries are streamed (Kafka or SQS) and separate consumer services persist them | **Decided** (direction); broker open, lean Kafka |
+| DB-2 | Audit store: two independent consumers of the same stream. **Postgres consumer built first**; S3 Parquet archive consumer is future work (tracked as AUDIT-3) | **Decided** (sequencing); ClickHouse is a later third consumer |
 | DB-3 | Session log store | Open, lean: Postgres (partitioned) + object store for large payloads |
 | DB-4 | Retention is per tenant, tiered, with legal hold | Proposed |
 | DB-5 | DynamoDB as primary store | Not chosen as primary; see section 4 |
@@ -90,8 +109,17 @@ Why this is good: producers never depend on audit-store health or latency, the b
 Consequences to design for (these are the risks of streaming an audit log):
 
 1. **Audit before effect.** DESIGN.pdf writes [log 1] before dispatch. With streaming, the producer must
-   wait for a broker ack (Kafka `acks=all`) before the call proceeds, and **fail closed** if it cannot
-   publish. "Fire and forget" would let a command run with no record.
+   wait for the **broker's** ack (Kafka `acks=all`), never for the audit writer, before the call proceeds.
+   Calling `produce()` alone only buffers in memory, so a crash or broker outage could lose the entry
+   after the effect happened. Fail closed if the broker cannot confirm. The entry written *after* the
+   effect (the result) cannot be undone, so retry publishing until it succeeds rather than failing the call.
+   Failure handling:
+
+   | Failure | Behaviour | Fail the run? |
+   |---|---|---|
+   | Audit writer bug or down | Messages stay in the broker; fix and replay; alert on consumer lag | No |
+   | Broker unreachable | Call has not run yet; Temporal activity retry with backoff | Not at once; only if the outage outlasts a set limit |
+   | Writer lag beyond broker retention | Messages could expire unread | Alert early; keep retention far above repair time |
 2. **At-least-once delivery.** Duplicates are normal (Temporal retries, consumer restarts). Give every
    entry a deterministic id, for example `hash(idempotency_key, attempt, log_point)`, and dedupe at the writer.
 3. **Ordering.** Key the stream by `tenant_id` + `session_id` so one session's entries stay in order.
@@ -119,19 +147,49 @@ stream than SQS's lower operating burden. SQS is acceptable for the POC or if th
 accepts that there is no replay and one consumer. The broker is itself a new stateful system on the
 critical path, which cuts against the design's "reuse existing machinery" instinct; weigh that.
 
-### DB-2. Audit store engine (options)
+### DB-2. Audit store: two consumers of one stream
+
+Decision: run **independent consumers** on the same topic. Producers do not change when one is added.
+
+| Consumer | Role | Status |
+|---|---|---|
+| **Postgres consumer** | Last ~90 days, fast queries by tenant, agent, user and time | **Build first** |
+| **S3 Parquet archive consumer** | Immutable record (Object Lock), long retention up to 7 years | **Future work (AUDIT-3)** |
+| ClickHouse consumer | Heavy or frequent analytics | Later, only if needed |
+
+**Postgres consumer.** Insert and offset commit in one transaction, `ON CONFLICT DO NOTHING` on the
+deterministic entry id for dedupe. Partition by day, index on `(tenant_id, agent_id, ts)`. Immutability
+rests on role grants (INSERT/SELECT only) and the per-tenant hash chain, not WORM, so it is not the
+long-term compliance record. Estimated volume: the upper bound is ~43M rows/day; at an assumed 20% of
+peak that is ~8M/day, ~700M rows over 90 days, which partitioned Postgres can hold (est., measure first).
+
+**S3 Parquet archive consumer (future).** S3 objects are immutable and Parquet cannot be appended to, so
+the consumer buffers a window (for example 1 min or 128 MB), writes one new file per batch under
+`audit/tenant=X/date=YYYY-MM-DD/<topic>-<partition>-<offset-range>.parquet`, and commits the Kafka
+offset only after the upload. Deterministic file names plus S3 conditional writes (`If-None-Match`)
+make retries idempotent. Costs: entries are visible only after a flush (minutes), small files need later
+compaction, and per-tenant partitioning creates many small files for quiet tenants. The Kafka Connect S3
+sink does the batching, partitioning and offset commits without custom code and can write Parquet.
+Iceberg on top adds compaction and table semantics but more to run; defer. Store on S3 with Object Lock
+(or GCS bucket lock / MinIO if portability is needed). Once this consumer exists, Kafka retention can
+be days instead of long.
+
+Snowflake is not recommended: audit data would leave the perimeter (FR12/NFR4), adds a vendor, and is the
+most costly option for a store queried occasionally.
+
+Engine options considered:
 
 | Option | Fit | Concerns |
 |---|---|---|
-| **ClickHouse** (hot) + **S3 Object Lock, Parquet** (cold) | Handles 5k+/s, compresses well, fast time-range and tenant queries, cheap cold tier | Not transactional; run and operate a cluster. Object Lock needs S3 or a compatible store |
-| **PostgreSQL** (partitioned by day) | Familiar, transactional, easy role-based append-only, good at 1x | About 40M rows/day makes retention costly; fine only with short hot windows and drop-partition |
+| **ClickHouse** (hot) + **S3 Object Lock, Parquet** (cold) | Handles 5k+/s, compresses well, fast time-range and tenant queries, cheap cold tier | Not transactional; run and operate a cluster. Object Lock needs S3 or a compatible store. Deferred until analytics need it |
+| **PostgreSQL** (partitioned by day) | Familiar, transactional, easy role-based append-only, good at 1x | About 40M rows/day (upper bound) makes retention costly; fine with a short hot window and drop-partition. **First consumer** |
 | **OpenSearch/Elasticsearch** | Strong search | Costly at this volume, weaker durability story, better as a search index than the system of record |
 | **DynamoDB** | Scales writes with no operations | See section 4 |
 | **Cassandra/ScyllaDB** | Write-heavy, portable | Ad-hoc audit queries need tables designed per query; no analytics |
 | **Managed log/SIEM (Splunk, Datadog)** | Search and alerting built in | Very expensive at this volume; data leaves the perimeter (FR12/NFR4) |
 
-Lean: **ClickHouse hot + S3 Object Lock cold**, fed by the DB-1 writer. Use Postgres for the POC and 1x
-if retention is short.
+Sequencing: Postgres consumer first, S3 Parquet archive consumer next (AUDIT-3), ClickHouse only if
+analytics demand it.
 
 ### DB-3. Session log store (options)
 

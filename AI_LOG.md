@@ -24,6 +24,7 @@
 | 11 | Build the scheduler and runtime on Temporal with tests, review the PR and fix issues until satisfied, then refactor into a proper structure. | The code, bug fixes it found itself, and many tests covering all scenarios. | Accepted, with a note that the design still needs improving. |
 | 12 | Improve the code design and write more demo cases (I gave explicit asks for each). | It made the design changes and generated the demo cases. | Accepted. |
 | 13 | Final review of the code and design. | Suggested several small changes and pointed out a few missing pieces. | Reviewed them and fixed them (15 minutes). |
+| 14 | Design the database for the session log and audit log: scale numbers, options, and whether the audit writer should be Postgres or Parquet on S3. | It estimated the load from the design's numbers, then corrected itself after I questioned it: audit does not need ClickHouse or Snowflake yet, and the agent waits for the broker's ack, not the writer's. It explained why S3 cannot be appended to and what a Parquet writer needs. | Chose two independent consumers of one stream: build the Postgres consumer first, and leave the S3 Parquet archive for later. Wrote it up in docs/database-design.md. |
 
 ## Three places I overrode or corrected AI output
 
