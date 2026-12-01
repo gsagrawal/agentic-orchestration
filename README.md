@@ -56,10 +56,10 @@ Demos (each prints what it did and checks the result):
 | `make demo-single` | Starts the three servers, runs one session over HTTP, checks it finished and no tool effect happened twice (servers stay up) |
 | `make demo-hitl` | A session that asks a human, waits with no tool run, refuses another user's reply (403), and finishes after the right user's reply |
 | `make demo-reject` / `demo-stop` / `demo-messages` | A human rejects, stops, or sends a message to a waiting session |
-| `make demo-kill` | A worker is killed mid tool call; another worker takes the session over |
+| `make demo-kill` | A worker is killed mid tool call; the session still shows as running, and another worker takes it over |
 | `make demo-zombie` | A worker is frozen mid tool call, another finishes, and the frozen worker's late write is rejected |
 | `make demo-hang` | A tool call never ends; it times out, the model is told, and the session carries on |
-| `make demo-waiting` | 500 sessions waiting for a human cost nothing; one is answered |
+| `make demo-waiting` | 500 sessions waiting for a human cost nothing; `GET /sessions` lists them, and one is answered |
 
 The Temporal servers (the test server and the dev server) are downloaded by the `temporalio` package
 the first time they are used (`WorkflowEnvironment.start_time_skipping()` and `.start_local()`). You need
@@ -243,7 +243,7 @@ the code, and a test fails if it is out of date (`make docs` refreshes it).
 - **No idempotency key on `POST /sessions`.** After a `202`, a client that simply posts again could start
   a second session. It should `GET` the session first. Building the workflow id from a key the client
   supplies would make a retry safe. This is not built.
-- **No list endpoint.** A caller needs the session id. `GET /sessions/{id}` gives one session's status.
+- **The list endpoint has no paging.** `GET /sessions` lists the caller's tenant's sessions, newest first, up to 1000 (`?limit=`), with id, who started it and status but no counters. A tenant with more than 1000 sessions cannot see the older ones. It reads Temporal's visibility store, so it can lag a moment behind a start.
 
 ### History and size
 
@@ -309,6 +309,7 @@ compete for the same CPU. They are not capacity numbers.
 | A start that fails in an unclear way (lost response, timeout, cancelled request): the session still counts and can still be reached. Errors are sorted correctly (checked with a stub client). | `tests/session_manager/test_api.py`, `tests/session_manager/test_temporal_client_errors.py` |
 | Active-run limit: enforced inside the workflow (sandbox stopped, waits capped, deadline kept across continue-as-new). The backstop is set longer and ends a session that nothing runs. | `tests/agent_executor/test_limits.py`, `tests/session_manager/test_api.py` |
 | Timers and caps: the poison script and the step cap, the waiting timer, waiting holds no worker, a multi-day wait works with the defaults, continue-as-new | `tests/agent_executor/test_workflow.py`, `tests/agent_executor/test_limits.py` |
+| List a tenant's sessions: only its own, newest first, limit honoured, bad input refused | `tests/session_manager/test_api.py`, `tests/session_manager/test_manager_without_temporal.py` |
 | Status endpoint for every ending, counters (calls, carried through continue-as-new), and status of a session with a large history | `tests/session_manager/test_api.py`, `tests/agent_executor/test_workflow.py` |
 | Retries: a tool error goes to the model and is not retried. Infrastructure errors are retried up to a maximum, then `error` or `outcome unknown` depending on the tool. | `tests/agent_executor/test_workflow.py` |
 | The manager and API run without Temporal, against an in-memory engine. The manager side imports no executor or Temporal code. | `tests/session_manager/test_manager_without_temporal.py`, `tests/architecture/test_boundaries.py` |
