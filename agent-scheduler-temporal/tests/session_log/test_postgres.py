@@ -8,7 +8,7 @@ import pytest
 from session_log.blobs import LocalBlobStore
 from session_log.config import SessionLogConfig
 from session_log.crypto import Cipher, SharedKeyProvider
-from session_log.models import Entry, Kind, StaleAttempt
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt
 from session_log.postgres import PostgresSessionLog, SessionLogPurger
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -65,11 +65,16 @@ def test_bodies_are_encrypted_in_the_database(parts):
     assert b"plainly-visible-text" not in bytes(payload) and key_id == "shared-1"
 
 
-def test_secrets_are_scrubbed_before_they_are_stored(parts):
+def test_tool_output_is_scrubbed_but_model_replies_and_requests_are_stored_exactly(parts):
     log, *_ = parts
-    stored = log.append(entry(out="done, api_key=hunter22hunter"))
-    assert "hunter22hunter" not in str(stored.payload)
-    assert "hunter22hunter" not in str(log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload)
+    result = log.append(entry(kind=Kind.TOOL_RESULT, out="done, api_key=hunter22hunter"))
+    assert "hunter22hunter" not in str(result.payload)
+    assert "hunter22hunter" not in str(log.get("acme", "s1", 0, Kind.TOOL_RESULT).payload)
+    # What the platform replays must be exact: a tool argument that looks like a secret is still the argument.
+    request = log.append(entry(kind=Kind.TOOL_REQUEST, args={"token": "token=abc12345"}))
+    reply = log.append(entry(kind=Kind.MODEL_REPLY, step=1, action={"args": {"q": "api_key=abc12345"}}))
+    assert request.payload == {"args": {"token": "token=abc12345"}}
+    assert log.get("acme", "s1", 1, Kind.MODEL_REPLY).payload == reply.payload == {"action": {"args": {"q": "api_key=abc12345"}}}
 
 
 def test_a_large_body_goes_to_the_object_store_and_reads_back(parts):
@@ -148,6 +153,35 @@ def test_retention_deletes_only_sessions_ended_longer_ago_than_the_tenants_perio
     assert len(log.read("acme", "recent")) == 1 and len(log.read("long", "mid")) == 1 and len(log.read("acme", "open")) == 1
     assert blobs.delete_prefix("acme/old/") == 0 and blobs.delete_prefix("long/older/") == 0  # blobs gone too
     assert purger.purge_expired(NOW) == 0
+
+
+def test_an_ended_session_refuses_new_entries_and_leaves_no_orphan_blob(parts, tmp_path):
+    log, _, _, _ = parts
+    log.append(entry(session="done"))
+    log.close_session("acme", "done", NOW)
+    with pytest.raises(SessionClosed):
+        log.append(entry(session="done", step=1, v="z" * 500))  # even a large one: its blob must not be left behind
+    assert [p for p in (tmp_path / "blobs").rglob("*") if p.is_file()] == []
+
+
+def test_two_writers_with_the_same_attempt_number_cannot_damage_each_others_blob(parts):
+    log, *_ = parts
+    first = log.append(entry(attempt=1, v="a" * 500))
+    second = log.append(entry(attempt=1, v="b" * 500))  # same attempt number: the first write still wins
+    assert first.payload == second.payload == {"v": "a" * 500}
+    assert log.get("acme", "s1", 0, Kind.MODEL_REPLY).payload == {"v": "a" * 500}  # and its blob is intact
+
+
+def test_a_session_that_never_ended_is_purged_after_retention_plus_the_grace_period(parts, pg_db):
+    log, purger, blobs, owner = parts
+    log.append(entry(session="killed", v="k" * 500))
+    with psycopg.connect(owner) as conn:  # pretend it started 44 days ago (30 retention + 14 grace = 44)
+        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=43),))
+    assert purger.purge_expired(NOW) == 0
+    with psycopg.connect(owner) as conn:
+        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=45),))
+    assert purger.purge_expired(NOW) == 1
+    assert log.read("acme", "killed") == [] and blobs.delete_prefix("acme/killed/") == 0
 
 
 def test_closing_a_session_twice_keeps_the_first_end(parts):

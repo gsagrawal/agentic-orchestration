@@ -23,6 +23,10 @@ def seq_for(step: int, kind: Kind) -> int:
     return step * SEQ_SLOTS_PER_STEP + _KIND_ORDER[kind]
 
 
+class SessionClosed(Exception):
+    """The session has ended: nothing may be added to it (its retention clock is running)."""
+
+
 class StaleAttempt(Exception):
     """A newer attempt already wrote this entry: the caller is a worker that was replaced and must stop."""
 

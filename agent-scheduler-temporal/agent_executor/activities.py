@@ -13,7 +13,7 @@ from agent_executor.models import HEARTBEAT_INTERVAL_S, HumanRequest, ModelReque
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from session_log.models import Entry, Kind, StaleAttempt as LogStaleAttempt
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt
 from session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
@@ -53,6 +53,8 @@ class Activities:
         except LogStaleAttempt as e:
             # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
             raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
+        except SessionClosed as e:
+            raise ApplicationError(str(e), type="SessionClosed", non_retryable=True)
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
@@ -70,6 +72,7 @@ class Activities:
     @activity.defn
     async def close_session_log(self, end: SessionEnd) -> None:
         if self._log is not None:
+            self._require_tenant(end.tenant)
             await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn

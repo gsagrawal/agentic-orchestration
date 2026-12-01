@@ -9,7 +9,7 @@ class SessionLog(Protocol):
     def append(self, entry: Entry) -> Entry:
         """Writes the entry unless one with the same (tenant, session, seq) exists, and returns the stored one.
         Idempotent: a retry gets back what the first attempt wrote. Raises StaleAttempt if the stored entry
-        was written by a newer attempt."""
+        was written by a newer attempt, and SessionClosed if the session has ended."""
 
     def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None: ...
 

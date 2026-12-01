@@ -100,7 +100,7 @@ def test_blob_store_round_trip_delete_and_traversal(tmp_path):
 
 def test_config_file_is_loaded_and_checked(tmp_path):
     cfg = load_config()  # the shipped config/session_log.toml
-    assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30
+    assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30 and cfg.unclosed_grace_days == 14
     custom = tmp_path / "c.toml"
     custom.write_text("[payload]\nthreshold_bytes = 100\n[retention]\ndefault_days = 7\n[retention.tenants]\nacme = 90\n")
     cfg = load_config(custom)

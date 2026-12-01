@@ -35,10 +35,12 @@ STATEMENTS = [
     """CREATE TABLE session_log_sessions (
          tenant_id  text NOT NULL,
          session_id text NOT NULL,
+         started_at timestamptz NOT NULL DEFAULT now(),
          ended_at   timestamptz,
          PRIMARY KEY (tenant_id, session_id)
        )""",
     "CREATE INDEX session_log_sessions_ended ON session_log_sessions (tenant_id, ended_at) WHERE ended_at IS NOT NULL",
+    "CREATE INDEX session_log_sessions_open ON session_log_sessions (tenant_id, started_at) WHERE ended_at IS NULL",
     "GRANT SELECT, INSERT ON session_log_entries TO session_log_app",
     "GRANT SELECT, INSERT, UPDATE ON session_log_sessions TO session_log_app",
     "GRANT SELECT, DELETE ON session_log_entries, session_log_sessions TO session_log_retention",

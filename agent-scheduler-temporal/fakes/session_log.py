@@ -2,10 +2,12 @@
 
 For tests that run in one process. It keeps what Postgres would reject or hide: one entry per (tenant, session,
 seq), first writer wins, a stale attempt is refused, and a tenant sees only its own sessions."""
+import dataclasses
 import threading
 from datetime import datetime
 
-from session_log.models import Entry, Kind, StaleAttempt, check_id, seq_for
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
+from session_log.scrub import scrub
 
 
 class InMemorySessionLog:
@@ -16,7 +18,11 @@ class InMemorySessionLog:
 
     def append(self, entry: Entry) -> Entry:
         key = (entry.tenant, entry.session_id, entry.seq)
+        if entry.kind is Kind.TOOL_RESULT:  # as the real log does: only tool output is scrubbed
+            entry = dataclasses.replace(entry, payload=scrub(entry.payload))
         with self._lock:
+            if (entry.tenant, entry.session_id) in self.ended:
+                raise SessionClosed(entry.session_id)
             existing = self._entries.get(key)
             if existing is None:
                 self._entries[key] = entry

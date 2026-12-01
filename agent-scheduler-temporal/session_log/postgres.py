@@ -7,6 +7,7 @@ Every transaction of the app role first sets `app.tenant_id`; a policy lets it s
 bug in the shared loop code that asks for another tenant's session finds nothing instead of someone's data.
 """
 import json
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
@@ -15,7 +16,7 @@ from psycopg_pool import ConnectionPool
 from session_log.blobs import BlobStore
 from session_log.config import SessionLogConfig
 from session_log.crypto import Cipher
-from session_log.models import Entry, Kind, StaleAttempt, check_id, seq_for
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
 from session_log.scrub import scrub
 
 INSERT_ENTRY = """
@@ -48,29 +49,47 @@ class PostgresSessionLog:
             yield conn
 
     def append(self, entry: Entry) -> Entry:
-        stored_payload = scrub(entry.payload)
+        # Only tool output can carry a secret nobody put there on purpose; a model reply and a tool request are
+        # what the platform must replay exactly, so they are stored as they are.
+        stored_payload = scrub(entry.payload) if entry.kind is Kind.TOOL_RESULT else entry.payload
         plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
         key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext)
         blob_ref = None
         if len(plaintext) > self._threshold:
-            # The attempt is in the key, so a replaced worker's late write cannot overwrite the winner's blob.
-            blob_ref = f"{blob_prefix(entry.tenant, entry.session_id)}{entry.seq}-{entry.attempt}"
+            # Unique per write: a concurrent writer with the same attempt number must never share (or delete) our blob.
+            blob_ref = f"{blob_prefix(entry.tenant, entry.session_id)}{entry.seq}-{entry.attempt}-{uuid.uuid4().hex[:12]}"
             self._blobs.put(blob_ref, ciphertext)
-        with self._tenant_tx(entry.tenant) as conn:
-            cur = conn.execute(INSERT_ENTRY, (
-                entry.tenant, entry.session_id, entry.seq, entry.step, entry.kind.value, entry.attempt, key_id,
-                None if blob_ref else ciphertext, blob_ref, len(plaintext),
-            ))
-            if cur.rowcount == 1:
-                return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, stored_payload)
-            existing = self._select(conn, entry.tenant, entry.session_id, entry.seq)
-        if blob_ref:
-            self._blobs.delete_prefix(blob_ref)  # our blob lost the race; remove the orphan
+        written = False
+        try:
+            with self._tenant_tx(entry.tenant) as conn:
+                self._check_open(conn, entry)
+                cur = conn.execute(INSERT_ENTRY, (
+                    entry.tenant, entry.session_id, entry.seq, entry.step, entry.kind.value, entry.attempt, key_id,
+                    None if blob_ref else ciphertext, blob_ref, len(plaintext),
+                ))
+                written = cur.rowcount == 1
+                existing = None if written else self._select(conn, entry.tenant, entry.session_id, entry.seq)
+        finally:
+            if blob_ref and not written:
+                self._blobs.delete_prefix(blob_ref)  # lost the race, or failed: no row points at this blob
+        if written:
+            return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, stored_payload)
         if existing is None:  # cannot happen unless the row was deleted between the two statements
             raise RuntimeError("the entry vanished while being written")
         if existing.attempt > entry.attempt:
             raise StaleAttempt(f"{entry.session_id} seq {entry.seq} was written by attempt {existing.attempt}")
         return existing
+
+    @staticmethod
+    def _check_open(conn, entry: Entry) -> None:
+        """Registers the session on its first write and refuses a write once it has ended. (This is also what stops a
+        late write from a replaced worker landing in data that the purge job is about to delete.)"""
+        conn.execute("INSERT INTO session_log_sessions (tenant_id, session_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                     (entry.tenant, entry.session_id))
+        (ended_at,) = conn.execute("SELECT ended_at FROM session_log_sessions WHERE tenant_id = %s AND session_id = %s",
+                                   (entry.tenant, entry.session_id)).fetchone()
+        if ended_at is not None:
+            raise SessionClosed(f"{entry.session_id} ended at {ended_at}")
 
     def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
         check_id("session_id", session_id)
@@ -125,25 +144,36 @@ class SessionLogPurger:
         self._pool.close()
 
     def purge_expired(self, now: datetime) -> int:
-        """Returns how many sessions were deleted. Each tenant's own retention applies."""
+        """Returns how many sessions were deleted. Each tenant's own retention applies. A session that ended is
+        deleted once its tenant's retention has passed; one that never ended (its workflow was killed) once the
+        retention plus the grace period have passed since it started."""
         with self._pool.connection() as conn:
-            tenants = [r[0] for r in conn.execute(
-                "SELECT DISTINCT tenant_id FROM session_log_sessions WHERE ended_at IS NOT NULL").fetchall()]
+            tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions").fetchall()]
         purged = 0
         for tenant in tenants:
-            cutoff = now - timedelta(days=self._config.retention_days(tenant))
+            retention = timedelta(days=self._config.retention_days(tenant))
+            ended_before = now - retention
+            started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
             while True:
                 with self._pool.connection() as conn:
                     sessions = [r[0] for r in conn.execute(
-                        "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND ended_at < %s LIMIT %s",
-                        (tenant, cutoff, self._batch)).fetchall()]
+                        "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND"
+                        " ((ended_at IS NOT NULL AND ended_at < %s) OR (ended_at IS NULL AND started_at < %s)) LIMIT %s",
+                        (tenant, ended_before, started_before, self._batch)).fetchall()]
                 if not sessions:
                     break
-                for session_id in sessions:
-                    # Blobs first: if the row delete then fails, the next run retries; nothing is orphaned.
-                    self._blobs.delete_prefix(blob_prefix(tenant, session_id))
-                with self._pool.connection() as conn, conn.transaction():
-                    conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
-                    conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+                self._delete(tenant, sessions)
                 purged += len(sessions)
         return purged
+
+    def _delete(self, tenant: str, sessions: list[str]) -> None:
+        # Blobs, then rows, then blobs again: if a row delete fails nothing is orphaned (the next run retries), and the
+        # second pass removes a blob a straggler wrote in between. An ended session refuses new writes, so this
+        # only matters for the rare session that never ended.
+        for session_id in sessions:
+            self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+        with self._pool.connection() as conn, conn.transaction():
+            conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+            conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+        for session_id in sessions:
+            self._blobs.delete_prefix(blob_prefix(tenant, session_id))

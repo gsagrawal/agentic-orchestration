@@ -25,7 +25,7 @@ RULES = [
     # --- the executor. It calls the tool service in-process here (a stand-in for an HTTP call) and uses the fakes.
     ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "session_log"], True),
     ("tool_service", ["tool_service", "shared"], False),
-    ("fakes", ["fakes", "shared", "session_log.models"], False),
+    ("fakes", ["fakes", "shared", "session_log.models", "session_log.scrub"], False),
     ("session_log", ["session_log"], False),  # the session log knows nothing of Temporal or the other services
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]

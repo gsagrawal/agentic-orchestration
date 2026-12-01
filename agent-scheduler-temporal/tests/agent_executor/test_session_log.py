@@ -115,3 +115,30 @@ async def test_without_a_session_log_nothing_changes(tmp_path):
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")))
     assert (await on_attempt(1).run(acts.call_model, model_request()))["do"] == "tool"
     await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", "acme"))  # a no-op
+
+
+async def test_a_write_after_the_session_ended_is_refused_for_good(acts, log):
+    log.close_session("acme", "s1", __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.call_model, model_request())
+    assert e.value.type == "SessionClosed" and e.value.non_retryable
+
+
+async def test_closing_with_no_tenant_is_not_retried(acts):
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", ""))
+    assert e.value.non_retryable
+
+
+async def test_a_log_outage_at_the_end_does_not_hold_a_finished_session_open(env, tmp_path, log):
+    def broken(*args):
+        raise RuntimeError("the session log database is down")
+
+    log.close_session = broken
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent([{"do": "finish"}]), "hi"),
+            id=session_id, task_queue=TASK_QUEUE + session_id)
+        assert (await outcome(handle)).status == "finished"  # a few bounded tries, then it ends anyway
