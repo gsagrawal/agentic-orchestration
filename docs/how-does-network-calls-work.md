@@ -29,7 +29,7 @@ If it sends an ordinary HTTPS request to the real host, the proxy can allow or d
 5. The proxy fetches the real token from secret-manager, adds it, and opens its own HTTPS connection to api.github.com.
 6. The proxy scrubs the response, writes the audit record and returns the result to gh.
 
-- **Needs:** gh must accept a custom host over plain HTTP with a placeholder token. I haven't confirmed that.
+- **Needs:** gh must accept a custom host over plain HTTP with a placeholder token. This is confirmed for gh.
 - **Breaks for:** any tool that hardcodes its endpoint, because it bypasses the proxy and gets no token.
 - No certificate is installed in the sandbox.
 

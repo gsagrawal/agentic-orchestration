@@ -1,6 +1,6 @@
 # Observability & Cost Monitoring — Open Discussion
 
-Status: background notes. The service layout is in [DESIGN.MD](../../DESIGN.MD); Langfuse Cloud is a POC shortcut (OBS-1).
+Status: background notes. The service layout is in [DESIGN.pdf](../../DESIGN.pdf); Langfuse Cloud is a POC shortcut (OBS-1).
 
 
 ## Why this decision matters
@@ -61,7 +61,7 @@ run status? Answer splits cleanly in two:
   durable-execution engine itself (Temporal Visibility API / workflow query,
   or the custom `AGENT_RUN`/`STEP` table). Live status is an
   engine-layer concern, decided by
-  [DESIGN.MD](../../DESIGN.MD) (D2), not something
+  [DESIGN.pdf](../../DESIGN.pdf) (D2), not something
   this discussion can solve independently.
 
 Resulting architecture — three independently-metered layers, joined on
@@ -121,7 +121,7 @@ the trace-tool choice isn't a lock-in and isn't a rewrite if revisited later.
 
 - **Sandbox/compute metering**: real, but LLM spend is expected to dominate
   total cost, so this is parked as a todo rather than a blocker. Depends on
-  [DESIGN.MD](../../DESIGN.MD) (Sandbox design) once that's discussed.
+  [DESIGN.pdf](../../DESIGN.pdf) (Sandbox design) once that's discussed.
 
 ## Still open
 
