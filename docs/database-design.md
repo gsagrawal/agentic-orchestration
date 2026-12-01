@@ -289,7 +289,7 @@ is accepted. It is also acceptable as the audit-writer's *buffer or index*, but 
 
 ## 5. Open questions
 
-1. Is the deployment AWS only, or must it stay portable? (Decides DynamoDB and SQS vs Kafka.)
+1. Is the deployment AWS only, or must it stay portable? **Not blocking.** The current choices (Kafka, Postgres, an S3-compatible object store) run anywhere. Only SQS and DynamoDB are AWS-only, and both are currently not chosen. Revisit if either comes back.
 2. Which compliance framework applies first, and what is the retention per tenant tier?
 3. Does Temporal history replace the session log for resume?
 4. Real call rate and average entry sizes. Measure them in the POC before sizing, since section 1.2 is
