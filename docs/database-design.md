@@ -322,4 +322,4 @@ the switch is not a data migration.
 2. Retention: settled (section 1.5, DB-3). Only the compliance framework that might override the audit defaults is open. **Not blocking**; adjust the defaults if one applies.
 3. Session log vs Temporal history: settled (DB-3).
 4. Real call rate and average entry sizes: measure in the POC to size production. **Not blocking.**
-5. Who reads the audit store, and how fast must "last Tuesday" return (seconds for 90 days, minutes for older)?
+5. Audit query speed: settled. A Postgres index on `(tenant_id, agent_id, ts)` is enough for now. The S3 and ClickHouse consumers are the later options if it stops being enough.
