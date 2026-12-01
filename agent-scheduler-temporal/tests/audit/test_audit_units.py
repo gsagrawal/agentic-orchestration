@@ -140,3 +140,10 @@ def test_a_secret_in_a_model_supplied_tool_name_or_reason_is_scrubbed_and_odd_ar
     e = event(tool="curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz'", decision="denied", reason="no api_key=hunter22hunter")
     assert "ghp_" not in e.to_json() and "hunter22hunter" not in e.to_json()
     assert event(args="rm -rf /").args == {"value": "rm -rf /"} and event(args=[1, 2]).args == {"value": [1, 2]} and event(args=None).args == {}
+
+
+def test_text_no_store_could_keep_is_cleaned_where_the_event_is_made():
+    e = event(args={"cmd": "a\x00b", "k\x00": ["x\ud800y"]}, tool="t\x00", reason="r\ud800")
+    assert "\x00" not in e.to_json() and e.args["cmd"] == "a\ufffdb" and e.args["k\ufffd"] == ["x?y"]
+    assert e.tool == "t\ufffd" and e.reason == "r?"
+    e.to_json().encode("utf-8")  # valid text throughout
