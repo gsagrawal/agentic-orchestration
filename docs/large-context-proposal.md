@@ -1,6 +1,6 @@
 # Large context: proposal for discussion
 
-Status: agreed order (drop, stub, summarise); each phase is its own pull request. **Phases 1 and 2 are built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: agreed order (drop, stub, summarise); each phase is its own pull request. **All three phases are built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
@@ -62,6 +62,14 @@ Agreed in discussion: **drop first, then stub, then summarise.** We do not trunc
 - Provider-native context management (usable later behind the gateway as an optimisation, never as the baseline).
 - Long-term memory layers (Letta, Mem0) and subagents: separate features.
 - Adopting an agent framework for this: our platform owns the loop, durability and log, which a framework would duplicate.
+
+**As built.** A summary is a new log entry kind (`summary`, migration 0003), stored once and used from then on. When what the model would be shown reaches `trigger_fraction` (80%) of the budget, every step older than the newest `keep_recent_fraction` (40%) is summarised in one go, so the next summary is many steps away, not one. A summary stands in for all the steps up to its own (it is made from the previous summary plus the steps since), so the context holds at most one; the task (first message) is never summarised and the newest finished step never is either. The model sees: the task, the summary, and what came after it. The log still holds every original message.
+- **Retry-safe.** The last step a summary covers is worked out from the log alone, and the summary is keyed by it (a negative position, `-(step+1)`, which cannot collide with any step's entries and needs no renumbering), so a step retried after a crash finds the stored summary instead of paying for a second one. If the summarising model fails, nothing is stored and the step is retried like any failed model call.
+- **Which model writes it** is a setting (`[summaries] model`, empty: the agent's own model); the summariser's own input is fitted to that model's window.
+- **Scrubbed** like everything a tool did: a summary is derived text that can repeat what a tool printed, so it is stored scrubbed (it is not replayed verbatim, unlike a model reply).
+- **Stable prefix.** Because a summary is stored once and the view after it only grows, the start of the context stays the same for many steps, which gives a provider's prompt cache something to hold on to (dropping alone does not).
+- The phase 1 dropping remains as the last resort, and keeps the summary pinned.
+- The summary text is not audited (the audit trail records tool calls). The FAKED model writes a deterministic description; a real gateway has to implement `summarize`.
 
 ## 5. Comparison
 

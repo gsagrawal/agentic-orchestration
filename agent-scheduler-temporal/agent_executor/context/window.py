@@ -56,7 +56,12 @@ def fit(messages: list[dict], budget: int, counter: TokenCounter, shrink: Callab
     if _total(messages, counter) <= budget:
         return Fitted(messages)
     units = _units(messages)
-    first, rest = (units[0], units[1:]) if units and units[0][0]["role"] == "user" else ([], units)
+    # Pinned: the task, and the summary that stands in for the steps after it (it is the only record of them).
+    pinned = 1 if units and units[0][0]["role"] == "user" else 0
+    if pinned and len(units) > 1 and units[1][0].get("summary"):
+        pinned = 2
+    first = [m for unit in units[:pinned] for m in unit]
+    rest = units[pinned:]
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 
@@ -89,4 +94,4 @@ def fit(messages: list[dict], budget: int, counter: TokenCounter, shrink: Callab
         replaced += 1
 
     marker = [{"role": "system", "content": OMITTED.format(n=omitted)}] if omitted else []
-    return Fitted([m for unit in (first,) for m in unit] + marker + view, omitted, replaced)
+    return Fitted(first + marker + view, omitted, replaced)

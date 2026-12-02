@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
+from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, SummaryRequest, ToolCall
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
@@ -20,12 +20,13 @@ from fakes.scripted_model import ScriptedModel
 from agent_executor.context.config import ContextConfig
 from agent_executor.context.tokens import counter_for
 from agent_executor.context.stub import READ_RESULT, make_stub, read_stored, stub_old_results
+from agent_executor.context.summary import INSTRUCTION, choose_cutoff, material
 from agent_executor.context.window import ContextTooLarge, fit
 from agent_executor.session_log.context import build_context
 from agent_executor.session_log.memory import InMemorySessionLog
 from agent_executor.session_log.models import (
-    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
-    check_id, seq_for,
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, SummaryPayload, ToolRequestPayload,
+    ToolResultPayload, check_id, seq_for,
 )
 from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolResult, ToolService, UnknownTool
@@ -67,7 +68,7 @@ class Activities:
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
             entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
-            view = self._fit(build_context(entries, req.step), req)
+            view = await self._view(entries, req)
             action = self._model.call(dataclasses.replace(req, history=view))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
@@ -224,24 +225,57 @@ class Activities:
             return ToolResult("error", {"error": f"step {step} has no result to read"})
         return ToolResult("ok", read_stored(stored.payload.value, step, offset, limit, self._context.stubbing.fetch_chars))
 
-    def _fit(self, messages: list[dict], req: ModelRequest) -> list[dict]:
-        """What the model is shown: the conversation, less what does not fit its budget (the log keeps all of it)."""
-        budget = self._context.limits_for(req.model).budget()
-        counter, cfg = counter_for(req.model), self._context.stubbing
+    async def _view(self, entries: list[Entry], req: ModelRequest) -> list[dict]:
+        """What the model is shown for this call: the conversation from the log, made to fit its budget. In order: stubs for large
+        old results (an agent that can read them back), a summary of the early conversation once the context has grown to near the
+        budget, and, as the last resort, dropping the oldest whole steps. The log keeps all of it."""
+        limits, cfg = self._context.limits_for(req.model), self._context
+        budget, counter = limits.budget(), counter_for(req.model)
         stubbed = 0
-        shrink = None
-        if req.can_fetch:  # the agent can read a result back, so a large old one is shown as a stub
-            messages, stubbed = stub_old_results(messages, req.step, counter, cfg)
-            shrink = lambda m, tokens: make_stub(m, tokens, cfg.preview_chars)  # noqa: E731  (also what a result too big to fit alone becomes)
+
+        def prepare(messages: list[dict]) -> list[dict]:
+            nonlocal stubbed
+            if req.can_fetch:
+                messages, stubbed = stub_old_results(messages, req.step, counter, cfg.stubbing)
+            return messages
+
+        summarised = None
+        if cfg.summaries.enabled:
+            summarised = await self._summarise_if_due(entries, req, budget, counter, lambda ms: stub_old_results(ms, req.step, counter, cfg.stubbing)[0] if req.can_fetch else ms)
+            if summarised is not None:
+                entries = [*entries, summarised]
+        messages = prepare(build_context(entries, req.step))
+        shrink = (lambda m, tokens: make_stub(m, tokens, cfg.stubbing.preview_chars)) if req.can_fetch else None  # noqa: E731
         try:
             fitted = fit(messages, budget, counter, shrink)
         except ContextTooLarge as e:
             # No retry can make the task and the newest step smaller: fail for good, with the reason.
             raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
-        if fitted.omitted or fitted.replaced or stubbed:  # counts only: never the content of a conversation
-            activity.logger.info("context fitted to %s tokens for %s: %s messages not shown, %s results replaced, %s stubbed",
-                                 budget, req.session_id, fitted.omitted, fitted.replaced, stubbed)
+        if fitted.omitted or fitted.replaced or stubbed or summarised:  # counts only: never the content of a conversation
+            activity.logger.info("context for %s fitted to %s tokens: %s messages not shown, %s results replaced, %s stubbed, summary through step %s",
+                                 req.session_id, budget, fitted.omitted, fitted.replaced, stubbed, summarised.step if summarised else "-")
         return fitted.messages
+
+    async def _summarise_if_due(self, entries, req: ModelRequest, budget: int, counter, view_of) -> Entry | None:
+        """Makes (and stores) the summary the context is due, or returns the one a first attempt already stored."""
+        cfg = self._context.summaries
+        cutoff = choose_cutoff(entries, req.step, budget, counter, cfg, view_of)
+        if cutoff is None:
+            return None
+        stored = await self._session_log.get(req.tenant, req.session_id, cutoff, Kind.SUMMARY)
+        if stored is not None:  # a retry: the model that writes summaries is not paid twice
+            return stored
+        messages, from_step = material(entries, req.step, cutoff)
+        writer = cfg.model or req.model
+        # What goes to the summarising model has to fit its own window too; the oldest part is dropped if not.
+        try:
+            messages = fit(messages, self._context.limits_for(writer).budget(), counter_for(writer)).messages
+        except ContextTooLarge as e:
+            raise ApplicationError(f"a summary cannot be made: {e}", type="ContextTooLarge", non_retryable=True)
+        text = self._model.summarize(SummaryRequest(req.session_id, writer, messages, INSTRUCTION.format(tokens=cfg.max_summary_tokens), cfg.max_summary_tokens))
+        return await self._append(Entry(
+            req.tenant, req.session_id, cutoff, Kind.SUMMARY, activity.info().attempt,
+            SummaryPayload(through_step=cutoff, from_step=from_step, text=text, model=writer)))
 
     def _checked(self, tenant: str, session_id: str) -> None:
         """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry

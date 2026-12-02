@@ -30,6 +30,18 @@ class ModelRequest:
 
 
 @dataclass
+class SummaryRequest:
+    """What a summary is made from (handed to the model that writes it). Not a Temporal payload: it is built and used inside one
+    activity."""
+
+    session_id: str
+    model: str  # the model that writes it
+    messages: list[dict]
+    instruction: str
+    max_tokens: int
+
+
+@dataclass
 class ToolCall:
     session_id: str
     step: int
