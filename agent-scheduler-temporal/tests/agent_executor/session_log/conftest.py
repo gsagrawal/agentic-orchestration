@@ -18,7 +18,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 INIT_SQL = ROOT / "docker" / "postgres" / "session-log-init.sql"
 
 
@@ -79,7 +79,7 @@ def pg_db(pg_admin_dsn, pg_roles):
     with psycopg.connect(pg_admin_dsn, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
     owner = with_user(pg_admin_dsn, "postgres", name)
-    cfg = Config(str(ROOT / "session_log" / "alembic.ini"))
+    cfg = Config(str(ROOT / "agent_executor" / "session_log" / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", owner)
     command.upgrade(cfg, "head")
     yield owner, with_user(pg_admin_dsn, "session_log_app", name), with_user(pg_admin_dsn, "session_log_retention", name)

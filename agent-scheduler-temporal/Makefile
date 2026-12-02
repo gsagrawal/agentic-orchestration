@@ -125,7 +125,7 @@ db-stop:
 	docker compose down
 # To run the executor with the session log on, export SESSION_LOG_DSN and SESSION_LOG_KEY first (see README).
 db-migrate:
-	SESSION_LOG_MIGRATE_DSN=$(SESSION_LOG_OWNER_DSN) $(PY) -m alembic -c session_log/alembic.ini upgrade head
+	SESSION_LOG_MIGRATE_DSN=$(SESSION_LOG_OWNER_DSN) $(PY) -m alembic -c agent_executor/session_log/alembic.ini upgrade head
 # Deletes sessions past their retention. Needs SESSION_LOG_RETENTION_DSN (the retention role) in the environment.
 purge-session-log:
-	$(PY) -m session_log.purge
+	$(PY) -m agent_executor.session_log.purge

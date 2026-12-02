@@ -10,7 +10,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "session_log", "audit"]
+PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "audit"]
 
 # (module prefix, internal prefixes it may import, may it import temporalio?). The longest matching prefix wins.
 RULES = [
@@ -23,11 +23,14 @@ RULES = [
     ("session_manager.main", ["session_manager", "shared"], True),  # wires the layers together
     ("session_manager", ["session_manager"], False),  # the package files themselves
     # --- the executor. It calls the tool service in-process here (a stand-in for an HTTP call) and uses the fakes.
-    ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "session_log", "audit"], True),
+    ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes", "audit"], True),
     ("tool_service", ["tool_service", "shared"], False),
-    ("fakes", ["fakes", "shared", "session_log.models", "audit"], False),
-    ("session_log", ["session_log", "shared.scrub", "shared.ids"], False),  # the session log knows nothing of Temporal or the other services
-    ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # nor does the audit pipeline
+    ("fakes", ["fakes", "shared", "audit"], False),
+    # The session log is part of the executor, but it is plain storage code: it knows nothing of Temporal or of the workflow.
+    ("agent_executor.session_log", ["agent_executor.session_log", "agent_executor.config", "shared.scrub", "shared.ids"], False),
+    # The executor's settings import only the session log's own config.
+    ("agent_executor.config", ["agent_executor.session_log.config"], False),
+    ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # the audit pipeline knows nothing of Temporal or the other services
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]
 

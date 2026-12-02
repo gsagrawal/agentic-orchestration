@@ -1,14 +1,13 @@
 """The session log's building blocks that need no database."""
-import base64
 import os
 from pathlib import Path
 
 import pytest
 
-from session_log.blobs import LocalBlobStore
-from session_log.config import SessionLogConfig, load_config
-from session_log.crypto import Cipher, SharedKeyProvider
-from session_log.models import Entry, Kind, check_id, seq_for
+from agent_executor.session_log.blobs import LocalBlobStore
+from agent_executor.session_log.config import SessionLogConfig
+from agent_executor.session_log.crypto import Cipher, SharedKeyProvider
+from agent_executor.session_log.models import Entry, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload, check_id, seq_for
 from shared.scrub import REDACTED, scrub, scrub_text
 
 
@@ -22,14 +21,36 @@ def test_unsafe_ids_are_refused(bad):
     with pytest.raises(ValueError):
         check_id("tenant", bad)
     with pytest.raises(ValueError):
-        Entry(bad, "s", 0, Kind.MODEL_REPLY, 1)
+        Entry(bad, "s", 0, Kind.MODEL_REPLY, 1, REPLY)
+
+
+REPLY = ModelReplyPayload(action={"do": "finish"})
 
 
 def test_entry_needs_a_valid_step_and_attempt():
     with pytest.raises(ValueError):
-        Entry("t", "s", -1, Kind.MODEL_REPLY, 1)
+        Entry("t", "s", -1, Kind.MODEL_REPLY, 1, REPLY)
     with pytest.raises(ValueError):
-        Entry("t", "s", 0, Kind.MODEL_REPLY, 0)
+        Entry("t", "s", 0, Kind.MODEL_REPLY, 0, REPLY)
+
+
+def test_an_entry_must_carry_the_payload_of_its_kind():
+    request = ToolRequestPayload(tool="lookup", args={"q": "x"}, key="s:0")
+    Entry("t", "s", 0, Kind.TOOL_REQUEST, 1, request)  # fine
+    with pytest.raises(ValueError, match="needs a ToolRequestPayload"):
+        Entry("t", "s", 0, Kind.TOOL_REQUEST, 1, REPLY)
+    with pytest.raises(ValueError):
+        Entry("t", "s", 0, Kind.TOOL_RESULT, 1, {"status": "ok"})  # a bare dict is not a payload
+
+
+def test_payload_models_check_what_is_written_and_read_back():
+    assert ToolResultPayload(status="ok", value={"a": 1}).model_dump(mode="json") == {"status": "ok", "value": {"a": 1}}
+    with pytest.raises(ValueError):
+        ToolRequestPayload(tool="lookup", args="not a dict", key="k")  # wrong type
+    with pytest.raises(ValueError):
+        ModelReplyPayload(action={}, surprise=1)  # unknown field
+    with pytest.raises(ValueError):
+        REPLY.action = {}  # frozen
 
 
 @pytest.mark.parametrize("secret", [
@@ -92,46 +113,44 @@ def test_two_encryptions_of_the_same_text_differ():
     assert cipher.encrypt("t", b"x")[1] != cipher.encrypt("t", b"x")[1]
 
 
-def test_key_comes_from_the_environment_and_must_be_32_bytes(monkeypatch):
-    monkeypatch.delenv("SESSION_LOG_KEY", raising=False)
-    with pytest.raises(RuntimeError):
-        SharedKeyProvider.from_env()
-    monkeypatch.setenv("SESSION_LOG_KEY", base64.b64encode(b"short").decode())
+def test_the_shared_key_provider_needs_32_bytes():
     with pytest.raises(ValueError):
-        SharedKeyProvider.from_env()
-    monkeypatch.setenv("SESSION_LOG_KEY", base64.b64encode(os.urandom(32)).decode())
-    assert SharedKeyProvider.from_env().current("t")[0] == "shared-1"
+        SharedKeyProvider(b"short")
+    assert SharedKeyProvider(os.urandom(32)).current("t")[0] == "shared-1"
 
 
-def test_blob_store_round_trip_delete_and_traversal(tmp_path):
+async def test_blob_store_round_trip_delete_and_traversal(tmp_path):
     store = LocalBlobStore(str(tmp_path / "blobs"))
-    store.put("acme/s1/4-1", b"one")
-    store.put("acme/s1/8-1", b"two")
-    store.put("acme/s2/4-1", b"three")
-    assert store.get("acme/s1/4-1") == b"one"
-    store.put("acme/s1/4-1abc", b"sibling")
-    store.delete("acme/s1/4-1")
-    store.delete("acme/s1/4-1")  # already gone: not an error
-    assert store.delete_prefix("acme/s1/") == 2  # a plain string prefix: both remaining blobs of the session
-    assert store.delete_prefix("acme/s1/") == 0
-    store.put("acme/s3/5-1-ab", b"x")
-    store.put("acme/s3/5-1-abcdef", b"y")
-    assert store.delete_prefix("acme/s3/5-1-ab") == 2 and store.delete_prefix("acme/s3/5-1-ab") == 0  # true prefix semantics
-    assert store.get("acme/s2/4-1") == b"three"
+    await store.put("acme/s1/4-1", b"one")
+    await store.put("acme/s1/8-1", b"two")
+    await store.put("acme/s2/4-1", b"three")
+    await store.put("acme/s1/4-1abc", b"sibling")
+    assert await store.get("acme/s1/4-1") == b"one"
+    await store.delete("acme/s1/4-1")
+    await store.delete("acme/s1/4-1")  # already gone: not an error
+    assert await store.delete_prefix("acme/s1/") == 2  # a plain string prefix: both remaining blobs of the session
+    assert await store.delete_prefix("acme/s1/") == 0
+    await store.put("acme/s3/5-1-ab", b"x")
+    await store.put("acme/s3/5-1-abcdef", b"y")
+    assert await store.delete_prefix("acme/s3/5-1-ab") == 2 and await store.delete_prefix("acme/s3/5-1-ab") == 0  # true prefix semantics
+    assert await store.get("acme/s2/4-1") == b"three"
     for bad in ("../escape", "acme/../../escape"):
         with pytest.raises(ValueError):
-            store.put(bad, b"x")
+            await store.put(bad, b"x")
 
 
 def test_config_file_is_loaded_and_checked(tmp_path):
-    cfg = load_config()  # the shipped config/session_log.toml
+    cfg = SessionLogConfig.load()  # the shipped agent_executor/session_log/session_log.toml
     assert Path(cfg.blob_dir).is_absolute()  # the same folder wherever a process is started from
     assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30 and cfg.unclosed_grace_days == 14
     custom = tmp_path / "c.toml"
     custom.write_text("[payload]\nthreshold_bytes = 100\n[retention]\ndefault_days = 7\n[retention.tenants]\nacme = 90\n")
-    cfg = load_config(custom)
+    cfg = SessionLogConfig.load(custom)
     assert cfg.payload_threshold_bytes == 100 and cfg.retention_days("acme") == 90 and cfg.retention_days("other") == 7
     custom.write_text("[payload]\nthreshold_bytes = 0\n")
     with pytest.raises(ValueError):
-        load_config(custom)
+        SessionLogConfig.load(custom)
+    custom.write_text("[retention.tenants]\nacme = 0\n")
+    with pytest.raises(ValueError):
+        SessionLogConfig.load(custom)
     assert SessionLogConfig().retention_days("x") == 30
