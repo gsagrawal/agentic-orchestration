@@ -3,7 +3,7 @@
 The log is the one place the conversation lives; the workflow holds progress only. A step's model call is shown every
 entry before it, in this order within a step: the messages that reached the agent, the model's reply, a system note, then
 the tool result or the human's answer. A tool request is not a message of its own: it is what the result belongs to."""
-from session_log.models import Entry, Kind
+from agent_executor.session_log.models import Entry, Kind
 
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
 
@@ -21,14 +21,15 @@ def build_context(entries: list[Entry], for_step: int | None = None) -> list[dic
             continue
         p = e.payload
         if e.kind is Kind.INPUT:
-            messages.extend({"role": "user", **m} for m in p["messages"])
+            messages.extend({"role": "user", **m} for m in p.messages)
         elif e.kind is Kind.MODEL_REPLY:
-            messages.append({"role": "assistant", "step": e.step, "action": p["action"]})
+            messages.append({"role": "assistant", "step": e.step, "action": p.action})
         elif e.kind is Kind.TOOL_REQUEST:
-            if p.get("sandbox_recreated"):
+            if p.sandbox_recreated:
                 messages.append({"role": "system", "step": e.step, "content": SANDBOX_RECREATED})
         elif e.kind is Kind.TOOL_RESULT:
-            messages.append({"role": "tool", "step": e.step, **p})
+            # A denied call has no value: the message is as it always was, with only what the workflow decided.
+            messages.append({"role": "tool", "step": e.step, "tool": p.tool, "status": p.status, **({} if p.status == "denied" else {"value": p.value})})
         elif e.kind is Kind.HUMAN_REPLY:
-            messages.append({"role": "human", "step": e.step, **({"rejected": True} if p.get("rejected") else {}), "content": p["content"]})
+            messages.append({"role": "human", "step": e.step, **({"rejected": True} if p.rejected else {}), "content": p.content})
     return messages

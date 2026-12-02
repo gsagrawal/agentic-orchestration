@@ -26,8 +26,8 @@ with workflow.unsafe.imports_passed_through():
         AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, LOG_UNAVAILABLE, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall,
     )
     from audit.models import DECISION_ALLOWED, DECISION_DENIED
-    from session_log.context import SANDBOX_RECREATED  # noqa: F401  (the note's text; tests look for it)
-    from session_log.models import Kind
+    from agent_executor.session_log.context import SANDBOX_RECREATED  # noqa: F401  (the note's text; tests look for it)
+    from agent_executor.session_log.models import Kind
     from shared.contract import (
         QUERY_COUNTERS, QUERY_OPEN_STEP, SIGNAL_MESSAGE, SIGNAL_STOP, UPDATE_REJECT, UPDATE_REPLY,
         WORKFLOW_NAME, Counters, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput, SessionResult, SessionState,

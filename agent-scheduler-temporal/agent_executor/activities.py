@@ -17,10 +17,13 @@ from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from fakes.session_log import InMemorySessionLog
-from session_log.context import build_context
-from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt, check_id, seq_for
-from session_log.store import SessionLog
+from agent_executor.session_log.context import build_context
+from agent_executor.session_log.memory import InMemorySessionLog
+from agent_executor.session_log.models import (
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
+    check_id, seq_for,
+)
+from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
 
@@ -46,58 +49,35 @@ class Activities:
         self._model = model or ScriptedModel()
         # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
-        self._log = session_log or InMemorySessionLog()
-        self.log = self._log
+        self._session_log = session_log or InMemorySessionLog()
+        self.log = self._session_log
         self._audit = audit  # None: the executor runs without an audit trail
-
-    def _checked(self, tenant: str, session_id: str) -> None:
-        """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry
-        can fix that: the activity fails for good (the activity retries are unbounded)."""
-        if not tenant:
-            raise ApplicationError("this call carries no tenant, so there is no session log to read its context from", type="BadId", non_retryable=True)
-        self._require_ids(tenant, session_id)
-
-    @staticmethod
-    def _require_ids(tenant: str, session_id: str) -> None:
-        """A tenant or session id the session log would refuse is a data error: retrying cannot help, and the
-        activity retries are unbounded, so fail the activity for good."""
-        try:
-            check_id("tenant", tenant)
-            check_id("session_id", session_id)
-        except ValueError as e:
-            raise ApplicationError(str(e), type="BadId", non_retryable=True)
-
-    async def _log_get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
-        return await asyncio.to_thread(self._log.get, tenant, session_id, step, kind)  # blocking I/O: off the loop
-
-    async def _log_append(self, entry: Entry) -> Entry:
-        try:
-            return await asyncio.to_thread(self._log.append, entry)
-        except LogStaleAttempt as e:
-            # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
-            raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
-        except SessionClosed as e:
-            raise ApplicationError(str(e), type="SessionClosed", non_retryable=True)
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
         self._checked(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
-        stored = await self._log_get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
+        stored = await self._session_log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
-            entries = await asyncio.to_thread(self._log.read, req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
+            # The context is read from the log: everything before this step, and the messages that arrived just before it.
+            entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
             action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
-            stored = await self._log_append(
-                Entry(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, {"action": action}))
-        return stored.payload["action"]
+            stored = await self._append(Entry(
+                req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
+        return stored.payload.action
 
     @activity.defn
     async def record_event(self, ev: LogEvent) -> dict:
         """Writes what the workflow decided to the log (idempotent per place in the session) and returns what is stored, which
         on a retry is what the first attempt wrote."""
         self._checked(ev.tenant, ev.session_id)
-        stored = await self._log_append(Entry(ev.tenant, ev.session_id, ev.step, Kind(ev.kind), activity.info().attempt, ev.payload))
-        return stored.payload
+        kind = Kind(ev.kind)
+        try:
+            payload = PAYLOAD_MODELS[kind].model_validate(ev.payload)
+        except ValueError as e:  # a payload the log would not accept: retrying cannot help
+            raise ApplicationError(f"bad {ev.kind} payload: {e}", type="BadPayload", non_retryable=True)
+        stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
+        return stored.payload.model_dump(mode="json")
 
     @activity.defn
     async def audit_tool_call(self, call: AuditCall) -> None:
@@ -125,7 +105,7 @@ class Activities:
     async def close_session_log(self, end: SessionEnd) -> None:
         if end.tenant:  # a session that never got as far as a tenant has no log to close
             self._require_ids(end.tenant, end.session_id)
-            await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
+            await self._session_log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
     async def ensure_sandbox(self, session_id: str) -> bool:
@@ -146,9 +126,9 @@ class Activities:
         # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
         # evidence that the effect may have happened.
         try:
-            await self._log_append(Entry(
+            await self._append(Entry(
                 call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
-                {"tool": call.tool, "args": call.args, "key": key, **({"sandbox_recreated": True} if call.sandbox_recreated else {})}))
+                ToolRequestPayload(tool=call.tool, args=call.args, key=key, sandbox_recreated=call.sandbox_recreated)))
         except ApplicationError:
             raise  # stale attempt or ended session
         except Exception as e:
@@ -181,7 +161,9 @@ class Activities:
             # The model's next context is read from this entry, so it has to be there: the log keeps the scrubbed copy, and the
             # scrubbed copy is what the model is shown. If the write fails the activity fails and is retried; the tool service
             # holds the result under its key, so the retry runs nothing again and only writes the entry.
-            await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, {"tool": call.tool, **outcome}))
+            await self._append(Entry(
+                call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt,
+                ToolResultPayload(status=result.status, value=result.value, tool=call.tool)))
         except ApplicationError:
             raise  # stale attempt or ended session: this worker must stop
         except Exception as e:
@@ -197,13 +179,14 @@ class Activities:
     async def mark_expired(self, session_id: str) -> None:
         await asyncio.to_thread(self._notifier.expire, session_id)
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        for part in (self._log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
+        for part in (self._session_log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
             try:
-                close = getattr(part, "close", None)
-                if close is not None:
-                    close()
+                if part is not None:
+                    closing = part.close()
+                    if asyncio.iscoroutine(closing):  # the session log's close is async, the publisher's is not
+                        await closing
             except Exception:  # logged, not raised: this runs while the worker shuts down, possibly because of another error
                 logging.getLogger("agent_executor").warning("closing %r failed", part, exc_info=True)
 
@@ -213,3 +196,31 @@ class Activities:
             self.call_model, self.ensure_sandbox, self.stop_sandbox, self.run_tool,
             self.request_human, self.mark_expired, self.close_session_log, self.audit_tool_call, self.record_event,
         ]
+
+    # ---- private helpers, after the activities that call them ----
+
+    def _checked(self, tenant: str, session_id: str) -> None:
+        """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry
+        can fix that: the activity fails for good (the activity retries are unbounded)."""
+        if not tenant:
+            raise ApplicationError("this call carries no tenant, so there is no session log to read its context from", type="BadId", non_retryable=True)
+        self._require_ids(tenant, session_id)
+
+    @staticmethod
+    def _require_ids(tenant: str, session_id: str) -> None:
+        """A tenant or session id the session log would refuse is a data error: retrying cannot help, and the
+        activity retries are unbounded, so fail the activity for good."""
+        try:
+            check_id("tenant", tenant)
+            check_id("session_id", session_id)
+        except ValueError as e:
+            raise ApplicationError(str(e), type="BadId", non_retryable=True)
+
+    async def _append(self, entry: Entry) -> Entry:
+        try:
+            return await self._session_log.append(entry)
+        except LogStaleAttempt as e:
+            # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
+            raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
+        except SessionClosed as e:
+            raise ApplicationError(str(e), type="SessionClosed", non_retryable=True)

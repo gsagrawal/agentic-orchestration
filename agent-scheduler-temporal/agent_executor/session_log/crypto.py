@@ -1,10 +1,12 @@
 """Encryption of entry bodies in the application, so the database and the object store only see ciphertext.
 
+TODO(common-lib): this module (and shared/ids.py, shared/scrub.py from the audit trail) is not specific to the session log. Once a
+second service needs it, move it into a common library; until then it stays here, in the one service that uses it.
+
 The MVP uses one shared key; the target is a key per tenant. Every ciphertext records the `key_id` it was made
 with, and the tenant id is bound into it (as associated data), so moving to per-tenant keys changes only the
 KeyProvider, and a row copied under another tenant, session or position will not decrypt.
 """
-import base64
 import os
 from typing import Protocol
 
@@ -19,6 +21,23 @@ def _aad(tenant: str, context: str) -> bytes:
 
 
 class KeyProvider(Protocol):
+    def current(self, tenant: str) -> tuple[str, bytes]:
+        """(key_id, 32-byte key) to encrypt new data for this tenant."""
+
+    def get(self, tenant: str, key_id: str) -> bytes:
+        """The key an earlier entry was encrypted with."""
+
+
+class SharedKeyProvider:
+    """One key for every tenant (the MVP). Per-tenant keys replace this class, not its callers."""
+
+    KEY_ID = "shared-1"
+
+    def __init__(self, key: bytes):
+        if len(key) != 32:
+            raise ValueError("the key must be 32 bytes")
+        self._key = key
+
     def current(self, tenant: str) -> tuple[str, bytes]:
         """(key_id, 32-byte key) to encrypt new data for this tenant."""
 

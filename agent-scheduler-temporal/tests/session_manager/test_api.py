@@ -122,7 +122,8 @@ from tests.helpers import System, outcome, start, wait_until
 async def test_reply_for_the_open_step_wakes_the_session(env, tmp_path):
     async with System(env, tmp_path, "q-s5-a") as s:
         sid = await s.start("asker")
-        await wait_until(lambda: s._is(sid, 0) and s.notifier.sent())  # the step opens just before the notification goes out
+        await wait_until(lambda: s._is(sid, 0))
+        await wait_until(lambda: s.notifier.sent())  # the step opens just before the notification goes out
         assert s.notifier.sent() == [f"{sid}:0"]  # notified once, and no activity is holding a worker
         r = await s.post(sid, "replies", {"step": 0, "text": "yes"})
         assert r.status_code == 202

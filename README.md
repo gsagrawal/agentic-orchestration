@@ -57,7 +57,7 @@ export SESSION_LOG_KEY=$(python3 -c 'import os,base64;print(base64.b64encode(os.
 make executor-start
 ```
 
-Settings (the large-body threshold, retention days, per-tenant overrides) are in `config/session_log.toml`.
+Settings (the large-body threshold, retention days, per-tenant overrides) are in `agent_executor/session_log/session_log.toml`; the connection strings and the key are the executor's own environment settings (`agent_executor/config.py`). The session log is part of the agent executor service and is async throughout.
 `make purge-session-log` deletes sessions past their retention (set `SESSION_LOG_RETENTION_DSN` to the retention role).
 The session-log tests start a throwaway Postgres from the binaries on the machine, or use `TEST_POSTGRES_ADMIN_DSN`.
 

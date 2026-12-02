@@ -8,7 +8,6 @@ shared by every worker process pointed at the same directory.
 import argparse
 import asyncio
 import logging
-import os
 import signal
 from datetime import timedelta
 from pathlib import Path
@@ -17,13 +16,13 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from agent_executor.activities import Activities
-from session_log.factory import session_log_from_env
+from agent_executor.config import ExecutorSettings
+from agent_executor.session_log.factory import open_session_log
+from agent_executor.session_log.sqlite import SqliteSessionLog
 from shared.contract import TASK_QUEUE
-from audit.kafka_config import KafkaSettings
 from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
-from fakes.session_log import SqliteSessionLog
 from tool_service.service import ToolService
 from tool_service.tools import FakeTools
 from agent_executor.workflow import AgentSession
@@ -44,45 +43,47 @@ STICKY_TIMEOUT = timedelta(seconds=2)
 GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
-def audit_from_env():
-    """The audit publisher for this process. AUDIT_KAFKA_BOOTSTRAP: Kafka (see audit/kafka_config.py). AUDIT_FAKE_FILE: the file fake
-    (one JSON line per event). Neither: no audit trail, and a warning says so, because a forgotten variable would otherwise mean
-    unrecorded tool calls."""
-    path, kafka = os.environ.get("AUDIT_FAKE_FILE"), KafkaSettings.from_env()
-    if path and kafka:
+def audit_from_env(settings: ExecutorSettings | None = None):
+    """The audit publisher for this process. AUDIT_KAFKA_BOOTSTRAP: Kafka (see agent_executor/config.py). AUDIT_FAKE_FILE: the file
+    fake (one JSON line per event). Neither: no audit trail, and a warning says so, because a forgotten variable would otherwise
+    mean unrecorded tool calls."""
+    settings = settings or ExecutorSettings()
+    kafka = settings.audit_kafka()
+    if settings.audit_fake_file and kafka:
         raise RuntimeError("both AUDIT_FAKE_FILE and AUDIT_KAFKA_BOOTSTRAP are set: choose one audit publisher")
     if kafka:
         from audit.kafka_publisher import KafkaAuditPublisher  # imported here so a worker without Kafka needs no client library
 
         return KafkaAuditPublisher(kafka)
-    if not path:
-        if os.environ.get("AUDIT_REQUIRED") == "1":  # the strict mode for a real deployment: no audit, no worker
+    if not settings.audit_fake_file:
+        if settings.audit_required:  # the strict mode for a real deployment: no audit, no worker
             raise RuntimeError("AUDIT_REQUIRED=1 but no audit publisher is configured (AUDIT_KAFKA_BOOTSTRAP or AUDIT_FAKE_FILE)")
         logging.getLogger("agent_executor").warning("no audit publisher configured: tool calls are NOT being audited")
         return None
-    return FileAuditPublisher(path)
+    return FileAuditPublisher(str(settings.audit_fake_file))
 
 
-def log_from_env_or_fake(root: Path):
+async def open_log_or_local_fake(settings: ExecutorSettings, root: Path):
     """The session log is where the model's context comes from, so a worker always has one. SESSION_LOG_DSN: Postgres. Without it, a
     SQLite file under the data directory that every worker process on that directory shares (a laptop and the tests, not production)."""
-    log = session_log_from_env()
+    log = await open_session_log(settings)
     if log is not None:
         return log
     logging.getLogger("agent_executor").warning("SESSION_LOG_DSN is not set: the conversation is kept in a local SQLite fake, not a real session log")
     return SqliteSessionLog(str(root / "session_log.db"))
 
 
-def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
+async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: ExecutorSettings | None = None) -> Activities:
+    settings = settings or ExecutorSettings()
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
-    audit = audit_from_env()  # first: it can refuse to start, and then no connection pool has been opened yet
+    audit = audit_from_env(settings)  # first: it can refuse to start, and then no connection pool has been opened yet
     try:
         return Activities(
             ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
             FakeSandboxController(str(root / "sandbox.db")),
             FakeNotifier(str(root / "notifier.db")),
-            session_log=log_from_env_or_fake(root),
+            session_log=await open_log_or_local_fake(settings, root),
             audit=audit,  # None unless an audit publisher is configured
         )
     except BaseException:
@@ -96,7 +97,7 @@ async def run_worker(
     graceful_shutdown: timedelta = GRACEFUL_SHUTDOWN,
 ) -> None:
     client = await Client.connect(address)
-    acts = build_activities(data_dir, tool_delay_s)
+    acts = await build_activities(data_dir, tool_delay_s)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):  # a polite stop; kill -9 is the case the tests use
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -111,7 +112,7 @@ async def run_worker(
         # Activities do their blocking I/O in threads that cannot be interrupted. Let those finish before the connection pool and the
         # audit producer are closed under them (a result entry or an audit event could otherwise be lost after the tool ran).
         await asyncio.get_running_loop().shutdown_default_executor(timeout=30)
-        acts.close()
+        await acts.close()
 
 
 if __name__ == "__main__":
