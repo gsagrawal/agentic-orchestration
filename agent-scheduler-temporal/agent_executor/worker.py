@@ -15,7 +15,8 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from agent_executor.activities import Activities
-from session_log.factory import session_log_from_env
+from agent_executor.config import ExecutorSettings
+from agent_executor.session_log.factory import open_session_log
 from shared.contract import TASK_QUEUE
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
@@ -39,14 +40,14 @@ STICKY_TIMEOUT = timedelta(seconds=2)
 GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
-def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
+async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: ExecutorSettings | None = None) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
     return Activities(
         ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
         FakeSandboxController(str(root / "sandbox.db")),
         FakeNotifier(str(root / "notifier.db")),
-        session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
+        session_log=await open_session_log(settings or ExecutorSettings()),  # None unless SESSION_LOG_DSN is set
     )
 
 
@@ -55,7 +56,7 @@ async def run_worker(
     graceful_shutdown: timedelta = GRACEFUL_SHUTDOWN,
 ) -> None:
     client = await Client.connect(address)
-    acts = build_activities(data_dir, tool_delay_s)
+    acts = await build_activities(data_dir, tool_delay_s)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):  # a polite stop; kill -9 is the case the tests use
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -67,7 +68,7 @@ async def run_worker(
         ):
             await stop.wait()
     finally:
-        acts.close()
+        await acts.close()
 
 
 if __name__ == "__main__":

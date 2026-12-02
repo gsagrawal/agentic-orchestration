@@ -1,11 +1,18 @@
-"""Run the retention purge once:  python -m session_log.purge   (schedule it, for example daily)."""
+"""Run the retention purge once:  python -m agent_executor.session_log.purge   (schedule it, for example daily)."""
+import asyncio
 from datetime import datetime, timezone
 
-from session_log.factory import purger_from_env
+from agent_executor.config import ExecutorSettings
+from agent_executor.session_log.factory import open_purger
+
+
+async def main() -> None:
+    purger = await open_purger(ExecutorSettings())
+    try:
+        print(f"purged {await purger.purge_expired(datetime.now(timezone.utc))} sessions")
+    finally:
+        await purger.close()
+
 
 if __name__ == "__main__":
-    purger = purger_from_env()
-    try:
-        print(f"purged {purger.purge_expired(datetime.now(timezone.utc))} sessions")
-    finally:
-        purger.close()
+    asyncio.run(main())

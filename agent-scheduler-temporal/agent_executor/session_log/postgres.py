@@ -1,4 +1,4 @@
-"""The session log on Postgres (psycopg 3, a connection pool), with large bodies in the object store.
+"""The session log on Postgres (psycopg 3, an async connection pool), with large bodies in the object store.
 
 Two database roles, so the writer cannot delete and the deleter cannot write:
   - session_log_app (PostgresSessionLog): INSERT and SELECT on entries, tenant-isolated by row-level security.
@@ -8,16 +8,16 @@ bug in the shared loop code that asks for another tenant's session finds nothing
 """
 import json
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
-from psycopg_pool import ConnectionPool
+from psycopg_pool import AsyncConnectionPool
 
-from session_log.blobs import BlobStore
-from session_log.config import SessionLogConfig
-from session_log.crypto import Cipher
-from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
-from session_log.scrub import scrub
+from agent_executor.session_log.blobs import BlobStore
+from agent_executor.session_log.config import SessionLogConfig
+from agent_executor.session_log.crypto import Cipher
+from agent_executor.session_log.models import PAYLOAD_MODELS, Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
+from agent_executor.session_log.scrub import scrub
 
 INSERT_ENTRY = """
 INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, blob_ref, payload_size)
@@ -32,105 +32,115 @@ def blob_prefix(tenant: str, session_id: str) -> str:
 
 
 class PostgresSessionLog:
-    def __init__(self, dsn: str, cipher: Cipher, blobs: BlobStore, config: SessionLogConfig, max_connections: int = 10):
+    def __init__(self, pool: AsyncConnectionPool, cipher: Cipher, blobs: BlobStore, config: SessionLogConfig):
+        self._pool = pool
         self._cipher = cipher
         self._blobs = blobs
         self._threshold = config.payload_threshold_bytes
-        self._pool = ConnectionPool(dsn, min_size=1, max_size=max_connections, open=True)
 
-    def close(self) -> None:
-        self._pool.close()
+    @classmethod
+    async def open(cls, dsn: str, cipher: Cipher, blobs: BlobStore, config: SessionLogConfig, max_connections: int = 10) -> "PostgresSessionLog":
+        pool = AsyncConnectionPool(dsn, min_size=1, max_size=max_connections, open=False)
+        await pool.open()
+        return cls(pool, cipher, blobs, config)
 
-    @contextmanager
-    def _tenant_tx(self, tenant: str):
-        check_id("tenant", tenant)
-        with self._pool.connection() as conn, conn.transaction():
-            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))  # true: this transaction only
-            yield conn
+    async def close(self) -> None:
+        await self._pool.close()
 
-    def append(self, entry: Entry) -> Entry:
+    async def append(self, entry: Entry) -> Entry:
         # A tool request and a tool result are records: nothing is ever run or replayed from them, so they are scrubbed.
         # A model reply is replayed exactly on a retry (the workflow acts on it), so it is stored as it is.
-        stored_payload = entry.payload if entry.kind is Kind.MODEL_REPLY else scrub(entry.payload)
+        dumped = entry.payload.model_dump(mode="json")
+        stored_payload = dumped if entry.kind is Kind.MODEL_REPLY else scrub(dumped)
         plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
         key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext, f"{entry.session_id}/{entry.seq}")
         blob_ref = None
         if len(plaintext) > self._threshold:
             # Unique per write: a concurrent writer with the same attempt number must never share (or delete) our blob.
             blob_ref = f"{blob_prefix(entry.tenant, entry.session_id)}{entry.seq}-{entry.attempt}-{uuid.uuid4().hex[:12]}"
-            self._blobs.put(blob_ref, ciphertext)
+            await self._blobs.put(blob_ref, ciphertext)
         written = False
         try:
-            with self._tenant_tx(entry.tenant) as conn:
-                self._check_open(conn, entry)
-                cur = conn.execute(INSERT_ENTRY, (
+            async with self._tenant_tx(entry.tenant) as conn:
+                await self._check_open(conn, entry)
+                cur = await conn.execute(INSERT_ENTRY, (
                     entry.tenant, entry.session_id, entry.seq, entry.step, entry.kind.value, entry.attempt, key_id,
                     None if blob_ref else ciphertext, blob_ref, len(plaintext),
                 ))
                 inserted = cur.rowcount == 1
-                existing = None if inserted else self._select(conn, entry.tenant, entry.session_id, entry.seq)
+                existing = None if inserted else await self._select(conn, entry.tenant, entry.session_id, entry.seq)
             written = inserted  # only once the transaction has committed
         finally:
             if blob_ref and not written:
-                self._blobs.delete_prefix(blob_ref)  # lost the race, or failed: no row points at this blob
+                await self._blobs.delete(blob_ref)  # lost the race, or failed: no row points at this blob
         if written:
-            return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, stored_payload)
+            return Entry(entry.tenant, entry.session_id, entry.step, entry.kind, entry.attempt, PAYLOAD_MODELS[entry.kind].model_validate(stored_payload))
         if existing is None:  # cannot happen unless the row was deleted between the two statements
             raise RuntimeError("the entry vanished while being written")
         if existing.attempt > entry.attempt:
             raise StaleAttempt(f"{entry.session_id} seq {entry.seq} was written by attempt {existing.attempt}")
         return existing
 
-    @staticmethod
-    def _check_open(conn, entry: Entry) -> None:
-        """Registers the session on its first write and refuses a write once it has ended. (This is also what stops a
-        late write from a replaced worker landing in data that the purge job is about to delete.)"""
-        conn.execute("INSERT INTO session_log_sessions (tenant_id, session_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                     (entry.tenant, entry.session_id))
-        # FOR SHARE: waits for a close_session that is running, so a write cannot slip in just after the session ended.
-        (ended_at,) = conn.execute("SELECT ended_at FROM session_log_sessions WHERE tenant_id = %s AND session_id = %s FOR SHARE",
-                                   (entry.tenant, entry.session_id)).fetchone()
-        if ended_at is not None:
-            raise SessionClosed(f"{entry.session_id} ended at {ended_at}")
-
-    def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
+    async def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
         check_id("session_id", session_id)
-        with self._tenant_tx(tenant) as conn:
-            return self._select(conn, tenant, session_id, seq_for(step, kind))
+        async with self._tenant_tx(tenant) as conn:
+            return await self._select(conn, tenant, session_id, seq_for(step, kind))
 
-    def read(self, tenant: str, session_id: str, up_to_seq: int | None = None) -> list[Entry]:
+    async def read(self, tenant: str, session_id: str, up_to_seq: int | None = None) -> list[Entry]:
         check_id("session_id", session_id)
-        with self._tenant_tx(tenant) as conn:
-            rows = conn.execute(
+        async with self._tenant_tx(tenant) as conn:
+            cur = await conn.execute(
                 f"SELECT {SELECT_COLUMNS} FROM session_log_entries WHERE tenant_id = %s AND session_id = %s"
                 " AND seq <= %s ORDER BY seq",
                 (tenant, session_id, up_to_seq if up_to_seq is not None else 2**31 - 1),
-            ).fetchall()
-        return [self._entry(tenant, session_id, row) for row in rows]
+            )
+            rows = await cur.fetchall()
+        return [await self._entry(tenant, session_id, row) for row in rows]
 
-    def close_session(self, tenant: str, session_id: str, ended_at: datetime) -> None:
+    async def close_session(self, tenant: str, session_id: str, ended_at: datetime) -> None:
         check_id("session_id", session_id)
-        with self._tenant_tx(tenant) as conn:
+        async with self._tenant_tx(tenant) as conn:
             # The first end wins: a repeated call (an activity retry) must not restart the retention clock.
-            conn.execute(
+            await conn.execute(
                 "INSERT INTO session_log_sessions (tenant_id, session_id, ended_at) VALUES (%s, %s, %s)"
                 " ON CONFLICT (tenant_id, session_id) DO UPDATE SET ended_at = EXCLUDED.ended_at"
                 " WHERE session_log_sessions.ended_at IS NULL",
                 (tenant, session_id, ended_at),
             )
 
-    def _select(self, conn, tenant: str, session_id: str, seq: int) -> Entry | None:
-        row = conn.execute(
+    @asynccontextmanager
+    async def _tenant_tx(self, tenant: str):
+        check_id("tenant", tenant)
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))  # true: this transaction only
+            yield conn
+
+    @staticmethod
+    async def _check_open(conn, entry: Entry) -> None:
+        """Registers the session on its first write and refuses a write once it has ended. (This is also what stops a
+        late write from a replaced worker landing in data that the purge job is about to delete.)"""
+        await conn.execute("INSERT INTO session_log_sessions (tenant_id, session_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                           (entry.tenant, entry.session_id))
+        # FOR SHARE: waits for a close_session that is running, so a write cannot slip in just after the session ended.
+        cur = await conn.execute("SELECT ended_at FROM session_log_sessions WHERE tenant_id = %s AND session_id = %s FOR SHARE",
+                                 (entry.tenant, entry.session_id))
+        (ended_at,) = await cur.fetchone()
+        if ended_at is not None:
+            raise SessionClosed(f"{entry.session_id} ended at {ended_at}")
+
+    async def _select(self, conn, tenant: str, session_id: str, seq: int) -> Entry | None:
+        cur = await conn.execute(
             f"SELECT {SELECT_COLUMNS} FROM session_log_entries WHERE tenant_id = %s AND session_id = %s AND seq = %s",
             (tenant, session_id, seq),
-        ).fetchone()
-        return self._entry(tenant, session_id, row) if row else None
+        )
+        row = await cur.fetchone()
+        return await self._entry(tenant, session_id, row) if row else None
 
-    def _entry(self, tenant: str, session_id: str, row) -> Entry:
+    async def _entry(self, tenant: str, session_id: str, row) -> Entry:
         step, kind, attempt, key_id, payload, blob_ref = row
-        body = bytes(payload) if payload is not None else self._blobs.get(blob_ref)
+        body = bytes(payload) if payload is not None else await self._blobs.get(blob_ref)
         plaintext = self._cipher.decrypt(tenant, key_id, body, f"{session_id}/{seq_for(step, Kind(kind))}")
-        return Entry(tenant, session_id, step, Kind(kind), attempt, json.loads(plaintext))
+        return Entry(tenant, session_id, step, Kind(kind), attempt, PAYLOAD_MODELS[Kind(kind)].model_validate(json.loads(plaintext)))
 
 
 class PurgeFailed(Exception):
@@ -140,62 +150,70 @@ class PurgeFailed(Exception):
 class SessionLogPurger:
     """Deletes the sessions whose retention has run out. Runs as its own role, on a schedule, not in the executor."""
 
-    def __init__(self, dsn: str, blobs: BlobStore, config: SessionLogConfig, batch: int = 500):
+    def __init__(self, pool: AsyncConnectionPool, blobs: BlobStore, config: SessionLogConfig, batch: int = 500):
+        self._pool = pool
         self._blobs = blobs
         self._config = config
         self._batch = batch
-        self._pool = ConnectionPool(dsn, min_size=1, max_size=2, open=True)
 
-    def close(self) -> None:
-        self._pool.close()
+    @classmethod
+    async def open(cls, dsn: str, blobs: BlobStore, config: SessionLogConfig, batch: int = 500) -> "SessionLogPurger":
+        pool = AsyncConnectionPool(dsn, min_size=1, max_size=2, open=False)
+        await pool.open()
+        return cls(pool, blobs, config, batch)
 
-    def purge_expired(self, now: datetime) -> int:
+    async def close(self) -> None:
+        await self._pool.close()
+
+    async def purge_expired(self, now: datetime) -> int:
         """Returns how many sessions were deleted. Each tenant's own retention applies. A session that ended is
         deleted once its tenant's retention has passed; one that never ended (its workflow was killed) once the
         retention plus the grace period have passed since it started and nothing has been written since."""
-        with self._pool.connection() as conn:
-            tenants = [r[0] for r in conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions").fetchall()]
+        async with self._pool.connection() as conn:
+            cur = await conn.execute("SELECT DISTINCT tenant_id FROM session_log_sessions")
+            tenants = [r[0] for r in await cur.fetchall()]
         purged, failures = 0, []
         for tenant in tenants:
             try:
-                purged += self._purge_tenant(tenant, now)
+                purged += await self._purge_tenant(tenant, now)
             except Exception as e:  # one tenant's failure (say, its blob store) must not stop the others' purge
                 failures.append(f"{tenant}: {e!r}")
         if failures:
             raise PurgeFailed(f"purged {purged} sessions; failed for {'; '.join(failures)}")
         return purged
 
-    def _purge_tenant(self, tenant: str, now: datetime) -> int:
+    async def _purge_tenant(self, tenant: str, now: datetime) -> int:
         purged = 0
         retention = timedelta(days=self._config.retention_days(tenant))
         ended_before = now - retention
         started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
         while True:
-            with self._pool.connection() as conn:
-                sessions = [r[0] for r in conn.execute(
+            async with self._pool.connection() as conn:
+                cur = await conn.execute(
                     "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND"
                     " ((s.ended_at IS NOT NULL AND s.ended_at < %s) OR (s.ended_at IS NULL AND s.started_at < %s"
                     # a session that never closed but is still writing is alive, however old it is
                     "  AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
                     "  AND e.session_id = s.session_id AND e.created_at >= %s))) LIMIT %s",
-                    (tenant, ended_before, started_before, started_before, self._batch)).fetchall()]
+                    (tenant, ended_before, started_before, started_before, self._batch))
+                sessions = [r[0] for r in await cur.fetchall()]
             if not sessions:
                 break
-            self._delete(tenant, sessions)
+            await self._delete(tenant, sessions)
             purged += len(sessions)
         return purged
 
-    def _delete(self, tenant: str, sessions: list[str]) -> None:
+    async def _delete(self, tenant: str, sessions: list[str]) -> None:
         # Entries first, then blobs, then the session rows. The session row is what the purge looks for, so if a step
         # fails the next run finds the session again and finishes the job: nothing is orphaned, and no entry is
         # left pointing at a deleted blob. An ended session refuses new writes; the entries are deleted again with
         # the session row in case a straggler wrote to one that never ended.
-        with self._pool.connection() as conn, conn.transaction():
-            conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
         for session_id in sessions:
-            self._blobs.delete_prefix(blob_prefix(tenant, session_id))
-        with self._pool.connection() as conn, conn.transaction():
-            conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
-            conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+            await self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+            await conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
         for session_id in sessions:
-            self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+            await self._blobs.delete_prefix(blob_prefix(tenant, session_id))

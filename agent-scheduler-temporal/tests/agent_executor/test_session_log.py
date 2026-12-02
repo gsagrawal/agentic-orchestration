@@ -1,6 +1,7 @@
 """The executor writes the session log at each state change, and a retry reuses what an earlier attempt stored."""
 import dataclasses
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from temporalio.exceptions import ApplicationError
@@ -12,8 +13,8 @@ from agent_executor.models import ModelRequest, SessionEnd, ToolCall
 from agent_executor.workflow import AgentSession
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from fakes.session_log import InMemorySessionLog
-from session_log.models import Entry, Kind
+from agent_executor.session_log.memory import InMemorySessionLog
+from agent_executor.session_log.models import Entry, Kind, ToolRequestPayload
 from shared.contract import TASK_QUEUE, SessionInput
 from tests.agent_executor.test_workflow import agent, tool
 from tests.helpers import outcome
@@ -50,13 +51,13 @@ async def test_a_whole_session_leaves_three_entries_per_tool_step(env, tmp_path,
             AgentSession.run, SessionInput(session_id, "acme", agent(script), "hi"),
             id=session_id, task_queue=TASK_QUEUE + session_id)
         assert (await outcome(handle)).status == "finished"
-    kinds = [(e.step, e.kind) for e in log.read("acme", session_id)]
+    kinds = [(e.step, e.kind) for e in await log.read("acme", session_id)]
     assert kinds == [
         (0, Kind.MODEL_REPLY), (0, Kind.TOOL_REQUEST), (0, Kind.TOOL_RESULT),
         (1, Kind.MODEL_REPLY), (1, Kind.TOOL_REQUEST), (1, Kind.TOOL_RESULT),
         (2, Kind.MODEL_REPLY),  # the step where the agent finishes: a reply and no tool
     ]
-    assert log.read("globex", session_id) == []
+    assert await log.read("globex", session_id) == []
     assert ("acme", session_id) in log.ended  # the retention clock was started
 
 
@@ -70,23 +71,23 @@ async def test_a_retry_does_not_call_the_model_again(acts, log):
 
 async def test_the_model_reply_is_written_before_any_tool_runs(acts, log):
     await on_attempt(1).run(acts.call_model, model_request())
-    assert [e.kind for e in log.read("acme", "s1")] == [Kind.MODEL_REPLY]
+    assert [e.kind for e in await log.read("acme", "s1")] == [Kind.MODEL_REPLY]
 
 
 async def test_a_tool_call_writes_its_request_before_the_effect_and_its_result_after(acts, log):
     seen_before_effect = []
     real = acts._tools.execute
 
-    def spy(*args, **kwargs):
-        seen_before_effect.extend(e.kind for e in log.read("acme", "s1"))
+    def spy(*args, **kwargs):  # runs in a thread, so it looks at the fake's entries directly instead of awaiting it
+        seen_before_effect.extend(e.kind for (t, sid, _), e in log._entries.items() if (t, sid) == ("acme", "s1"))
         return real(*args, **kwargs)
 
     acts._tools.execute = spy
     result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
     assert seen_before_effect == [Kind.TOOL_REQUEST]
-    stored = log.get("acme", "s1", 0, Kind.TOOL_RESULT)
-    assert stored.payload == result and result["status"] == "ok"
-    assert log.get("acme", "s1", 0, Kind.TOOL_REQUEST).payload["args"] == {"k": "a", "v": "1"}
+    stored = await log.get("acme", "s1", 0, Kind.TOOL_RESULT)
+    assert {"status": stored.payload.status, "value": stored.payload.value} == result and result["status"] == "ok"
+    assert (await log.get("acme", "s1", 0, Kind.TOOL_REQUEST)).payload.args == {"k": "a", "v": "1"}
 
 
 async def test_a_finished_tool_call_is_not_run_again_on_retry(acts, log):
@@ -97,7 +98,7 @@ async def test_a_finished_tool_call_is_not_run_again_on_retry(acts, log):
 
 
 async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log):
-    log.append(Entry("acme", "s1", 0, Kind.TOOL_REQUEST, 3, {"tool": "x"}))  # a newer attempt already got here
+    await log.append(Entry("acme", "s1", 0, Kind.TOOL_REQUEST, 3, ToolRequestPayload(tool="x", args={}, key="s1:0")))  # a newer attempt got here
     with pytest.raises(ApplicationError) as e:
         await on_attempt(2).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
     assert e.value.type == "StaleAttempt" and e.value.non_retryable
@@ -118,7 +119,7 @@ async def test_without_a_session_log_nothing_changes(tmp_path):
 
 
 async def test_a_write_after_the_session_ended_is_refused_for_good(acts, log):
-    log.close_session("acme", "s1", __import__("datetime").datetime.now(__import__("datetime").timezone.utc))
+    await log.close_session("acme", "s1", datetime.now(timezone.utc))
     with pytest.raises(ApplicationError) as e:
         await on_attempt(1).run(acts.call_model, model_request())
     assert e.value.type == "SessionClosed" and e.value.non_retryable
@@ -138,7 +139,7 @@ async def test_closing_with_no_tenant_is_not_retried(acts):
 
 
 async def test_a_log_outage_at_the_end_does_not_hold_a_finished_session_open(env, tmp_path, log):
-    def broken(*args):
+    async def broken(*args):
         raise RuntimeError("the session log database is down")
 
     log.close_session = broken
