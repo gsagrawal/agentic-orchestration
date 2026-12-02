@@ -1,6 +1,6 @@
 # Large context: proposal for discussion
 
-Status: **draft, for discussion. Nothing here is built.** Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: agreed order (drop, stub, summarise); each phase is its own pull request. **Phase 1 is built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
@@ -39,6 +39,8 @@ Agreed in discussion: **drop first, then stub, then summarise.** We do not trunc
 - Deterministic, no extra model call, simple to test.
 - **Known limitation (the TODO):** dropped detail is gone from the model's view (it stays in the log). Phases 2 and 3 reduce that.
 - **Known gap until phase 2:** dropping removes whole messages, so a single tool result larger than the whole budget cannot be fixed. It fails the step with a clear error that the model can read ("result too large, narrow the request"), rather than being cut.
+
+**As built.** `agent_executor/context/` holds the budget per model (`context.toml`: window, reply reserve, safety margin; an agent version names its `model`), a token counter interface (an estimate for now: characters / 4), and `fit()`, which drops the oldest whole steps, keeps the task, and inserts the marker. The step that is retried shows the same view because the same log gives the same view. Where a single result cannot fit even alone, the model is shown a notice instead of the result (never half of it); if the task and the newest step cannot fit, the step fails for good (`ContextTooLarge`). One known cost: the view's start moves as the conversation grows, so a provider's prompt cache is of little help once dropping starts; stored summaries (phase 3) make the start stable.
 
 ### Phase 2: stubbing, with a way to get the original back
 - A large tool result is replaced in the view by a short note: its size, a short preview, and how to fetch it. By size (stub when large), by age (stub results older than the last few steps), or both.

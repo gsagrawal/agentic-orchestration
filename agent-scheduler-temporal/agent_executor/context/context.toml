@@ -1,0 +1,11 @@
+# How much of a model's context window the executor lets a conversation use (see docs/large-context-proposal.md).
+# Token counts are estimates (characters / 4), so a safety margin is kept free. ASSUMPTIONS for the PoC, not tuned.
+
+[default]
+window_tokens = 128000   # the model's context window
+reserve_tokens = 8000    # room kept for the model's reply
+safety_margin = 0.15     # fraction of what is left that is kept free, because the count is an estimate
+
+# A model with a different window: [models.<name>] with the same keys (only the ones that differ).
+# [models.small]
+# window_tokens = 32000

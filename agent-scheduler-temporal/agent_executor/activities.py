@@ -17,6 +17,9 @@ from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
+from agent_executor.context.config import ContextConfig
+from agent_executor.context.tokens import counter_for
+from agent_executor.context.window import ContextTooLarge, fit
 from agent_executor.session_log.context import build_context
 from agent_executor.session_log.memory import InMemorySessionLog
 from agent_executor.session_log.models import (
@@ -42,6 +45,7 @@ class Activities:
         model: ScriptedModel | None = None,
         session_log: SessionLog | None = None,
         audit: AuditPublisher | None = None,
+        context: ContextConfig | None = None,
     ):
         self._tools = tool_service
         self._sandbox = sandbox
@@ -51,6 +55,7 @@ class Activities:
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
         self._session_log = session_log or InMemorySessionLog()
         self.log = self._session_log
+        self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
         self._audit = audit  # None: the executor runs without an audit trail
 
     @activity.defn
@@ -61,7 +66,8 @@ class Activities:
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
             entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
-            action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
+            view = self._fit(build_context(entries, req.step), req)
+            action = self._model.call(dataclasses.replace(req, history=view))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
         return stored.payload.action
@@ -198,6 +204,19 @@ class Activities:
         ]
 
     # ---- private helpers, after the activities that call them ----
+
+    def _fit(self, messages: list[dict], req: ModelRequest) -> list[dict]:
+        """What the model is shown: the conversation, less what does not fit its budget (the log keeps all of it)."""
+        budget = self._context.limits_for(req.model).budget()
+        try:
+            fitted = fit(messages, budget, counter_for(req.model))
+        except ContextTooLarge as e:
+            # No retry can make the task and the newest step smaller: fail for good, with the reason.
+            raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
+        if fitted.omitted or fitted.replaced:  # counts only: never the content of a conversation
+            activity.logger.info("context fitted to %s tokens for %s: %s messages not shown, %s results replaced",
+                                 budget, req.session_id, fitted.omitted, fitted.replaced)
+        return fitted.messages
 
     def _checked(self, tenant: str, session_id: str) -> None:
         """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry

@@ -29,7 +29,9 @@ RULES = [
     # The session log is part of the executor, but it is plain storage code: it knows nothing of Temporal or of the workflow.
     ("agent_executor.session_log", ["agent_executor.session_log", "agent_executor.config", "shared.scrub", "shared.ids"], False),
     # The executor's settings import only the session log's own config.
-    ("agent_executor.config", ["agent_executor.session_log.config", "audit.kafka_config"], False),
+    ("agent_executor.config", ["agent_executor.session_log.config", "agent_executor.context.config", "audit.kafka_config"], False),
+    # The context budget is plain code too: it knows nothing of Temporal, the log or the workflow.
+    ("agent_executor.context", ["agent_executor.context"], False),
     ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # the audit pipeline knows nothing of Temporal or the other services
     ("audit_writer", ["audit_writer", "audit"], False),  # the writer reads the event format and nothing of the executor
     ("testkit", PACKAGES, True),  # test support may reach everything

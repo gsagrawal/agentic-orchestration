@@ -17,6 +17,7 @@ from temporalio.worker import Worker
 
 from agent_executor.activities import Activities
 from agent_executor.config import ExecutorSettings
+from agent_executor.context.config import ContextConfig
 from agent_executor.session_log.factory import open_session_log
 from agent_executor.session_log.sqlite import SqliteSessionLog
 from shared.contract import TASK_QUEUE
@@ -85,6 +86,7 @@ async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: E
             FakeNotifier(str(root / "notifier.db")),
             session_log=await open_log_or_local_fake(settings, root),
             audit=audit,  # None unless an audit publisher is configured
+            context=ContextConfig.load(settings.context_config),
         )
     except BaseException:
         if audit is not None:  # setting up the session log failed: do not leave a producer (and its buffered events) behind
