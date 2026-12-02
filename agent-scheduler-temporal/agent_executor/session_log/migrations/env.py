@@ -1,7 +1,7 @@
 """Alembic environment for the session log database. Run from agent-scheduler-temporal/:
 
     SESSION_LOG_MIGRATE_DSN=postgresql://postgres:dev@localhost:5433/session_log \
-        alembic -c session_log/alembic.ini upgrade head
+        alembic -c agent_executor/session_log/alembic.ini upgrade head
 """
 import os
 

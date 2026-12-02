@@ -8,7 +8,6 @@ shared by every worker process pointed at the same directory.
 import argparse
 import asyncio
 import logging
-import os
 import signal
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +16,8 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from agent_executor.activities import Activities
-from session_log.factory import session_log_from_env
+from agent_executor.config import ExecutorSettings
+from agent_executor.session_log.factory import open_session_log
 from shared.contract import TASK_QUEUE
 from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
@@ -42,27 +42,28 @@ STICKY_TIMEOUT = timedelta(seconds=2)
 GRACEFUL_SHUTDOWN = timedelta(seconds=30)
 
 
-def audit_from_env():
+def audit_from_env(settings: ExecutorSettings | None = None):
     """The audit publisher for this process. AUDIT_FAKE_FILE: the file fake (one JSON line per event). Unset: no audit trail,
     and a warning says so, because a forgotten variable would otherwise mean unrecorded tool calls."""
-    path = os.environ.get("AUDIT_FAKE_FILE")
-    if not path:
-        if os.environ.get("AUDIT_REQUIRED") == "1":  # the strict mode for a real deployment: no audit, no worker
+    settings = settings or ExecutorSettings()
+    if not settings.audit_fake_file:
+        if settings.audit_required:  # the strict mode for a real deployment: no audit, no worker
             raise RuntimeError("AUDIT_REQUIRED=1 but no audit publisher is configured (AUDIT_FAKE_FILE)")
         logging.getLogger("agent_executor").warning("AUDIT_FAKE_FILE is not set: tool calls are NOT being audited")
         return None
-    return FileAuditPublisher(path)
+    return FileAuditPublisher(str(settings.audit_fake_file))
 
 
-def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
+async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: ExecutorSettings | None = None) -> Activities:
+    settings = settings or ExecutorSettings()
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
-    audit = audit_from_env()  # first: it can refuse to start, and then no connection pool has been opened yet
+    audit = audit_from_env(settings)  # first: it can refuse to start, and then no connection pool has been opened yet
     return Activities(
         ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
         FakeSandboxController(str(root / "sandbox.db")),
         FakeNotifier(str(root / "notifier.db")),
-        session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
+        session_log=await open_session_log(settings),  # None unless SESSION_LOG_DSN is set
         audit=audit,  # None unless AUDIT_FAKE_FILE is set
     )
 
@@ -72,7 +73,7 @@ async def run_worker(
     graceful_shutdown: timedelta = GRACEFUL_SHUTDOWN,
 ) -> None:
     client = await Client.connect(address)
-    acts = build_activities(data_dir, tool_delay_s)
+    acts = await build_activities(data_dir, tool_delay_s)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):  # a polite stop; kill -9 is the case the tests use
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -84,7 +85,7 @@ async def run_worker(
         ):
             await stop.wait()
     finally:
-        acts.close()
+        await acts.close()
 
 
 if __name__ == "__main__":

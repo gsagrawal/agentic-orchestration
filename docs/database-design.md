@@ -210,7 +210,7 @@ conversation there makes leaving Temporal costly (D2 lists "history grows too la
 - **Retention is 30 days after a session ends** by default, configurable per tenant. Legal hold overrides.
 
 **Store.** Postgres for entry rows keyed by `(session_id, seq)`, plus the object store
-for large bodies (threshold in `config/session_log.toml`, default 64 KB) with a pointer in the row.
+for large bodies (threshold in `agent_executor/session_log/session_log.toml`, default 64 KB) with a pointer in the row.
 Not partitioned by time (decided while building it): retention is per session and per tenant, which does not line
 up with time partitions, so the purge job deletes by session instead. Options considered:
 

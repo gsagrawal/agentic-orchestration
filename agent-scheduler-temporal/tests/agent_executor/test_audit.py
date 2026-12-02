@@ -159,21 +159,25 @@ async def test_a_session_with_no_tenant_is_told_the_entry_is_invalid_not_that_th
     assert result.counters.audit_unavailable == 0 and result.counters.tool_calls == 0 and sink.read_all() == []
 
 
-def test_closing_closes_every_part_even_if_one_fails(tmp_path):
+async def test_closing_closes_every_part_even_if_one_fails(tmp_path):
     closed = []
 
     class Part:
         def __init__(self, name, fail=False):
             self.name, self.fail = name, fail
 
-        def close(self):
+        async def close(self):  # the session log's close is async
             closed.append(self.name)
             if self.fail:
                 raise RuntimeError(self.name)
 
+    class SyncPart(Part):
+        def close(self):  # the audit publisher's close is not
+            closed.append(self.name)
+
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")),
-                      session_log=Part("log", fail=True), audit=Part("audit"))
-    acts.close()  # does not raise: it runs at shutdown, possibly because of another error
+                      session_log=Part("log", fail=True), audit=SyncPart("audit"))
+    await acts.close()  # does not raise: it runs at shutdown, possibly because of another error
     assert closed == ["log", "audit"]  # the audit producer was still closed (flushed)
 
 
