@@ -4,6 +4,24 @@ from temporalio.testing import WorkflowEnvironment
 from session_manager.client.temporal_client import register_search_attributes
 
 
+@pytest.fixture(autouse=True)
+def session_logs(monkeypatch):
+    """Remembers every in-memory session log a test creates, so that a test can read a session's conversation back."""
+    from fakes.session_log import InMemorySessionLog
+    from tests import helpers
+
+    helpers.LOGS.clear()
+    real_init = InMemorySessionLog.__init__
+
+    def tracking_init(self, *a, **k):
+        real_init(self, *a, **k)
+        helpers.LOGS.append(self)
+
+    monkeypatch.setattr(InMemorySessionLog, "__init__", tracking_init)
+    yield
+    helpers.LOGS.clear()
+
+
 @pytest.fixture
 async def env():
     """Temporal test environment with time skipping.
@@ -28,7 +46,11 @@ async def dev_env():
 def workers(dev_env, tmp_path):
     from testkit.harness import WorkerProcesses
 
+    from fakes.session_log import SqliteSessionLog
+    from tests import helpers
+
     w = WorkerProcesses(dev_env.client.service_client.config.target_host, tmp_path)
+    helpers.LOGS.append(SqliteSessionLog(str(tmp_path / "session_log.db")))  # the file the worker processes share
     yield w
     w.cleanup()
 

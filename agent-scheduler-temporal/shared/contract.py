@@ -20,7 +20,6 @@ UPDATE_REJECT = "reject"
 SIGNAL_MESSAGE = "message"
 SIGNAL_STOP = "stop"
 QUERY_COUNTERS = "counters"
-QUERY_HISTORY = "history"
 QUERY_OPEN_STEP = "open_step"
 
 
@@ -42,12 +41,14 @@ class Counters:
 class SessionState:
     """Everything the loop needs to carry into the next run after continue-as-new."""
 
-    history: list[dict]
     step: int
     seen_message_ids: list[str]
     sandbox_created_before: bool
     sandbox_used: bool
     continued: int  # how many times this session has continued as new
+    # Messages that arrived but are not in the session log yet (they are written just before the next model call). The
+    # conversation itself is not carried: it lives in the session log, so what crosses a continue-as-new stays small.
+    pending: list[dict] = field(default_factory=list)
     counters: Counters = field(default_factory=Counters)
     # When the session first started (workflow time). The active-run limit counts from here, so it
     # must survive continue-as-new: a fresh run must not get a fresh limit.
@@ -70,8 +71,7 @@ class SessionInput:
 @dataclass
 class SessionResult:
     """What the workflow returns: small and fixed in size, however long the session ran. Anything that
-    only wants to know how it ended (the status endpoint) reads this and never the history, which is
-    available separately through the workflow's `history` query."""
+    only wants to know how it ended (the status endpoint) reads this. The conversation is in the session log."""
 
     status: str  # "finished", "step_cap", "stopped", "expired", "rejected" or "timed_out"
     steps: int

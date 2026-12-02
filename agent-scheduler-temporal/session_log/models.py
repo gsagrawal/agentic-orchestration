@@ -11,10 +11,18 @@ SEQ_SLOTS_PER_STEP = 4  # room for one more kind per step without renumbering
 class Kind(str, Enum):
     MODEL_REPLY = "model_reply"  # written when the model returns, before any tool is dispatched
     TOOL_REQUEST = "tool_request"  # written before the tool runs (arguments, idempotency key)
-    TOOL_RESULT = "tool_result"  # written after the tool returns
+    TOOL_RESULT = "tool_result"  # written after the tool returns; also what the workflow writes for a call that was denied or never made
+    HUMAN_REPLY = "human_reply"  # the answer (or the rejection) of a human the agent asked; takes the place of a tool result
+    INPUT = "input"  # the messages that reach the agent before this step's model call (the first one, or later ones the user sent)
 
 
-_KIND_ORDER = {Kind.MODEL_REPLY: 0, Kind.TOOL_REQUEST: 1, Kind.TOOL_RESULT: 2}
+# A step has a model reply and then either a tool call (request, result) or a question to a human (reply), so a human
+# reply shares the slot of the tool result: the key (tenant, session, seq) then makes the two exclusive. Slot 3 was free.
+_KIND_ORDER = {Kind.MODEL_REPLY: 0, Kind.TOOL_REQUEST: 1, Kind.TOOL_RESULT: 2, Kind.HUMAN_REPLY: 2, Kind.INPUT: 3}
+
+# Kinds whose content is replayed as it is (a model reply is acted on again after a retry; an input is the user's own words,
+# and a human reply is an answer the agent may need verbatim). Every other entry is a record of what a tool did: scrubbed.
+REPLAYED_AS_IS = frozenset({Kind.MODEL_REPLY, Kind.INPUT, Kind.HUMAN_REPLY})
 
 
 def seq_for(step: int, kind: Kind) -> int:

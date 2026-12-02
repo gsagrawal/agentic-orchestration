@@ -18,6 +18,7 @@ from session_manager.client.temporal_client import BACKSTOP_MARGIN_S, TemporalCl
 from tool_service.service import ToolService
 from tool_service.tools import FakeTools
 from agent_executor.workflow import AgentSession
+from session_log.context import build_context
 
 
 @dataclass
@@ -32,10 +33,20 @@ class Outcome:
     history: list
 
 
+# Every session log a test creates (an Activities without a log of its own makes an in-memory one, a worker process
+# makes a SQLite file): the conftest fills this in, and `outcome` finds the session's conversation in it.
+LOGS: list = []
+
+
+def conversation(session_id: str, for_step: int | None = None) -> list[dict]:
+    """The messages the model was shown for this session (for one step's call, or the whole session), rebuilt from the session log."""
+    entries = [e for log in LOGS for e in log.read_any_tenant(session_id)]
+    return build_context(sorted(entries, key=lambda e: e.seq), for_step)
+
+
 async def outcome(handle) -> Outcome:
     result = await handle.result()
-    history = await handle.query(AgentSession.history)
-    return Outcome(result.status, result.steps, result.continued, result.counters, history)
+    return Outcome(result.status, result.steps, result.continued, result.counters, conversation(handle.id))
 
 
 async def wait_until(check, timeout=20.0, interval=0.05):
@@ -50,22 +61,6 @@ async def wait_until(check, timeout=20.0, interval=0.05):
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("condition not reached in time")
         await asyncio.sleep(interval)
-
-
-from temporalio.api.enums.v1 import EventType
-from temporalio.converter import DataConverter
-
-
-async def model_inputs(handle) -> list[dict]:
-    """What the model was shown, read from the workflow's recorded history (works across processes)."""
-    inputs = []
-    async for event in handle.fetch_history_events():
-        if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
-            attrs = event.activity_task_scheduled_event_attributes
-            if attrs.activity_type.name == "call_model":
-                [req] = await DataConverter.default.decode(attrs.input.payloads)
-                inputs.append(req)
-    return inputs
 
 
 def start(api, tenant, user="u1", agent="researcher"):

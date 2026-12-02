@@ -21,10 +21,10 @@ TOOL_MAX_ATTEMPTS = 5
 class ModelRequest:
     session_id: str
     step: int
-    history: list[dict]
+    history: list[dict]  # empty when the workflow schedules the call: the activity fills it in from the session log
     script: list[dict]
     loop: bool
-    tenant: str = ""  # for the session log (row-level isolation); required when a session log is configured
+    tenant: str = ""  # the session log's tenant (row-level isolation); the context is read from there, so it is required
 
 
 @dataclass
@@ -34,6 +34,19 @@ class ToolCall:
     tool: str
     args: dict
     tenant: str = ""
+    sandbox_recreated: bool = False  # the model must be told: kept in the request entry, so the context can say it
+
+
+@dataclass
+class LogEvent:
+    """Something the workflow decided, to be written to the session log: the messages that reach the agent before a step, a
+    tool call that was denied or never made, a human's answer. (The activities write the rest themselves.)"""
+
+    session_id: str
+    tenant: str
+    step: int
+    kind: str  # a session_log.models.Kind value
+    payload: dict
 
 
 @dataclass

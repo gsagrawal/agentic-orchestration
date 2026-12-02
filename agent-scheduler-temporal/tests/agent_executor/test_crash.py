@@ -13,7 +13,7 @@ from session_manager.repo.agent_repo import load_agent
 from shared.contract import SessionInput
 from tool_service.service import ToolService
 from agent_executor.workflow import AgentSession
-from tests.helpers import model_inputs, outcome, wait_until
+from tests.helpers import conversation, outcome, wait_until
 
 pytestmark = pytest.mark.integration
 
@@ -77,8 +77,7 @@ async def test_non_idempotent_tool_is_never_run_twice(dev_env, workers, point):
     assert result.counters.tool_outcome_unknown == (1 if status == "outcome_unknown" else 0)
     if status == "outcome_unknown":
         # The model's next input carries the "outcome unknown" result for step 0.
-        step1 = [r for r in await model_inputs(handle) if r["step"] == 1][0]
-        assert {"role": "tool", "step": 0, "tool": "send_email", "status": "outcome_unknown", "value": None} in step1["history"]
+        assert {"role": "tool", "step": 0, "tool": "send_email", "status": "outcome_unknown", "value": None} in conversation(handle.id, for_step=1)
 
 
 @pytest.mark.parametrize("agent_id,status,effects", [("setter", "ok", 1), ("mailer", "outcome_unknown", 0)])

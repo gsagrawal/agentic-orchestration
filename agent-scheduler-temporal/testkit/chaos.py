@@ -19,6 +19,8 @@ from testkit.invariants import SessionOutcome
 from shared.contract import ReplyUpdate, SessionInput
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
+from fakes.session_log import SqliteSessionLog
+from session_log.context import build_context
 from tool_service.service import ToolService
 from agent_executor.workflow import AgentSession
 from shared.tool_catalog import TOOL_CATALOG
@@ -114,11 +116,11 @@ async def run_chaos(
             kills += 1
             if time.monotonic() - start > timeout_s:
                 raise TimeoutError(f"{n_sessions} sessions did not finish in {timeout_s} s")
-        # The workflow's result is small; the history is read by query, which needs a live worker, so do
-        # it now, before the workers are stopped.
+        # The workflow's result is small; the conversation is in the session log (the SQLite fake the workers share).
+        log = SqliteSessionLog(f"{data_dir}/session_log.db")
         results = {}
         for (sid, handle), result in zip(handles.items(), all_done.result()):
-            results[sid] = SessionOutcome(result.status, result.steps, await handle.query(AgentSession.history))
+            results[sid] = SessionOutcome(result.status, result.steps, build_context(log.read("tenant-1", sid)))
     finally:
         for t in answerers:
             t.cancel()

@@ -36,8 +36,8 @@ The choices made while building the proof of concept, and what was rejected inst
 - **Blocking SQLite calls run in threads** (`asyncio.to_thread`) so heartbeats keep going.
 - **Counters live in the workflow and count logical calls** (a retried call counts once). They carry over on
   continue-as-new. Rejected: counting attempts in the tool service, or in search attributes (a second copy).
-- **The workflow result is small and fixed** (status, steps, counters). The full history is a `history` query, which needs
-  a running worker. Rejected: putting history in the result (it grows with the session and must fit in one payload).
+- **The workflow result is small and fixed** (status, steps, counters). The conversation is in the session log, not in
+  the workflow. Rejected: putting history in the result (it grows with the session and must fit in one payload).
 
 ## Human interaction
 

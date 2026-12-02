@@ -1,0 +1,34 @@
+"""The model's context, rebuilt from the session log. Pure: entries in, messages out, no I/O.
+
+The log is the one place the conversation lives; the workflow holds progress only. A step's model call is shown every
+entry before it, in this order within a step: the messages that reached the agent, the model's reply, a system note, then
+the tool result or the human's answer. A tool request is not a message of its own: it is what the result belongs to."""
+from session_log.models import Entry, Kind
+
+SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
+
+# Order inside one step. (Not the seq: the seq only has to be unique per entry.)
+_ORDER = {Kind.INPUT: 0, Kind.MODEL_REPLY: 1, Kind.TOOL_REQUEST: 2, Kind.TOOL_RESULT: 3, Kind.HUMAN_REPLY: 3}
+
+
+def build_context(entries: list[Entry], for_step: int | None = None) -> list[dict]:
+    """The messages for the model call of `for_step`: everything before it, plus the messages that arrived just before it.
+    Its own reply (written already when the call is a retry), request and result are left out. None: the whole session
+    (for tests and debugging)."""
+    messages: list[dict] = []
+    for e in sorted(entries, key=lambda e: (e.step, _ORDER[e.kind])):
+        if for_step is not None and (e.step > for_step or (e.step == for_step and e.kind is not Kind.INPUT)):
+            continue
+        p = e.payload
+        if e.kind is Kind.INPUT:
+            messages.extend({"role": "user", **m} for m in p["messages"])
+        elif e.kind is Kind.MODEL_REPLY:
+            messages.append({"role": "assistant", "step": e.step, "action": p["action"]})
+        elif e.kind is Kind.TOOL_REQUEST:
+            if p.get("sandbox_recreated"):
+                messages.append({"role": "system", "step": e.step, "content": SANDBOX_RECREATED})
+        elif e.kind is Kind.TOOL_RESULT:
+            messages.append({"role": "tool", "step": e.step, **p})
+        elif e.kind is Kind.HUMAN_REPLY:
+            messages.append({"role": "human", "step": e.step, **({"rejected": True} if p.get("rejected") else {}), "content": p["content"]})
+    return messages

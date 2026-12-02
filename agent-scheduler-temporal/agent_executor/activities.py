@@ -4,19 +4,22 @@ Component: agent-executor (the worker process hosts these next to the workflow).
 Activities hold no secrets. The model, sandbox and tool service are injected.
 """
 import asyncio
+import dataclasses
 import logging
 from datetime import datetime, timezone
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall
+from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt, check_id
+from fakes.session_log import InMemorySessionLog
+from session_log.context import build_context
+from session_log.models import Entry, Kind, SessionClosed, StaleAttempt as LogStaleAttempt, check_id, seq_for
 from session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
@@ -41,21 +44,18 @@ class Activities:
         self._sandbox = sandbox
         self._notifier = notifier or FakeNotifier(tool_service.path + ".notifier")
         self._model = model or ScriptedModel()
-        self._log = session_log  # None: the executor runs without a session log
+        # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
+        # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
+        self._log = session_log or InMemorySessionLog()
+        self.log = self._log
         self._audit = audit  # None: the executor runs without an audit trail
 
-    def _logging(self, tenant: str, session_id: str) -> bool:
-        """True if this call is logged. An activity scheduled before the session log was switched on carries no tenant;
-        it is not logged (and a warning says so) rather than failing a session that is already running. A tenant or
-        session id the log would refuse is a data error: retrying cannot help, and the activity retries are unbounded,
-        so the activity fails for good."""
-        if self._log is None:
-            return False
+    def _checked(self, tenant: str, session_id: str) -> None:
+        """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry
+        can fix that: the activity fails for good (the activity retries are unbounded)."""
         if not tenant:
-            activity.logger.warning("no tenant on this call (scheduled before the session log was on?): not logged")
-            return False
+            raise ApplicationError("this call carries no tenant, so there is no session log to read its context from", type="BadId", non_retryable=True)
         self._require_ids(tenant, session_id)
-        return True
 
     @staticmethod
     def _require_ids(tenant: str, session_id: str) -> None:
@@ -81,15 +81,23 @@ class Activities:
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
-        if not self._logging(req.tenant, req.session_id):
-            return self._model.call(req)
+        self._checked(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
         stored = await self._log_get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
-            action = self._model.call(req)
+            entries = await asyncio.to_thread(self._log.read, req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
+            action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
             stored = await self._log_append(
                 Entry(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, {"action": action}))
         return stored.payload["action"]
+
+    @activity.defn
+    async def record_event(self, ev: LogEvent) -> dict:
+        """Writes what the workflow decided to the log (idempotent per place in the session) and returns what is stored, which
+        on a retry is what the first attempt wrote."""
+        self._checked(ev.tenant, ev.session_id)
+        stored = await self._log_append(Entry(ev.tenant, ev.session_id, ev.step, Kind(ev.kind), activity.info().attempt, ev.payload))
+        return stored.payload
 
     @activity.defn
     async def audit_tool_call(self, call: AuditCall) -> None:
@@ -115,7 +123,8 @@ class Activities:
 
     @activity.defn
     async def close_session_log(self, end: SessionEnd) -> None:
-        if self._logging(end.tenant, end.session_id):
+        if end.tenant:  # a session that never got as far as a tenant has no log to close
+            self._require_ids(end.tenant, end.session_id)
             await asyncio.to_thread(self._log.close_session, end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
@@ -132,24 +141,23 @@ class Activities:
         which rises on every retry, so the tool service can fence an older attempt."""
         key = f"{call.session_id}:{call.step}"
         attempt = activity.info().attempt
-        log_on = self._logging(call.tenant, call.session_id)
-        if log_on:
-            # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
-            # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
-            # evidence that the effect may have happened.
-            try:
-                await self._log_append(Entry(
-                    call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
-                    {"tool": call.tool, "args": call.args, "key": key}))
-            except ApplicationError:
-                raise  # stale attempt or ended session
-            except Exception as e:
-                # Retried like any infrastructure failure. If the retries run out and the tool service has never seen this
-                # call, the workflow tells the model it was not made (it was not). If an earlier attempt did reach the
-                # tool service (it ran, then the worker died), "not made" would be false, so the error carries another
-                # type and the workflow gives the honest "outcome unknown" answer.
-                seen = await asyncio.to_thread(self._tools.state, key) != "none"
-                raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
+        self._checked(call.tenant, call.session_id)
+        # Before the effect: the record that the call was attempted. It is not what stops a double execution (the
+        # idempotency key at the tool service is, as before); a request with no result after a crash is the log's
+        # evidence that the effect may have happened.
+        try:
+            await self._log_append(Entry(
+                call.tenant, call.session_id, call.step, Kind.TOOL_REQUEST, attempt,
+                {"tool": call.tool, "args": call.args, "key": key, **({"sandbox_recreated": True} if call.sandbox_recreated else {})}))
+        except ApplicationError:
+            raise  # stale attempt or ended session
+        except Exception as e:
+            # Retried like any infrastructure failure. If the retries run out and the tool service has never seen this
+            # call, the workflow tells the model it was not made (it was not). If an earlier attempt did reach the
+            # tool service (it ran, then the worker died), "not made" would be false, so the error carries another
+            # type and the workflow gives the honest "outcome unknown" answer.
+            seen = await asyncio.to_thread(self._tools.state, key) != "none"
+            raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
         try:
             # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
             # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
@@ -169,18 +177,15 @@ class Activities:
             running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
             raise
         outcome = {"status": result.status, "value": result.value}
-        if log_on:
-            try:
-                # The log keeps a scrubbed copy; the workflow gets the real result, so turning the log on changes nothing
-                # for the agent.
-                await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, outcome))
-            except ApplicationError:
-                raise  # stale attempt or ended session: this worker must stop
-            except Exception:
-                # The effect has happened. Failing the activity now would retry it, burn the retry budget and could tell
-                # the model a call that succeeded did not. A lost log entry is the lesser harm; the result is still in
-                # the workflow history.
-                activity.logger.warning("session log write failed after the tool ran; carrying on", exc_info=True)
+        try:
+            # The model's next context is read from this entry, so it has to be there: the log keeps the scrubbed copy, and the
+            # scrubbed copy is what the model is shown. If the write fails the activity fails and is retried; the tool service
+            # holds the result under its key, so the retry runs nothing again and only writes the entry.
+            await self._log_append(Entry(call.tenant, call.session_id, call.step, Kind.TOOL_RESULT, attempt, {"tool": call.tool, **outcome}))
+        except ApplicationError:
+            raise  # stale attempt or ended session: this worker must stop
+        except Exception as e:
+            raise ApplicationError(f"the session log could not be written after the tool ran: {e!r}", type="SessionLogDown") from e
         return outcome
 
     @activity.defn
@@ -206,5 +211,5 @@ class Activities:
     def all(self):
         return [
             self.call_model, self.ensure_sandbox, self.stop_sandbox, self.run_tool,
-            self.request_human, self.mark_expired, self.close_session_log, self.audit_tool_call,
+            self.request_human, self.mark_expired, self.close_session_log, self.audit_tool_call, self.record_event,
         ]

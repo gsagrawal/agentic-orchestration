@@ -259,3 +259,38 @@ def test_one_tenants_purge_failure_does_not_stop_the_others(parts):
     assert log.read("good", "s") == []  # ...but the healthy tenant was purged
     blobs.delete_prefix = real
     assert purger.purge_expired(NOW) == 1  # and the failed one is finished next time
+
+
+def test_the_kinds_the_context_needs_are_stored_and_the_replayed_ones_are_not_scrubbed(parts):
+    log, *_ = parts
+    said = log.append(entry(kind=Kind.INPUT, step=2, messages=[{"content": "the password is hunter22hunter"}]))
+    answer = log.append(entry(kind=Kind.HUMAN_REPLY, step=3, content="use api_key=abc12345"))
+    assert log.get("acme", "s1", 2, Kind.INPUT).payload == said.payload and "hunter22hunter" in str(said.payload)
+    assert log.get("acme", "s1", 3, Kind.HUMAN_REPLY).payload == answer.payload == {"content": "use api_key=abc12345"}
+
+
+def test_a_human_reply_and_a_tool_result_share_a_place_so_a_step_has_only_one(parts):
+    log, *_ = parts
+    log.append(entry(kind=Kind.HUMAN_REPLY, step=1, content="yes"))
+    assert log.get("acme", "s1", 1, Kind.TOOL_RESULT) is None  # same place, but not the same kind: not handed back as a tool result
+    assert log.append(entry(kind=Kind.TOOL_RESULT, step=1, status="ok")).kind is Kind.HUMAN_REPLY  # the first one written stays
+
+
+def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them_are_stored(pg_admin_dsn, pg_roles):
+    from alembic import command
+    from alembic.config import Config
+
+    from tests import pg
+    from tests.session_log.conftest import ALEMBIC_INI
+
+    with pg.migrated_database(pg_admin_dsn, ALEMBIC_INI) as (_, owner):
+        cfg = Config(str(ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", owner)
+        with psycopg.connect(owner, autocommit=True) as conn:
+            conn.execute("INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, payload_size)"
+                         " VALUES ('acme', 's1', 3, 0, 'input', 1, 'k', '\\x00', 1)")
+            with pytest.raises(Exception):
+                command.downgrade(cfg, "0001")  # an input row cannot be turned into an old kind: refused, not quietly lost
+            conn.execute("DELETE FROM session_log_entries")
+        command.downgrade(cfg, "0001")
+        command.upgrade(cfg, "head")

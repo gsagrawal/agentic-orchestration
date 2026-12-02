@@ -23,6 +23,7 @@ from audit.kafka_config import KafkaSettings
 from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
+from fakes.session_log import SqliteSessionLog
 from tool_service.service import ToolService
 from tool_service.tools import FakeTools
 from agent_executor.workflow import AgentSession
@@ -62,6 +63,16 @@ def audit_from_env():
     return FileAuditPublisher(path)
 
 
+def log_from_env_or_fake(root: Path):
+    """The session log is where the model's context comes from, so a worker always has one. SESSION_LOG_DSN: Postgres. Without it, a
+    SQLite file under the data directory that every worker process on that directory shares (a laptop and the tests, not production)."""
+    log = session_log_from_env()
+    if log is not None:
+        return log
+    logging.getLogger("agent_executor").warning("SESSION_LOG_DSN is not set: the conversation is kept in a local SQLite fake, not a real session log")
+    return SqliteSessionLog(str(root / "session_log.db"))
+
+
 def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -71,7 +82,7 @@ def build_activities(data_dir: str, tool_delay_s: float = 0.0) -> Activities:
             ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
             FakeSandboxController(str(root / "sandbox.db")),
             FakeNotifier(str(root / "notifier.db")),
-            session_log=session_log_from_env(),  # None unless SESSION_LOG_DSN is set
+            session_log=log_from_env_or_fake(root),
             audit=audit,  # None unless an audit publisher is configured
         )
     except BaseException:

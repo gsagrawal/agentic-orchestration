@@ -16,7 +16,7 @@ from psycopg_pool import ConnectionPool
 from session_log.blobs import BlobStore
 from session_log.config import SessionLogConfig
 from session_log.crypto import Cipher
-from session_log.models import Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
+from session_log.models import REPLAYED_AS_IS, Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
 from shared.scrub import scrub
 
 INSERT_ENTRY = """
@@ -49,9 +49,9 @@ class PostgresSessionLog:
             yield conn
 
     def append(self, entry: Entry) -> Entry:
-        # A tool request and a tool result are records: nothing is ever run or replayed from them, so they are scrubbed.
-        # A model reply is replayed exactly on a retry (the workflow acts on it), so it is stored as it is.
-        stored_payload = entry.payload if entry.kind is Kind.MODEL_REPLY else scrub(entry.payload)
+        # What a tool did is scrubbed, and that scrubbed copy is what the model is shown from then on. A model reply, a message
+        # from the user and a human's answer are replayed as they are, so they are stored as they are.
+        stored_payload = entry.payload if entry.kind in REPLAYED_AS_IS else scrub(entry.payload)
         plaintext = json.dumps(stored_payload, separators=(",", ":"), sort_keys=True).encode()
         key_id, ciphertext = self._cipher.encrypt(entry.tenant, plaintext, f"{entry.session_id}/{entry.seq}")
         blob_ref = None
@@ -96,7 +96,8 @@ class PostgresSessionLog:
     def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
         check_id("session_id", session_id)
         with self._tenant_tx(tenant) as conn:
-            return self._select(conn, tenant, session_id, seq_for(step, kind))
+            found = self._select(conn, tenant, session_id, seq_for(step, kind))
+        return found if found is not None and found.kind is kind else None  # a human reply shares its slot with a tool result
 
     def read(self, tenant: str, session_id: str, up_to_seq: int | None = None) -> list[Entry]:
         check_id("session_id", session_id)
