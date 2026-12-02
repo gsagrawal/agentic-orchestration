@@ -7,7 +7,7 @@ from session_manager.client.temporal_client import register_search_attributes
 @pytest.fixture(autouse=True)
 def session_logs(monkeypatch):
     """Remembers every in-memory session log a test creates, so that a test can read a session's conversation back."""
-    from fakes.session_log import InMemorySessionLog
+    from agent_executor.session_log.memory import InMemorySessionLog
     from tests import helpers
 
     helpers.LOGS.clear()
@@ -46,7 +46,7 @@ async def dev_env():
 def workers(dev_env, tmp_path):
     from testkit.harness import WorkerProcesses
 
-    from fakes.session_log import SqliteSessionLog
+    from agent_executor.session_log.sqlite import SqliteSessionLog
     from tests import helpers
 
     w = WorkerProcesses(dev_env.client.service_client.config.target_host, tmp_path)

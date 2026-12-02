@@ -19,8 +19,8 @@ from testkit.invariants import SessionOutcome
 from shared.contract import ReplyUpdate, SessionInput
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
-from fakes.session_log import SqliteSessionLog
-from session_log.context import build_context
+from agent_executor.session_log.context import build_context
+from agent_executor.session_log.sqlite import SqliteSessionLog
 from tool_service.service import ToolService
 from agent_executor.workflow import AgentSession
 from shared.tool_catalog import TOOL_CATALOG
@@ -120,7 +120,7 @@ async def run_chaos(
         log = SqliteSessionLog(f"{data_dir}/session_log.db")
         results = {}
         for (sid, handle), result in zip(handles.items(), all_done.result()):
-            results[sid] = SessionOutcome(result.status, result.steps, build_context(log.read("tenant-1", sid)))
+            results[sid] = SessionOutcome(result.status, result.steps, build_context(await log.read("tenant-1", sid)))
     finally:
         for t in answerers:
             t.cancel()

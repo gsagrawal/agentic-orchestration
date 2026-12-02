@@ -18,7 +18,7 @@ from session_manager.client.temporal_client import BACKSTOP_MARGIN_S, TemporalCl
 from tool_service.service import ToolService
 from tool_service.tools import FakeTools
 from agent_executor.workflow import AgentSession
-from session_log.context import build_context
+from agent_executor.session_log.context import build_context
 
 
 @dataclass

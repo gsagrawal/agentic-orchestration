@@ -181,7 +181,7 @@ A SIGTERM test checks graceful shutdown: a running tool call finishes (30 s grac
   tenant and session; the workflow carries progress only (step, counters, messages not yet logged), through
   continue-as-new too. So what Temporal records does not grow with the conversation (a test checks that the model
   activity's input is the same size at step 50 as at step 0). There is no `history` query any more: the log is where
-  to look (`session_log.context.build_context` rebuilds what the model was shown).
+  to look (`agent_executor.session_log.context.build_context` rebuilds what the model was shown).
 - **Sessions that were running when this change was deployed cannot continue**: their conversation is in the old
   workflow history, not in the log. Drain the executor first.
 - **The model is still shown the whole conversation**, read from the log. Nothing shortens it (see "Not built at all").

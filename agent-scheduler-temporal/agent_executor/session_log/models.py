@@ -1,9 +1,11 @@
-"""What the session log stores. Plain data, no I/O."""
-from dataclasses import dataclass, field
+"""What the session log stores: typed entries and their payloads. No I/O."""
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
 
 from shared.ids import check_id  # noqa: F401  (re-exported: ids end up in object-store keys)
-
 
 SEQ_SLOTS_PER_STEP = 4  # room for one more kind per step without renumbering
 
@@ -38,6 +40,49 @@ class StaleAttempt(Exception):
     """A newer attempt already wrote this entry: the caller is a worker that was replaced and must stop."""
 
 
+# ---- the payload of each kind of entry: a pydantic model, so what is written and what is read back is checked ----
+
+class _Payload(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class ModelReplyPayload(_Payload):
+    action: dict[str, Any]  # what the model decided: {"do": "tool", "tool": ..., "args": ...}, {"do": "finish"}, ...
+
+
+class ToolRequestPayload(_Payload):
+    tool: str
+    args: dict[str, Any]
+    key: str  # the idempotency key the tool service sees
+    sandbox_recreated: bool = False  # the sandbox this call needed was gone and made again: the context tells the model
+
+
+class ToolResultPayload(_Payload):
+    status: str  # "ok", "error", "outcome_unknown", or "denied" (written by the workflow, for a call that was not made)
+    value: Any = None
+    tool: str | None = None  # the context names the tool of each result
+
+
+class InputPayload(_Payload):
+    messages: list[dict[str, Any]]  # each {"content": ...}, and a "message_id" for one the user sent during the session
+
+
+class HumanReplyPayload(_Payload):
+    content: str
+    rejected: bool = False
+
+
+Payload = ModelReplyPayload | ToolRequestPayload | ToolResultPayload | InputPayload | HumanReplyPayload
+
+PAYLOAD_MODELS: dict[Kind, type[_Payload]] = {
+    Kind.MODEL_REPLY: ModelReplyPayload,
+    Kind.TOOL_REQUEST: ToolRequestPayload,
+    Kind.TOOL_RESULT: ToolResultPayload,
+    Kind.HUMAN_REPLY: HumanReplyPayload,
+    Kind.INPUT: InputPayload,
+}
+
+
 @dataclass(frozen=True)
 class Entry:
     tenant: str
@@ -45,13 +90,15 @@ class Entry:
     step: int
     kind: Kind
     attempt: int  # Temporal's attempt number of the activity that wrote it, for fencing
-    payload: dict = field(default_factory=dict)
+    payload: Payload
 
     def __post_init__(self):
         check_id("tenant", self.tenant)
         check_id("session_id", self.session_id)
         if self.step < 0 or self.attempt < 1:
             raise ValueError("step must be >= 0 and attempt >= 1")
+        if not isinstance(self.payload, PAYLOAD_MODELS[self.kind]):
+            raise ValueError(f"a {self.kind.value} entry needs a {PAYLOAD_MODELS[self.kind].__name__}, not {type(self.payload).__name__}")
 
     @property
     def seq(self) -> int:
