@@ -3,7 +3,7 @@ import pytest
 
 from tests import pg
 
-ALEMBIC_INI = pg.ROOT / "session_log" / "alembic.ini"
+ALEMBIC_INI = pg.ROOT / "agent_executor" / "session_log" / "alembic.ini"
 INIT_SQL = pg.ROOT / "docker" / "postgres" / "session-log-init.sql"
 
 
