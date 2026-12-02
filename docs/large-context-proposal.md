@@ -1,6 +1,6 @@
 # Large context: proposal for discussion
 
-Status: agreed order (drop, stub, summarise); each phase is its own pull request. **Phase 1 is built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: agreed order (drop, stub, summarise); each phase is its own pull request. **Phases 1 and 2 are built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
@@ -48,6 +48,8 @@ Agreed in discussion: **drop first, then stub, then summarise.** We do not trunc
 - Nothing is lost and no model call is needed. Cost: the model must realise it needs the result and spend a step asking for it.
 - Tools that can return something huge should also paginate or take filters (a page plus a "next" cursor); that is a per-tool improvement that can happen alongside.
 - Same idea as: Anthropic's context editing (clearing old tool results), OpenHands observation masking, Manus "restorable compression".
+
+**As built.** Opt-in per agent: only an agent that holds the `read_result` tool is shown stubs (otherwise a stub would promise a way back the agent does not have). A tool result larger than `stub_over_tokens` is stubbed once it is older than `keep_full_steps` steps; the newest results are shown whole however large, because the model has just asked for them. A stub keeps the message's shape (role, step, tool, status) and replaces the value with its size, a short preview and how to read it. A result that cannot fit even alone becomes a stub too, instead of the phase 1 notice. `read_result {"step": n, "offset": k}` is run by the executor itself (the tool service has no access to the log): it reads that session's own earlier result from the log (the scrubbed copy), returns at most `fetch_chars` characters, and says where the next part starts, so reading a huge result is paged. It goes through the same grant check and audit as any tool, and a read is safe to retry. Only successful results are stubbed; a failed or denied one is small and the model needs it.
 
 ### Phase 3: summaries
 - When old messages would be dropped, a model call summarises them. The summary is stored in the log as its own entry (a new kind), once, then used in place of those steps, so a retry shows the same thing.

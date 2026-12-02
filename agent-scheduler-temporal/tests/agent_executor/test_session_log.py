@@ -1,5 +1,6 @@
 """The executor writes the session log at each state change, and a retry reuses what an earlier attempt stored."""
 import dataclasses
+import json
 import uuid
 from datetime import datetime, timezone
 
@@ -440,3 +441,60 @@ async def test_a_session_much_longer_than_the_window_runs_to_the_end_and_the_mod
     assert max(sum(counter.count(m) for m in r.history) for r in model.seen) <= 2000
     assert any("not shown here" in str(r.history) for r in model.seen)  # and it was long enough to need it
     assert len(result.history) > 80  # the whole conversation is still in the log
+
+
+# ---- stubbing and read_result ----
+
+async def run_stub_session(env, tmp_path, log, with_read_result=True):
+    from shared.agent import AgentVersion
+    from shared.tool_catalog import TOOL_CATALOG
+
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    model = ScriptedModel(record=True)
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), model=model, session_log=log)
+    script = [tool("lookup", blob="b" * 12_000)] + [tool("lookup", k=str(i)) for i in range(3)] + [
+        {"do": "tool", "tool": "read_result", "args": {"step": 0}}, {"do": "finish"}]
+    tools = [t for t in TOOL_CATALOG.values() if with_read_result or t.name != "read_result"]
+    version = AgentVersion("a", 1, tools, ["read", "write", "code", "email"], 20, script)
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", version, "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    return session_id, model, result
+
+
+def tool_message(history, step):
+    return next(m for m in history if m["role"] == "tool" and m["step"] == step)
+
+
+async def test_a_large_old_result_is_shown_as_a_stub_and_can_be_read_back_in_full(env, tmp_path, log):
+    sid, model, result = await run_stub_session(env, tmp_path, log)
+    assert result.status == "finished"
+    assert tool_message(model.seen[2].history, 0)["value"].get("stub") is None  # still among the newest steps: whole
+    stubbed = tool_message(model.seen[4].history, 0)["value"]  # step 4 is where the model asks for it
+    assert stubbed["stub"] is True and stubbed["chars"] > 12_000 and '"step": 0' in stubbed["to_read_it"]
+    fetched = tool_message(result.history, 4)  # what the read_result call returned
+    assert fetched["status"] == "ok" and fetched["value"]["text"].startswith('{"tool": "lookup"') and fetched["value"]["next_offset"] == 8000
+    assert len(json.dumps((await log.get("acme", sid, 0, Kind.TOOL_RESULT)).payload.value)) > 12_000  # the log kept the whole result
+
+
+async def test_an_agent_without_read_result_is_never_shown_a_stub(env, tmp_path, log):
+    sid, model, result = await run_stub_session(env, tmp_path, log, with_read_result=False)
+    assert "stub" not in str([r.history for r in model.seen])
+    assert tool_message(model.seen[4].history, 0)["value"]["args"]["blob"] == "b" * 12_000  # whole: there is no way back to promise
+
+
+async def test_read_result_reads_only_this_sessions_past_results_and_says_so_otherwise(acts, log):
+    await log.append(put("acme", "s1", 0, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"out": "hello"})))
+    await log.append(put("acme", "s1", 1, Kind.TOOL_RESULT, ToolResultPayload(tool="send_email", status="denied")))
+    await log.append(put("acme", "s2", 0, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"out": "another session"})))
+    await log.append(put("globex", "s1", 0, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"out": "another tenant"})))
+
+    async def read(args, step=5):
+        return await on_attempt(1).run(acts.run_tool, ToolCall("s1", step, "read_result", args, "acme"))
+
+    ok = await read({"step": 0})
+    assert ok["status"] == "ok" and "hello" in ok["value"]["text"] and "another" not in str(ok)
+    for bad in ({"step": 1}, {"step": 9}, {"step": 5}, {"step": "0"}, {"step": 0, "offset": -1}, {}, {"step": True}):
+        assert (await read(bad))["status"] == "error", bad
+    assert acts._tools.ledger.counts() == {}  # the tool service was never asked: it only reads

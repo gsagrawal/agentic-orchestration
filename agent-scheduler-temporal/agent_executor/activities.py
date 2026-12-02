@@ -19,6 +19,7 @@ from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
 from agent_executor.context.config import ContextConfig
 from agent_executor.context.tokens import counter_for
+from agent_executor.context.stub import READ_RESULT, make_stub, read_stored, stub_old_results
 from agent_executor.context.window import ContextTooLarge, fit
 from agent_executor.session_log.context import build_context
 from agent_executor.session_log.memory import InMemorySessionLog
@@ -27,7 +28,7 @@ from agent_executor.session_log.models import (
     check_id, seq_for,
 )
 from agent_executor.session_log.store import SessionLog
-from tool_service.service import StaleAttempt, ToolService, UnknownTool
+from tool_service.service import StaleAttempt, ToolResult, ToolService, UnknownTool
 
 
 def _consume(future: asyncio.Future) -> None:
@@ -144,24 +145,28 @@ class Activities:
             # type and the workflow gives the honest "outcome unknown" answer.
             seen = await asyncio.to_thread(self._tools.state, key) != "none"
             raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
-        try:
-            # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
-            # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
-            running = asyncio.ensure_future(asyncio.to_thread(self._tools.execute, key, attempt, call.tool, call.args))
-            while True:
-                done, _ = await asyncio.wait({running}, timeout=HEARTBEAT_INTERVAL_S)
-                if done:
-                    result = running.result()
-                    break
-                activity.heartbeat()
-        except StaleAttempt as e:
-            # A newer attempt owns this key. Retrying this one can never help.
-            raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
-        except UnknownTool as e:
-            raise ApplicationError(f"no metadata for tool {e}", type="UnknownTool", non_retryable=True)
-        except asyncio.CancelledError:
-            running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
-            raise
+        if call.tool == READ_RESULT:
+            # Run here, not by the tool service: it reads an earlier result of this session back from the session log.
+            result = await self._read_result(call)
+        else:
+            try:
+                # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
+                # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
+                running = asyncio.ensure_future(asyncio.to_thread(self._tools.execute, key, attempt, call.tool, call.args))
+                while True:
+                    done, _ = await asyncio.wait({running}, timeout=HEARTBEAT_INTERVAL_S)
+                    if done:
+                        result = running.result()
+                        break
+                    activity.heartbeat()
+            except StaleAttempt as e:
+                # A newer attempt owns this key. Retrying this one can never help.
+                raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
+            except UnknownTool as e:
+                raise ApplicationError(f"no metadata for tool {e}", type="UnknownTool", non_retryable=True)
+            except asyncio.CancelledError:
+                running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
+                raise
         outcome = {"status": result.status, "value": result.value}
         try:
             # The model's next context is read from this entry, so it has to be there: the log keeps the scrubbed copy, and the
@@ -205,17 +210,37 @@ class Activities:
 
     # ---- private helpers, after the activities that call them ----
 
+    async def _read_result(self, call: ToolCall) -> ToolResult:
+        """read_result {"step": n, "offset": 0}: a part of what the tool of step n returned, as the log holds it (the scrubbed copy).
+        It only reads, so a retry is safe, and it reads only this session's own log, whatever the arguments say."""
+        args = call.args
+        step, offset, limit = args.get("step"), args.get("offset", 0), args.get("limit", self._context.stubbing.fetch_chars)
+        if not all(isinstance(n, int) and not isinstance(n, bool) for n in (step, offset, limit)) or min(step, offset, limit) < 0:
+            return ToolResult("error", {"error": 'read_result needs {"step": <a step number>} and, to read on, an "offset"'})
+        if step >= call.step:
+            return ToolResult("error", {"error": f"step {step} has not happened yet"})
+        stored = await self._session_log.get(call.tenant, call.session_id, step, Kind.TOOL_RESULT)
+        if stored is None or stored.payload.status != "ok":
+            return ToolResult("error", {"error": f"step {step} has no result to read"})
+        return ToolResult("ok", read_stored(stored.payload.value, step, offset, limit, self._context.stubbing.fetch_chars))
+
     def _fit(self, messages: list[dict], req: ModelRequest) -> list[dict]:
         """What the model is shown: the conversation, less what does not fit its budget (the log keeps all of it)."""
         budget = self._context.limits_for(req.model).budget()
+        counter, cfg = counter_for(req.model), self._context.stubbing
+        stubbed = 0
+        shrink = None
+        if req.can_fetch:  # the agent can read a result back, so a large old one is shown as a stub
+            messages, stubbed = stub_old_results(messages, req.step, counter, cfg)
+            shrink = lambda m, tokens: make_stub(m, tokens, cfg.preview_chars)  # noqa: E731  (also what a result too big to fit alone becomes)
         try:
-            fitted = fit(messages, budget, counter_for(req.model))
+            fitted = fit(messages, budget, counter, shrink)
         except ContextTooLarge as e:
             # No retry can make the task and the newest step smaller: fail for good, with the reason.
             raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
-        if fitted.omitted or fitted.replaced:  # counts only: never the content of a conversation
-            activity.logger.info("context fitted to %s tokens for %s: %s messages not shown, %s results replaced",
-                                 budget, req.session_id, fitted.omitted, fitted.replaced)
+        if fitted.omitted or fitted.replaced or stubbed:  # counts only: never the content of a conversation
+            activity.logger.info("context fitted to %s tokens for %s: %s messages not shown, %s results replaced, %s stubbed",
+                                 budget, req.session_id, fitted.omitted, fitted.replaced, stubbed)
         return fitted.messages
 
     def _checked(self, tenant: str, session_id: str) -> None:
