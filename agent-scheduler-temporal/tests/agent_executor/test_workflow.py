@@ -103,7 +103,7 @@ async def test_workflow_replays_deterministically(run_session):
 async def test_model_is_told_when_the_sandbox_was_recreated(env, tool_service, tmp_path):
     from fakes.sandbox import FakeSandboxController
     from fakes.scripted_model import ScriptedModel
-    from agent_executor.workflow import SANDBOX_RECREATED
+    from agent_executor.session_log.context import SANDBOX_RECREATED
 
     class DiesAfterFirstUse(FakeSandboxController):
         """FAKED: the sandbox disappears between the first and second code call."""
