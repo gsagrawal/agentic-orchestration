@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-from temporalio.client import Client, WorkflowUpdateFailedError
+from temporalio.client import Client, RPCTimeoutOrCancelledError, WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from testkit.harness import WorkerProcesses
@@ -72,8 +72,8 @@ async def _answer_when_asked(client: Client, sid: str, step: int) -> None:
             return
         except WorkflowUpdateFailedError:
             pass  # not waiting at that step yet
-        except RPCError:
-            pass  # no worker answered in time
+        except (RPCError, RPCTimeoutOrCancelledError):
+            pass  # no worker answered in time (a timeout is not an RPCError in the SDK)
         await asyncio.sleep(0.3)
 
 
