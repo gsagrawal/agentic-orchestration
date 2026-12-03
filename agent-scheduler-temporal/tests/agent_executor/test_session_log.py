@@ -243,10 +243,10 @@ async def test_a_retry_after_the_reply_was_written_is_not_shown_its_own_reply(ac
 async def test_the_workflow_writes_what_it_decided_and_a_retry_changes_nothing(acts, log):
     from agent_executor.models import LogEvent
 
-    ev = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT.value, {"tool": "send_email", "status": "denied"})
+    ev = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "denied"})
     first = await on_attempt(1).run(acts.record_event, ev)
     assert first["status"] == "denied" and first["tool"] == "send_email"
-    again = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT.value, {"tool": "send_email", "status": "error"})  # a retry never differs; if it did, the first wins
+    again = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "error"})  # a retry never differs; if it did, the first wins
     assert (await on_attempt(2).run(acts.record_event, again))["status"] == "denied"
 
 
@@ -254,7 +254,7 @@ async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
     from agent_executor.models import LogEvent
 
     with pytest.raises(ApplicationError) as e:
-        await on_attempt(1).run(acts.record_event, LogEvent("s1", "acme", 0, Kind.INPUT.value, {"messages": "not a list"}))
+        await on_attempt(1).run(acts.record_event, LogEvent("s1", "acme", 0, Kind.INPUT, {"messages": "not a list"}))
     assert e.value.type == "BadPayload" and e.value.non_retryable
 
 

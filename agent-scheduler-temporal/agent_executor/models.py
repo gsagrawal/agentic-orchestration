@@ -4,6 +4,9 @@ What crosses to the session manager (the workflow's input and result, the update
 is in shared/contract.py, not here. Nothing outside the executor should import this file."""
 from dataclasses import dataclass
 
+from agent_executor.session_log.context import Message
+from agent_executor.session_log.models import Kind
+
 # How fast a dead worker is noticed. A tool call heartbeats every HEARTBEAT_INTERVAL_S; if Temporal
 # sees none for HEARTBEAT_TIMEOUT_S it fails the attempt and retries it elsewhere. Without
 # heartbeats the only signal would be the tool's whole start-to-close timeout (10-30 s here, and
@@ -21,7 +24,7 @@ TOOL_MAX_ATTEMPTS = 5
 class ModelRequest:
     session_id: str
     step: int
-    history: list[dict]  # empty when the workflow schedules the call: the activity fills it in from the session log
+    history: list[Message]  # empty when the workflow schedules the call: the activity fills it in from the session log
     script: list[dict]
     loop: bool
     tenant: str = ""  # the session log's tenant (row-level isolation); the context is read from there, so it is required
@@ -45,8 +48,8 @@ class LogEvent:
     session_id: str
     tenant: str
     step: int
-    kind: str  # a session_log.models.Kind value
-    payload: dict
+    kind: Kind
+    payload: dict  # the model_dump of the kind's payload (session_log.models.PAYLOAD_MODELS); the activity validates it again
 
 
 @dataclass

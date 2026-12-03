@@ -14,6 +14,7 @@ the session log: the model activity reads its context from there, and every outc
 across a continue-as-new does not grow with the size of the conversation.
 """
 import asyncio
+from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from temporalio import workflow
@@ -27,10 +28,10 @@ with workflow.unsafe.imports_passed_through():
     )
     from audit.models import DECISION_ALLOWED, DECISION_DENIED
     from agent_executor.session_log.context import SANDBOX_RECREATED  # noqa: F401  (the note's text; tests look for it)
-    from agent_executor.session_log.models import Kind
+    from agent_executor.session_log.models import HumanReplyPayload, InputPayload, Kind, Payload, ToolResultPayload
     from shared.contract import (
         QUERY_COUNTERS, QUERY_OPEN_STEP, SIGNAL_MESSAGE, SIGNAL_STOP, UPDATE_REJECT, UPDATE_REPLY,
-        WORKFLOW_NAME, Counters, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput, SessionResult, SessionState,
+        WORKFLOW_NAME, Counters, InboxMessage, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput, SessionResult, SessionState,
     )
 
 # Retries are unbounded by design (tool calls are at-least-once); only the backoff is capped.
@@ -56,7 +57,7 @@ class AgentSession:
         # Runs before any signal handler, so state restored here cannot overwrite what a signal that
         # arrived with the start (or right after a continue-as-new) has already recorded.
         # Messages not yet in the session log (so not yet shown to the model). The first message of a session is the first of them.
-        self._inbox: list[dict] = list(inp.carry.pending) if inp.carry else [{"content": inp.message}]
+        self._inbox: list[InboxMessage] = list(inp.carry.pending) if inp.carry else [InboxMessage(inp.message)]
         self._seen_message_ids: set[str] = set(inp.carry.seen_message_ids) if inp.carry else set()
         self._replies: dict[int, str] = {}  # step -> the first reply received for it
         self._rejections: dict[int, str] = {}  # step -> the reason, if a human rejected it first
@@ -97,7 +98,7 @@ class AgentSession:
         if m.message_id in self._seen_message_ids:
             return
         self._seen_message_ids.add(m.message_id)
-        self._inbox.append({"message_id": m.message_id, "content": m.text})
+        self._inbox.append(InboxMessage(m.text, m.message_id))
 
     @workflow.signal(name=SIGNAL_STOP)
     def stop(self) -> None:
@@ -156,7 +157,7 @@ class AgentSession:
                     # Step boundary: the messages that arrived are written to the log, and so become part of what the model
                     # is shown. Only those already queued are taken: one that arrives while the write is retried waits for the next step.
                     batch = list(self._inbox)
-                    await self._record(inp, step, Kind.INPUT, {"messages": batch})
+                    await self._record(inp, step, Kind.INPUT, InputPayload(messages=[{k: v for k, v in asdict(m).items() if v is not None} for m in batch]))
                     del self._inbox[:len(batch)]
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
@@ -197,8 +198,8 @@ class AgentSession:
                         if audit == "unavailable":
                             self._counters.audit_unavailable += 1  # the stream's fault; not counted when the entry itself is invalid
                         if allowed:
-                            await self._record(inp, step, Kind.TOOL_RESULT, {"tool": spec.name, "status": "error", "value": {
-                                "error": AUDIT_UNAVAILABLE if audit == "unavailable" else AUDIT_INVALID}})
+                            await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=spec.name, status="error", value={
+                                "error": AUDIT_UNAVAILABLE if audit == "unavailable" else AUDIT_INVALID}))
                             if audit == "invalid":
                                 self._counters.tool_errors += 1
                             step += 1
@@ -206,7 +207,7 @@ class AgentSession:
                 if not allowed:
                     # Grant check is data-driven and needs no activity: the agent version is input.
                     self._counters.tool_denied += 1
-                    await self._record(inp, step, Kind.TOOL_RESULT, {"tool": action["tool"], "status": "denied"})
+                    await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=action["tool"], status="denied"))
                 else:
                     recreated = False
                     if spec.type == "code":
@@ -233,7 +234,7 @@ class AgentSession:
                             result = {"status": "error", "value": {"error": "session log unavailable: the call was not made"}}
                         else:
                             result = self._gave_up(spec)  # the retries ran out
-                        await self._record(inp, step, Kind.TOOL_RESULT, {"tool": spec.name, **result})  # the activity could not write it
+                        await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=spec.name, **result))  # the activity could not write it
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
@@ -267,11 +268,11 @@ class AgentSession:
                         pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
-    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: dict) -> None:
+    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: Payload) -> None:
         """Writes what the workflow decided to the session log. Retried without limit: with the log down the session waits, because
         the model could not be shown what happened (the log is where its context comes from)."""
         await workflow.execute_activity_method(
-            Activities.record_event, LogEvent(inp.session_id, inp.tenant, step, kind.value, payload),
+            Activities.record_event, LogEvent(inp.session_id, inp.tenant, step, kind, payload.model_dump(mode="json")),
             start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
         )
 
@@ -329,9 +330,9 @@ class AgentSession:
             return "expired"
         self._open_step = None
         if step in self._rejections:
-            await self._record(inp, step, Kind.HUMAN_REPLY, {"rejected": True, "content": self._rejections[step]})
+            await self._record(inp, step, Kind.HUMAN_REPLY, HumanReplyPayload(content=self._rejections[step], rejected=True))
             return "rejected"
         if step in self._replies:
-            await self._record(inp, step, Kind.HUMAN_REPLY, {"content": self._replies[step]})
+            await self._record(inp, step, Kind.HUMAN_REPLY, HumanReplyPayload(content=self._replies[step]))
             return "answered"
         return "stopped"
