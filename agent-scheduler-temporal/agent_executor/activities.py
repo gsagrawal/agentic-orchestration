@@ -77,11 +77,11 @@ class Activities:
         """Writes what the workflow decided to the log (idempotent per place in the session) and returns what is stored, which
         on a retry is what the first attempt wrote."""
         self._checked(ev.tenant, ev.session_id)
-        kind = Kind(ev.kind)
+        kind = ev.kind
         try:
             payload = PAYLOAD_MODELS[kind].model_validate(ev.payload)
         except ValueError as e:  # a payload the log would not accept: retrying cannot help
-            raise ApplicationError(f"bad {ev.kind} payload: {e}", type="BadPayload", non_retryable=True)
+            raise ApplicationError(f"bad {kind.value} payload: {e}", type="BadPayload", non_retryable=True)
         stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
         return stored.payload.model_dump(mode="json")
 
