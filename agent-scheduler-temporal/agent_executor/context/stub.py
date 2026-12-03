@@ -6,21 +6,34 @@ sees a result whole, or a stub that says exactly what it is not seeing. A stub i
 conversation always gives the same view."""
 import json
 
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
 from agent_executor.context.config import Stubbing
 from agent_executor.context.tokens import TokenCounter
+from agent_executor.session_log.context import Message
 
 READ_RESULT = "read_result"
+
+
+class ReadResultArgs(BaseModel):
+    """The arguments of `read_result`: which step's result, and where in it to start reading (and, optionally, how much)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    step: StrictInt = Field(ge=0)
+    offset: StrictInt = Field(default=0, ge=0)
+    limit: StrictInt | None = Field(default=None, ge=0)  # none: as much as one call may return
 
 
 def _text(value) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def is_stub(message: dict) -> bool:
+def is_stub(message: Message) -> bool:
     return isinstance(message.get("value"), dict) and message["value"].get("stub") is True
 
 
-def make_stub(message: dict, tokens: int, preview_chars: int) -> dict:
+def make_stub(message: Message, tokens: int, preview_chars: int) -> Message:
     text = _text(message.get("value"))
     return {**message, "value": {
         "stub": True,
@@ -31,7 +44,7 @@ def make_stub(message: dict, tokens: int, preview_chars: int) -> dict:
     }}
 
 
-def stub_old_results(messages: list[dict], current_step: int, counter: TokenCounter, cfg: Stubbing) -> tuple[list[dict], int]:
+def stub_old_results(messages: list[Message], current_step: int, counter: TokenCounter, cfg: Stubbing) -> tuple[list[Message], int]:
     """Replaces each tool result that is large and old. Returns the new list and how many were replaced."""
     out, stubbed = [], 0
     for m in messages:
@@ -44,10 +57,10 @@ def stub_old_results(messages: list[dict], current_step: int, counter: TokenCoun
     return out, stubbed
 
 
-def read_stored(value, step: int, offset: int, limit: int, max_chars: int) -> dict:
+def read_stored(value, step: int, offset: int, limit: int | None, max_chars: int) -> dict:
     """The answer of one read_result call: a part of the stored result's text, and where the next part starts."""
     text = _text(value)
-    limit = max(1, min(limit, max_chars))
+    limit = max(1, min(max_chars if limit is None else limit, max_chars))
     part = text[offset: offset + limit]
     end = offset + len(part)
     return {"step": step, "chars": len(text), "offset": offset, "text": part, "next_offset": end if end < len(text) else None}

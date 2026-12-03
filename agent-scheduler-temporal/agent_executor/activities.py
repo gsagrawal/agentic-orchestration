@@ -8,26 +8,26 @@ import dataclasses
 import logging
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from agent_executor.context.builder import ContextBuilder, ViewRequest
+from agent_executor.context.config import ContextConfig
+from agent_executor.context.stub import READ_RESULT, ReadResultArgs, read_stored
+from agent_executor.context.window import ContextTooLarge
 from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
+from agent_executor.session_log.memory import InMemorySessionLog
+from agent_executor.session_log.models import (
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload,
+    ToolResultPayload, check_id,
+)
+from agent_executor.session_log.store import SessionLog
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from agent_executor.context.config import ContextConfig
-from agent_executor.context.tokens import counter_for
-from agent_executor.context.stub import READ_RESULT, make_stub, read_stored, stub_old_results
-from agent_executor.context.window import ContextTooLarge, fit
-from agent_executor.session_log.context import build_context
-from agent_executor.session_log.memory import InMemorySessionLog
-from agent_executor.session_log.models import (
-    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
-    check_id, seq_for,
-)
-from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolResult, ToolService, UnknownTool
 
 
@@ -54,20 +54,23 @@ class Activities:
         self._model = model or ScriptedModel()
         # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
-        self._session_log = session_log or InMemorySessionLog()
-        self.log = self._session_log
+        self.log = session_log or InMemorySessionLog()
         self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
+        self._view = ContextBuilder(self._context, self.log)
         self._audit = audit  # None: the executor runs without an audit trail
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
         self._checked(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
-        stored = await self._session_log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
+        stored = await self.log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
-            entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
-            view = self._fit(build_context(entries, req.step), req)
+            try:
+                view = await self._view.view(
+                    ViewRequest(req.tenant, req.session_id, req.step, req.model, req.can_fetch))
+            except ContextTooLarge as e:  # no retry can make the task and the newest step smaller
+                raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
             action = self._model.call(dataclasses.replace(req, history=view))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
@@ -78,11 +81,11 @@ class Activities:
         """Writes what the workflow decided to the log (idempotent per place in the session) and returns what is stored, which
         on a retry is what the first attempt wrote."""
         self._checked(ev.tenant, ev.session_id)
-        kind = Kind(ev.kind)
+        kind = ev.kind
         try:
             payload = PAYLOAD_MODELS[kind].model_validate(ev.payload)
         except ValueError as e:  # a payload the log would not accept: retrying cannot help
-            raise ApplicationError(f"bad {ev.kind} payload: {e}", type="BadPayload", non_retryable=True)
+            raise ApplicationError(f"bad {kind.value} payload: {e}", type="BadPayload", non_retryable=True)
         stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
         return stored.payload.model_dump(mode="json")
 
@@ -112,7 +115,7 @@ class Activities:
     async def close_session_log(self, end: SessionEnd) -> None:
         if end.tenant:  # a session that never got as far as a tenant has no log to close
             self._require_ids(end.tenant, end.session_id)
-            await self._session_log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
+            await self.log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
     async def ensure_sandbox(self, session_id: str) -> bool:
@@ -192,7 +195,7 @@ class Activities:
 
     async def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        for part in (self._session_log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
+        for part in (self.log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
             try:
                 if part is not None:
                     closing = part.close()
@@ -213,35 +216,16 @@ class Activities:
     async def _read_result(self, call: ToolCall) -> ToolResult:
         """read_result {"step": n, "offset": 0}: a part of what the tool of step n returned, as the log holds it (the scrubbed copy).
         It only reads, so a retry is safe, and it reads only this session's own log, whatever the arguments say."""
-        args = call.args
-        step, offset, limit = args.get("step"), args.get("offset", 0), args.get("limit", self._context.stubbing.fetch_chars)
-        if not all(isinstance(n, int) and not isinstance(n, bool) for n in (step, offset, limit)) or min(step, offset, limit) < 0:
-            return ToolResult("error", {"error": 'read_result needs {"step": <a step number>} and, to read on, an "offset"'})
-        if step >= call.step:
-            return ToolResult("error", {"error": f"step {step} has not happened yet"})
-        stored = await self._session_log.get(call.tenant, call.session_id, step, Kind.TOOL_RESULT)
-        if stored is None or stored.payload.status != "ok":
-            return ToolResult("error", {"error": f"step {step} has no result to read"})
-        return ToolResult("ok", read_stored(stored.payload.value, step, offset, limit, self._context.stubbing.fetch_chars))
-
-    def _fit(self, messages: list[dict], req: ModelRequest) -> list[dict]:
-        """What the model is shown: the conversation, less what does not fit its budget (the log keeps all of it)."""
-        budget = self._context.limits_for(req.model).budget()
-        counter, cfg = counter_for(req.model), self._context.stubbing
-        stubbed = 0
-        shrink = None
-        if req.can_fetch:  # the agent can read a result back, so a large old one is shown as a stub
-            messages, stubbed = stub_old_results(messages, req.step, counter, cfg)
-            shrink = lambda m, tokens: make_stub(m, tokens, cfg.preview_chars)  # noqa: E731  (also what a result too big to fit alone becomes)
         try:
-            fitted = fit(messages, budget, counter, shrink)
-        except ContextTooLarge as e:
-            # No retry can make the task and the newest step smaller: fail for good, with the reason.
-            raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
-        if fitted.omitted or fitted.replaced or stubbed:  # counts only: never the content of a conversation
-            activity.logger.info("context fitted to %s tokens for %s: %s messages not shown, %s results replaced, %s stubbed",
-                                 budget, req.session_id, fitted.omitted, fitted.replaced, stubbed)
-        return fitted.messages
+            args = ReadResultArgs.model_validate(call.args)
+        except ValidationError:
+            return ToolResult("error", {"error": 'read_result needs {"step": <a step number>} and, to read on, an "offset"'})
+        if args.step >= call.step:
+            return ToolResult("error", {"error": f"step {args.step} has not happened yet"})
+        stored = await self.log.get(call.tenant, call.session_id, args.step, Kind.TOOL_RESULT)
+        if stored is None or stored.payload.status != "ok":
+            return ToolResult("error", {"error": f"step {args.step} has no result to read"})
+        return ToolResult("ok", read_stored(stored.payload.value, args.step, args.offset, args.limit, self._context.stubbing.fetch_chars))
 
     def _checked(self, tenant: str, session_id: str) -> None:
         """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry
@@ -262,7 +246,7 @@ class Activities:
 
     async def _append(self, entry: Entry) -> Entry:
         try:
-            return await self._session_log.append(entry)
+            return await self.log.append(entry)
         except LogStaleAttempt as e:
             # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
             raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)

@@ -14,11 +14,14 @@ What is dropped, in this order of preference:
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from agent_executor.context.stub import is_stub
 from agent_executor.context.tokens import TokenCounter
+from agent_executor.session_log.context import Message
 
 OMITTED = ("[{n} earlier messages are not shown here, to fit the context window. The full conversation is kept; "
            "what was done in those steps is not visible to you.]")
-TOO_LARGE = "result too large to show here (about {tokens} tokens): ask for less, for example a narrower request"
+TOO_LARGE_MARK = "result too large"
+TOO_LARGE = TOO_LARGE_MARK + " to show here (about {tokens} tokens): ask for less, for example a narrower request"
 _SHRINKABLE = ("tool", "human")  # messages a notice can stand in for
 
 
@@ -28,15 +31,15 @@ class ContextTooLarge(Exception):
 
 @dataclass(frozen=True)
 class Fitted:
-    messages: list[dict]
+    messages: list[Message]
     omitted: int = 0  # messages dropped
     replaced: int = 0  # results replaced by a notice
 
 
-def _units(messages: list[dict]) -> list[list[dict]]:
+def _units(messages: list[Message]) -> list[list[Message]]:
     """Messages grouped so that none that belong together are split: everything of one step (the model's action, a system note,
     the tool result or human answer) is one unit; a message from the user is a unit of its own."""
-    units: list[list[dict]] = []
+    units: list[list[Message]] = []
     for m in messages:
         step = m.get("step")
         if m["role"] != "user" and units and units[-1][0]["role"] != "user" and units[-1][0].get("step") == step:
@@ -46,21 +49,31 @@ def _units(messages: list[dict]) -> list[list[dict]]:
     return units
 
 
-def _total(messages: list[dict], counter: TokenCounter) -> int:
+def _can_shrink(m: Message) -> bool:
+    """A tool result or human answer that has not been replaced by a stub or a notice already."""
+    if m["role"] not in _SHRINKABLE or is_stub(m):
+        return False
+    shown = m.get("value", m.get("content"))
+    return shown is not None and TOO_LARGE_MARK not in str(shown)
+
+
+def _total(messages: list[Message], counter: TokenCounter) -> int:
     return sum(counter.count(m) for m in messages)
 
 
-def fit(messages: list[dict], budget: int, counter: TokenCounter, shrink: Callable[[dict, int], dict] | None = None) -> Fitted:
+def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Callable[[Message, int], Message] | None = None) -> Fitted:
     """`shrink(message, tokens)` makes the replacement for a result that cannot be shown whole (a stub the model can read the rest
     from); without it the replacement is a notice with no way back."""
     if _total(messages, counter) <= budget:
         return Fitted(messages)
     units = _units(messages)
-    first, rest = (units[0], units[1:]) if units and units[0][0]["role"] == "user" else ([], units)
+    pinned = 1 if units and units[0][0]["role"] == "user" else 0  # the task is always kept
+    first = [m for unit in units[:pinned] for m in unit]
+    rest = units[pinned:]
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 
-    kept: list[list[dict]] = []  # newest first; always at least the newest unit, which is what the model is working on
+    kept: list[list[Message]] = []  # newest first; always at least the newest unit, which is what the model is working on
     used = 0
     for unit in reversed(rest):
         cost = _total(unit, counter)
@@ -75,9 +88,7 @@ def fit(messages: list[dict], budget: int, counter: TokenCounter, shrink: Callab
     view = [m for unit in kept for m in unit]
     replaced = 0
     while _total(first, counter) + (marker_cost if omitted else 0) + _total(view, counter) > budget:
-        candidates = [(counter.count(m), i) for i, m in enumerate(view) if m["role"] in _SHRINKABLE and m.get("value", m.get("content")) is not None
-                      and "result too large" not in str(m.get("value", m.get("content")))
-                      and not (isinstance(m.get("value"), dict) and m["value"].get("stub"))]
+        candidates = [(counter.count(m), i) for i, m in enumerate(view) if _can_shrink(m)]
         if not candidates:
             raise ContextTooLarge(f"the task and the newest step need more than the budget of {budget} tokens")
         tokens, i = max(candidates)
@@ -89,4 +100,4 @@ def fit(messages: list[dict], budget: int, counter: TokenCounter, shrink: Callab
         replaced += 1
 
     marker = [{"role": "system", "content": OMITTED.format(n=omitted)}] if omitted else []
-    return Fitted([m for unit in (first,) for m in unit] + marker + view, omitted, replaced)
+    return Fitted(first + marker + view, omitted, replaced)

@@ -3,7 +3,25 @@
 The log is the one place the conversation lives; the workflow holds progress only. A step's model call is shown every
 entry before it, in this order within a step: the messages that reached the agent, the model's reply, a system note, then
 the tool result or the human's answer. A tool request is not a message of its own: it is what the result belongs to."""
+from typing import Any, Literal, TypedDict
+
 from agent_executor.session_log.models import Entry, Kind
+
+
+class Message(TypedDict, total=False):
+    """One message in the model's context: a plain dict, because that is what goes to the model, with these keys and no others."""
+
+    role: Literal["user", "assistant", "tool", "human", "system"]
+    step: int  # the step it belongs to (a user message has none)
+    content: str  # user, human and system messages
+    message_id: str  # a user message sent during the session (not the first)
+    action: dict[str, Any]  # assistant: what the model decided (a tool call, a question, finish)
+    tool: str | None  # tool result: which tool
+    status: str  # tool result: "ok", "error", "outcome_unknown" or "denied"
+    value: Any  # tool result: what the tool returned (absent when denied)
+    rejected: bool  # human: the human rejected the step instead of answering
+    summary: bool  # system: this message stands in for the steps up to its own
+
 
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
 
