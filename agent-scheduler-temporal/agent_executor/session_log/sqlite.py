@@ -72,8 +72,8 @@ class SqliteSessionLog:
 
     async def get(self, tenant: str, session_id: str, step: int, kind: Kind) -> Entry | None:
         check_id("tenant", tenant)
-        found = next((e for e in await self.read(tenant, session_id) if e.seq == seq_for(step, kind)), None)
-        return found if found is not None and found.kind is kind else None
+        found = await asyncio.to_thread(self._read, "tenant = ? AND session_id = ? AND seq = ?", (tenant, session_id, seq_for(step, kind)))
+        return found[0] if found and found[0].kind is kind else None
 
     async def read(self, tenant: str, session_id: str, up_to_seq: int | None = None) -> list[Entry]:
         check_id("tenant", tenant)
