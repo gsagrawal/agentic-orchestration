@@ -366,10 +366,18 @@ async def test_what_crosses_a_continue_as_new_carries_no_conversation():
 
 # ---- the context budget, through the activity ----
 
+def use_context(acts, config):
+    """Gives the activities another context configuration (the builder holds its own copy)."""
+    from agent_executor.context.builder import ContextBuilder
+
+    acts._context = config
+    acts._view = ContextBuilder(config, acts.log)
+
+
 def small_window(acts, window):
     from agent_executor.context.config import ContextConfig, ModelLimits
 
-    acts._context = ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0))
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0)))
 
 
 async def fill(log, steps, size=200):
@@ -415,8 +423,8 @@ async def test_the_model_name_picks_the_budget(acts, log):
     from agent_executor.context.config import ContextConfig, ModelLimits
 
     await fill(log, 30)
-    acts._context = ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
-                                  models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)})
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
+                                    models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 30, [], [tool("lookup")], False, "acme", "small"))
     assert "not shown here" in str(seen_by_the_model(acts, 30))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 31, [], [tool("lookup")], False, "acme", "big"))
