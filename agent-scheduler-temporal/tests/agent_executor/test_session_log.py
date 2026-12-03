@@ -246,10 +246,10 @@ async def test_a_retry_after_the_reply_was_written_is_not_shown_its_own_reply(ac
 async def test_the_workflow_writes_what_it_decided_and_a_retry_changes_nothing(acts, log):
     from agent_executor.models import LogEvent
 
-    ev = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT.value, {"tool": "send_email", "status": "denied"})
+    ev = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "denied"})
     first = await on_attempt(1).run(acts.record_event, ev)
     assert first["status"] == "denied" and first["tool"] == "send_email"
-    again = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT.value, {"tool": "send_email", "status": "error"})  # a retry never differs; if it did, the first wins
+    again = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "error"})  # a retry never differs; if it did, the first wins
     assert (await on_attempt(2).run(acts.record_event, again))["status"] == "denied"
 
 
@@ -257,7 +257,7 @@ async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
     from agent_executor.models import LogEvent
 
     with pytest.raises(ApplicationError) as e:
-        await on_attempt(1).run(acts.record_event, LogEvent("s1", "acme", 0, Kind.INPUT.value, {"messages": "not a list"}))
+        await on_attempt(1).run(acts.record_event, LogEvent("s1", "acme", 0, Kind.INPUT, {"messages": "not a list"}))
     assert e.value.type == "BadPayload" and e.value.non_retryable
 
 
@@ -369,11 +369,19 @@ async def test_what_crosses_a_continue_as_new_carries_no_conversation():
 
 # ---- the context budget, through the activity ----
 
+def use_context(acts, config):
+    """Gives the activities another context configuration (the builder holds its own copy)."""
+    from agent_executor.context.builder import ContextBuilder
+
+    acts._context = config
+    acts._view = ContextBuilder(config, acts.log, acts._model.summarize)
+
+
 def small_window(acts, window, summaries=False):
     """A model with a small window. Summaries are off unless asked for: most of these tests are about dropping the oldest steps."""
     from agent_executor.context.config import ContextConfig, ModelLimits, Summaries
 
-    acts._context = ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(enabled=summaries))
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(enabled=summaries)))
 
 
 async def fill(log, steps, size=200):
@@ -421,8 +429,8 @@ async def test_the_model_name_picks_the_budget(acts, log):
     await fill(log, 30)
     from agent_executor.context.config import Summaries
 
-    acts._context = ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
-                                  models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}, summaries=Summaries(enabled=False))
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
+                                    models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}, summaries=Summaries(enabled=False)))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 30, [], [tool("lookup")], False, "acme", "small"))
     assert "not shown here" in str(seen_by_the_model(acts, 30))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 31, [], [tool("lookup")], False, "acme", "big"))
@@ -510,7 +518,7 @@ async def test_read_result_reads_only_this_sessions_past_results_and_says_so_oth
 def with_summaries(acts, window, **summary_settings):
     from agent_executor.context.config import ContextConfig, ModelLimits, Summaries
 
-    acts._context = ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(**summary_settings))
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(**summary_settings)))
 
 
 def summaries_in(log, session="s1"):

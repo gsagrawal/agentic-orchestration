@@ -303,7 +303,11 @@ human or calls a tool, never both). Denied calls, calls that were not made and a
 What a tool did is scrubbed before it is stored, so the model is now shown the scrubbed result; the user's own words, a
 human's answer and the model's replies are replayed as they are. A result that cannot be written after the tool ran fails
 the activity (retried; the tool service hands the stored result back) instead of being dropped, because the next context
-is read from it. Not covered: a context larger than the model's window (the next change).
+is read from it. A context larger than the model's window is
+handled when the view is built, not in the log: the log keeps everything, in full. It has one more kind for that (migration
+0003): `summary`, a model-written summary of the steps up to a step, stored once at the negative position `-(step+1)` so
+that it collides with no step's entries. It is scrubbed like a tool result (it is derived from them). See
+[large-context-proposal.md](large-context-proposal.md).
 
 PR 2 (audit publisher): the `AuditPublisher` interface (returns only when the event is durable, raises
 `AuditUnavailable` otherwise), the event format, a fake that appends JSON lines to a file, and the executor's

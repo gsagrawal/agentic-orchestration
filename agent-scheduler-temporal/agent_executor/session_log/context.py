@@ -3,7 +3,25 @@
 The log is the one place the conversation lives; the workflow holds progress only. A step's model call is shown every
 entry before it, in this order within a step: the messages that reached the agent, the model's reply, a system note, then
 the tool result or the human's answer. A tool request is not a message of its own: it is what the result belongs to."""
+from typing import Any, Literal, TypedDict
+
 from agent_executor.session_log.models import Entry, Kind
+
+
+class Message(TypedDict, total=False):
+    """One message in the model's context: a plain dict, because that is what goes to the model, with these keys and no others."""
+
+    role: Literal["user", "assistant", "tool", "human", "system"]
+    step: int  # the step it belongs to (a user message has none)
+    content: str  # user, human and system messages
+    message_id: str  # a user message sent during the session (not the first)
+    action: dict[str, Any]  # assistant: what the model decided (a tool call, a question, finish)
+    tool: str | None  # tool result: which tool
+    status: str  # tool result: "ok", "error", "outcome_unknown" or "denied"
+    value: Any  # tool result: what the tool returned (absent when denied)
+    rejected: bool  # human: the human rejected the step instead of answering
+    summary: bool  # system: this message stands in for the steps up to its own
+
 
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
 
@@ -20,7 +38,7 @@ def latest_summary(entries: list[Entry], for_step: int | None = None) -> Entry |
     return max(found, key=lambda e: e.step) if found else None
 
 
-def build_context(entries: list[Entry], for_step: int | None = None, use_summary: bool = True) -> list[dict]:
+def build_context(entries: list[Entry], for_step: int | None = None, use_summary: bool = True) -> list[Message]:
     """The messages for the model call of `for_step`: everything before it, plus the messages that arrived just before it.
     Its own reply (written already when the call is a retry), request and result are left out. None: the whole session
     (for tests and debugging).
@@ -28,7 +46,7 @@ def build_context(entries: list[Entry], for_step: int | None = None, use_summary
     With a summary, the steps it covers are replaced by it, except the first message of the session (the task), which is
     always shown as it was written. `use_summary=False` gives the conversation in full, which is what a summary is made from."""
     summary = latest_summary(entries, for_step) if use_summary else None
-    messages: list[dict] = []
+    messages: list[Message] = []
     for e in sorted((e for e in entries if e.kind is not Kind.SUMMARY), key=lambda e: (e.step, _ORDER[e.kind])):
         if for_step is not None and (e.step > for_step or (e.step == for_step and e.kind is not Kind.INPUT)):
             continue
@@ -53,7 +71,7 @@ def build_context(entries: list[Entry], for_step: int | None = None, use_summary
     return messages
 
 
-def summary_message(summary: Entry) -> dict:
+def summary_message(summary: Entry) -> Message:
     """The summary as the model sees it. `summary: True` lets the budget logic keep it (it is the only record of those steps)."""
     p = summary.payload
     return {"role": "system", "step": p.through_step, "summary": True, "content": SUMMARY_PREFIX.format(through=p.through_step) + p.text}

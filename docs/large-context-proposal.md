@@ -1,10 +1,10 @@
-# Large context: proposal for discussion
+# Large context: how the model's context is kept within its window
 
-Status: agreed order (drop, stub, summarise); each phase is its own pull request. **All three phases are built** (`agent_executor/context/`). Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: built, in three pull requests, in the order we agreed (drop, stub, summarise). The code is `agent_executor/context/`; the settings are `agent_executor/context/context.toml`. Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Open work is tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
-After PR #29 the model activity reads the whole conversation from the session log and sends all of it to the model on every step. Two things go wrong in a long session:
+After PR #29 the model activity reads the whole conversation from the session log and sends all of it on every step. In a long session:
 
 - **It stops fitting.** The conversation outgrows the model's context window and the call fails.
 - **It costs more every step.** Each step re-sends everything before it.
@@ -13,82 +13,79 @@ Most of the size is usually tool output (file contents, command output), not the
 
 ## 2. Principles
 
-1. **The log is never changed.** It keeps everything in full, for audit and debugging. Only the *view* sent to the model is reduced.
-2. **The same log gives the same view.** A retried step after a crash must show the model the same thing. Anything non-deterministic (a summary) is computed once and stored in the log.
-3. **Model-agnostic.** We will use different LLMs, so no policy may depend on one provider's features. Each model's window and token counting come from configuration.
-4. **The workflow is not involved.** It still says "call the model for step N". Everything below lives in the context-building step of the model activity.
-5. **Never split a tool request from its result,** and always keep the first message (the task).
+1. **The log is never changed.** It keeps everything, in full, for audit and debugging. Only the *view* sent to the model is reduced.
+2. **The same log gives the same view.** A step retried after a crash shows the model what it showed the first time. Anything that is not deterministic (a summary) is made once and stored in the log.
+3. **Model-agnostic.** The platform uses different LLMs, so no policy depends on one provider's features. Each model's window comes from configuration, and token counting sits behind an interface.
+4. **The workflow is not involved.** It still says "call the model for step N". Everything here is in the model activity.
+5. **Nothing is cut in half.** A tool call is never separated from its result, the first message (the task) is always kept, and a result is shown whole, as a stub that says what it hides, or not at all. We do not truncate: a cut can leave the model working from partial data (half a JSON document) without noticing.
 
-## 3. Flow (per step)
+## 3. Flow of one model call
 
-1. Read the full conversation from the log (as today).
-2. Replace an oversized tool result with a stub (phase 2). Nothing is ever cut.
-3. Count tokens and compare with the model's budget.
-4. If over budget, drop the oldest messages until it fits, and insert a marker ("N earlier messages omitted"), or use a stored summary instead (phase 3).
-5. Call the model with that view.
-6. Write the reply and any tool result to the log in full, as today.
+1. Read the conversation from the log: every entry before this step, and the messages that arrived just before it.
+2. If summaries are on and the conversation has reached 80% of the budget, make a summary of the early steps (or find the one a first attempt stored) and use it in their place.
+3. For an agent that holds `read_result`, replace each large, old tool result with a stub.
+4. Fit what is left to the budget: drop the oldest whole steps, with a visible marker. If one result alone is too large, show a stub (or a notice, for an agent without `read_result`).
+5. If the task and the newest step still do not fit, the step fails for good (`ContextTooLarge`). No retry can make them smaller.
+6. Call the model with that view. Its reply and any tool result are written to the log in full, as before.
 
-## 4. Decided order
+| Step of the code | Where |
+|---|---|
+| Reads the log and runs steps 2 to 5 | `context/builder.py` (`ContextBuilder`, called from `Activities.call_model`) |
+| Messages from log entries | `session_log/context.py` (`build_context`; `Message` is the message type) |
+| Budget and settings | `context/config.py`, `context/context.toml` |
+| Token counting | `context/tokens.py` |
+| Dropping, notices | `context/window.py` (`fit`) |
+| Stubs and `read_result` | `context/stub.py` |
+| When to summarise, and from what | `context/summary.py` |
 
-Agreed in discussion: **drop first, then stub, then summarise.** We do not truncate (cut) tool results: a cut can leave the model working from partial or invalid data (a half JSON, a partial listing) without it noticing.
+## 4. The three phases
 
-### Phase 1: token budget, drop the oldest
-- A per-model budget (window minus room for the reply and a safety margin).
-- Token counting behind an interface: a cheap approximation by default (characters / 4 plus a margin of 10-20%), exact counts where a provider offers them.
-- Drop the oldest messages first. Keep the first message (the task), never split a tool request from its result, and insert a visible marker ("N earlier messages omitted") so the model knows history is missing.
-- Deterministic, no extra model call, simple to test.
-- **Known limitation (the TODO):** dropped detail is gone from the model's view (it stays in the log). Phases 2 and 3 reduce that.
-- **Known gap until phase 2:** dropping removes whole messages, so a single tool result larger than the whole budget cannot be fixed. It fails the step with a clear error that the model can read ("result too large, narrow the request"), rather than being cut.
+### Phase 1: a token budget, dropping the oldest
 
-**As built.** `agent_executor/context/` holds the budget per model (`context.toml`: window, reply reserve, safety margin; an agent version names its `model`), a token counter interface (an estimate for now: characters / 4), and `fit()`, which drops the oldest whole steps, keeps the task, and inserts the marker. The step that is retried shows the same view because the same log gives the same view. Where a single result cannot fit even alone, the model is shown a notice instead of the result (never half of it); if the task and the newest step cannot fit, the step fails for good (`ContextTooLarge`). One known cost: the view's start moves as the conversation grows, so a provider's prompt cache is of little help once dropping starts; stored summaries (phase 3) make the start stable.
+- A per-model budget: the window, less room for the reply, less a safety margin (the count is an estimate). An agent version names its `model`; an unknown name gets the default limits.
+- Token counting is an interface. The default estimate is characters / 4 plus a per-message amount; a provider's own tokenizer can replace it without touching the callers.
+- `fit()` drops the oldest whole steps, keeps the task, and inserts a marker ("N earlier messages are not shown") so the model knows the history is incomplete.
+- A single result larger than the whole budget is replaced by a notice (never cut). If the task and the newest step cannot fit, the step fails with `ContextTooLarge`.
+- Cost: dropped detail is gone from the model's view (it stays in the log). The start of the view moves as the conversation grows, so a provider's prompt cache helps little once dropping starts.
 
-### Phase 2: stubbing, with a way to get the original back
-- A large tool result is replaced in the view by a short note: its size, a short preview, and how to fetch it. By size (stub when large), by age (stub results older than the last few steps), or both.
-- A `read_result(step)` tool reads that one log entry, optionally a slice. It goes through the normal grant check and audit, so it is an ordinary tool call.
-- Nothing is lost and no model call is needed. Cost: the model must realise it needs the result and spend a step asking for it.
-- Tools that can return something huge should also paginate or take filters (a page plus a "next" cursor); that is a per-tool improvement that can happen alongside.
-- Same idea as: Anthropic's context editing (clearing old tool results), OpenHands observation masking, Manus "restorable compression".
+### Phase 2: stubs, with a way to read the original back
 
-**As built.** Opt-in per agent: only an agent that holds the `read_result` tool is shown stubs (otherwise a stub would promise a way back the agent does not have). A tool result larger than `stub_over_tokens` is stubbed once it is older than `keep_full_steps` steps; the newest results are shown whole however large, because the model has just asked for them. A stub keeps the message's shape (role, step, tool, status) and replaces the value with its size, a short preview and how to read it. A result that cannot fit even alone becomes a stub too, instead of the phase 1 notice. `read_result {"step": n, "offset": k}` is run by the executor itself (the tool service has no access to the log): it reads that session's own earlier result from the log (the scrubbed copy), returns at most `fetch_chars` characters, and says where the next part starts, so reading a huge result is paged. It goes through the same grant check and audit as any tool, and a read is safe to retry. Only successful results are stubbed; a failed or denied one is small and the model needs it.
+- Opt-in per agent: only an agent that holds the `read_result` tool is shown stubs (otherwise a stub would promise a way back the agent does not have).
+- A successful tool result larger than `stub_over_tokens` is stubbed once it is older than `keep_full_steps` steps. The newest results are shown whole however large. A failed or denied result is small and the model needs it, so it is never stubbed.
+- A stub keeps the message's shape and replaces the value with its size, a short preview and how to read it.
+- `read_result {"step": n, "offset": k}` is run by the executor itself (the tool service cannot reach the log). It reads that session's own earlier result (the scrubbed copy), returns at most `fetch_chars` characters and says where the next part starts, so a huge result is read in pages. It goes through the same grant check and audit as any tool, and a read is safe to retry.
+- Cost: the model must notice it needs the result and spend a step asking for it. Tools that can return something huge should also paginate; that is a per-tool improvement.
+- Similar ideas elsewhere: Anthropic's context editing, OpenHands observation masking, Manus "restorable compression".
 
 ### Phase 3: summaries
-- When old messages would be dropped, a model call summarises them. The summary is stored in the log as its own entry (a new kind), once, then used in place of those steps, so a retry shows the same thing.
-- Keeps the gist of a long session, not just the recent part. Lossy: IDs, exact values and error text can be paraphrased wrongly.
-- Needs decisions: which model writes it (a cheaper one?), what it must preserve, and how it is scrubbed and retained (it is derived from content that was already scrubbed).
-- Same idea as: Claude Code's auto-compaction, LangChain summary-buffer memory.
-- Only if real sessions still outgrow the window after phases 1 and 2.
 
-### Not proposed now
-- Provider-native context management (usable later behind the gateway as an optimisation, never as the baseline).
+- A summary is a log entry of its own (kind `summary`, migration 0003), written once and used from then on.
+- When what the model would be shown reaches `trigger_fraction` (80%) of the budget, every step older than the newest `keep_recent_fraction` (40%) is summarised in one go, so the next summary is many steps away. A summary stands in for all the steps up to its own (it is made from the previous summary plus the steps since), so the context holds at most one. The task and the newest finished step are never summarised.
+- **Retry-safe.** The last step a summary covers is worked out from the log alone, and the summary is stored under a position derived from it (`-(step+1)`), so a retried step finds it and does not pay for a second summary. If the summarising model fails, nothing is stored and the step is retried like any failed model call.
+- **Which model writes it** is a setting (`[summaries] model`; empty means the agent's own). The summariser's own input is fitted to that model's window.
+- **Scrubbed** like everything a tool did: a summary can repeat what a tool printed, so it is not replayed verbatim.
+- **Stable start.** Because a summary is stored once and the view after it only grows, the start of the context stays the same for many steps, which a provider's prompt cache can use.
+- Dropping (phase 1) remains the last resort and keeps the summary pinned.
+- Lossy: identifiers, exact values and error text can be paraphrased wrongly. Similar ideas elsewhere: Claude Code's auto-compaction, LangChain summary-buffer memory.
+
+### Not built, on purpose
+
+- Provider-native context management: usable later behind the model gateway as an optimisation, never as the baseline.
 - Long-term memory layers (Letta, Mem0) and subagents: separate features.
-- Adopting an agent framework for this: our platform owns the loop, durability and log, which a framework would duplicate.
-
-**As built.** A summary is a new log entry kind (`summary`, migration 0003), stored once and used from then on. When what the model would be shown reaches `trigger_fraction` (80%) of the budget, every step older than the newest `keep_recent_fraction` (40%) is summarised in one go, so the next summary is many steps away, not one. A summary stands in for all the steps up to its own (it is made from the previous summary plus the steps since), so the context holds at most one; the task (first message) is never summarised and the newest finished step never is either. The model sees: the task, the summary, and what came after it. The log still holds every original message.
-- **Retry-safe.** The last step a summary covers is worked out from the log alone, and the summary is keyed by it (a negative position, `-(step+1)`, which cannot collide with any step's entries and needs no renumbering), so a step retried after a crash finds the stored summary instead of paying for a second one. If the summarising model fails, nothing is stored and the step is retried like any failed model call.
-- **Which model writes it** is a setting (`[summaries] model`, empty: the agent's own model); the summariser's own input is fitted to that model's window.
-- **Scrubbed** like everything a tool did: a summary is derived text that can repeat what a tool printed, so it is stored scrubbed (it is not replayed verbatim, unlike a model reply).
-- **Stable prefix.** Because a summary is stored once and the view after it only grows, the start of the context stays the same for many steps, which gives a provider's prompt cache something to hold on to (dropping alone does not).
-- The phase 1 dropping remains as the last resort, and keeps the summary pinned.
-- The summary text is not audited (the audit trail records tool calls). The FAKED model writes a deterministic description; a real gateway has to implement `summarize`.
+- An agent framework for this: the platform owns the loop, durability and log, which a framework would duplicate.
 
 ## 5. Comparison
 
-| | 1: budget, drop oldest | 2: stubbing | 3: summaries |
+| | 1: budget, drop oldest | 2: stubs | 3: summaries |
 |---|---|---|---|
-| Extra model call | No | No | Yes |
-| Deterministic on retry | Yes | Yes | Yes, once stored |
-| Information the model loses | Dropped messages (marked) | None (fetch on request) | Some (lossy) |
-| Handles one huge result | No: fails with an error | Yes | No |
-| Effort | Small | Medium | Larger |
+| Extra model call | No | No | Yes (rarely) |
+| Same view on retry | Yes | Yes | Yes, once stored |
+| What the model loses | Dropped messages (marked) | Nothing: it can read the original back | Some (lossy) |
+| Handles one huge result | A notice; the model cannot get it back | Yes | No |
 
-## 6. Recommendation
+## 6. Still open
 
-Build in the order above, one pull request each. Look at real sessions between phases: if phase 1 is enough, stop; add phase 3 only if sessions still outgrow the window.
-
-## 7. Open questions
-
-1. Which models come first? It tells us how rough the token approximation may be.
-2. Is losing old detail acceptable (with the marker), or must the agent always be able to fetch the original?
-3. Where does the budget live: per model, per agent version, or both?
-4. Phase 2: the size above which a result is stubbed (one global limit or per tool), and whether to also stub by age.
-5. For phase 3: which model summarises, and is a summary treated as scrubbed content with the same retention as the entries it covers?
+1. **Nothing here has been measured on a real model.** The token count is an estimate, the summaries come from a FAKED model (the model gateway has no `summarize` yet), and the numbers in `context.toml` are assumptions. Real sessions should set the thresholds, and show whether a summary keeps what the work needs.
+2. Which models come first: it tells us how rough the estimate may be, and where a provider's own count is worth adding.
+3. Stub by size and age is global; a per-tool limit is not built.
+4. A summary is not audited (the audit trail records tool calls); decide whether it must be.

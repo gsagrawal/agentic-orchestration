@@ -38,6 +38,14 @@ class Counters:
 
 
 @dataclass
+class InboxMessage:
+    """A message to the agent that is not in the session log yet. The first message of a session has no id."""
+
+    content: str
+    message_id: str | None = None
+
+
+@dataclass
 class SessionState:
     """Everything the loop needs to carry into the next run after continue-as-new."""
 
@@ -48,7 +56,7 @@ class SessionState:
     continued: int  # how many times this session has continued as new
     # Messages that arrived but are not in the session log yet (they are written just before the next model call). The
     # conversation itself is not carried: it lives in the session log, so what crosses a continue-as-new stays small.
-    pending: list[dict] = field(default_factory=list)
+    pending: list[InboxMessage] = field(default_factory=list)
     counters: Counters = field(default_factory=Counters)
     # When the session first started (workflow time). The active-run limit counts from here, so it
     # must survive continue-as-new: a fresh run must not get a fresh limit.
