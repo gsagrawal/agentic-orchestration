@@ -67,7 +67,10 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
     if _total(messages, counter) <= budget:
         return Fitted(messages)
     units = _units(messages)
-    pinned = 1 if units and units[0][0]["role"] == "user" else 0  # the task is always kept
+    # Pinned: the task, and the summary that stands in for the steps after it (it is the only record of them).
+    pinned = 1 if units and units[0][0]["role"] == "user" else 0
+    if pinned and len(units) > 1 and units[1][0].get("summary"):
+        pinned = 2
     first = [m for unit in units[:pinned] for m in unit]
     rest = units[pinned:]
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})

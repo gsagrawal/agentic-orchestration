@@ -316,6 +316,21 @@ def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them
         command.upgrade(cfg, "head")
 
 
+async def test_a_summary_is_stored_under_its_own_negative_place_and_read_back_with_the_entries(parts):
+    from agent_executor.session_log.models import SummaryPayload
+
+    log, *_ = parts
+    await log.append(entry(kind=Kind.INPUT, step=0, content="the task"))
+    summary = Entry("acme", "s1", 4, Kind.SUMMARY, 1, SummaryPayload(through_step=4, from_step=0, text="key=api_key=hunter22hunter", model="m"))
+    stored = await log.append(summary)
+    assert "hunter22hunter" not in stored.payload.text  # scrubbed: it is derived from what tools did
+    assert (await log.get("acme", "s1", 4, Kind.SUMMARY)).payload == stored.payload
+    assert (await log.append(summary)).payload == stored.payload  # a retry gets back the first one: one summary per last step covered
+    read = await log.read("acme", "s1")
+    assert [e.kind for e in read] == [Kind.SUMMARY, Kind.INPUT] and read[0].seq == -5  # and a read of a step's range includes it
+    assert [e.kind for e in await log.read("acme", "s1", up_to_seq=3)] == [Kind.SUMMARY, Kind.INPUT]
+
+
 async def test_a_session_that_was_written_to_after_it_was_picked_as_quiet_is_not_purged(parts, pg_db):
     log, purger, blobs, owner = parts
     await log.append(entry(session="wakes", v="old"))

@@ -30,8 +30,8 @@ RULES = [
     ("agent_executor.session_log", ["agent_executor.session_log", "agent_executor.config", "shared.scrub", "shared.ids"], False),
     # The executor's settings import only the session log's own config.
     ("agent_executor.config", ["agent_executor.session_log.config", "agent_executor.context.config", "audit.kafka_config"], False),
-    # The context budget is plain code too: it knows nothing of Temporal or the workflow. It reads the log's entry types, context
-    # builder and interface (to read the conversation); the log knows nothing of it.
+    # The context budget is plain code too: it knows nothing of Temporal or the workflow. It reads the log's entry types and context
+    # builder, and (only the builder) the log's interface to store the summaries it makes; the log knows nothing of it.
     ("agent_executor.context", ["agent_executor.context", "agent_executor.session_log.models", "agent_executor.session_log.context",
                                 "agent_executor.session_log.store"], False),
     ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # the audit pipeline knows nothing of Temporal or the other services

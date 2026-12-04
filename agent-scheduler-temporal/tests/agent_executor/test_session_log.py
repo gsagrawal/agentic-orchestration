@@ -15,7 +15,9 @@ from agent_executor.workflow import AgentSession
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
 from agent_executor.session_log.memory import InMemorySessionLog
-from agent_executor.session_log.models import Entry, HumanReplyPayload, InputPayload, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload
+from agent_executor.session_log.models import (
+    Entry, HumanReplyPayload, InputPayload, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload, seq_for,
+)
 from shared.contract import TASK_QUEUE, SessionInput
 from tests.agent_executor.test_workflow import agent, tool
 from tests.helpers import outcome
@@ -372,13 +374,14 @@ def use_context(acts, config):
     from agent_executor.context.builder import ContextBuilder
 
     acts._context = config
-    acts._view = ContextBuilder(config, acts.log)
+    acts._view = ContextBuilder(config, acts.log, acts._model.summarize)
 
 
-def small_window(acts, window):
-    from agent_executor.context.config import ContextConfig, ModelLimits
+def small_window(acts, window, summaries=False):
+    """A model with a small window. Summaries are off unless asked for: most of these tests are about dropping the oldest steps."""
+    from agent_executor.context.config import ContextConfig, ModelLimits, Summaries
 
-    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0)))
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(enabled=summaries)))
 
 
 async def fill(log, steps, size=200):
@@ -424,8 +427,10 @@ async def test_the_model_name_picks_the_budget(acts, log):
     from agent_executor.context.config import ContextConfig, ModelLimits
 
     await fill(log, 30)
+    from agent_executor.context.config import Summaries
+
     use_context(acts, ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
-                                    models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}))
+                                    models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}, summaries=Summaries(enabled=False)))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 30, [], [tool("lookup")], False, "acme", "small"))
     assert "not shown here" in str(seen_by_the_model(acts, 30))
     await on_attempt(1).run(acts.call_model, ModelRequest("s1", 31, [], [tool("lookup")], False, "acme", "big"))
@@ -506,3 +511,107 @@ async def test_read_result_reads_only_this_sessions_past_results_and_says_so_oth
     for bad in ({"step": 1}, {"step": 9}, {"step": 5}, {"step": "0"}, {"step": 0, "offset": -1}, {}, {"step": True}):
         assert (await read(bad))["status"] == "error", bad
     assert acts._tools.ledger.counts() == {}  # the tool service was never asked: it only reads
+
+
+# ---- summaries ----
+
+def with_summaries(acts, window, **summary_settings):
+    from agent_executor.context.config import ContextConfig, ModelLimits, Summaries
+
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0), summaries=Summaries(**summary_settings)))
+
+
+def summaries_in(log, session="s1"):
+    from agent_executor.session_log.models import SummaryPayload  # noqa: F401
+
+    return [e for e in log.read_any_tenant(session) if e.kind is Kind.SUMMARY]
+
+
+async def test_a_summary_is_made_when_the_context_nears_the_budget_and_it_replaces_the_early_steps_for_the_model(acts, log):
+    await fill(log, 30)
+    with_summaries(acts, 2500)
+    await on_attempt(1).run(acts.call_model, model_request(30))
+    [stored] = summaries_in(log)
+    assert stored.step == stored.payload.through_step and 0 < stored.step < 29 and stored.payload.from_step == 0
+    seen = seen_by_the_model(acts, 30)
+    assert seen[0] == {"role": "user", "content": "the task"} and seen[1]["summary"] is True and stored.payload.text in seen[1]["content"]
+    assert min(m["step"] for m in seen[2:] if m["role"] == "assistant") == stored.step + 1  # what follows the summary starts right after it
+    assert len(await log.read("acme", "s1")) == 1 + 30 * 2 + 1 + 1  # every message is still in the log, plus the summary and the reply
+
+
+async def test_a_retry_finds_the_summary_and_does_not_pay_for_another(acts, log):
+    await fill(log, 30)
+    with_summaries(acts, 2500)
+    await on_attempt(1).run(acts.call_model, model_request(30))
+    # The worker died after the summary was stored but before the reply: the entry for the reply is gone, the summary is not.
+    del log._entries[("acme", "s1", seq_for(30, Kind.MODEL_REPLY))]
+    await on_attempt(2).run(acts.call_model, model_request(30))
+    assert len(acts._model.summaries) == 1 and len(summaries_in(log)) == 1
+
+
+async def test_no_summary_is_made_while_the_context_is_comfortable_or_when_they_are_turned_off(acts, log):
+    await fill(log, 5)
+    with_summaries(acts, 1_000_000)
+    await on_attempt(1).run(acts.call_model, model_request(5))
+    assert summaries_in(log) == []
+    await fill(log, 30)
+    with_summaries(acts, 2500, enabled=False)
+    await on_attempt(1).run(acts.call_model, model_request(30))
+    assert summaries_in(log) == [] and "not shown here" in str(seen_by_the_model(acts, 30))  # the old way: drop the oldest
+
+
+async def test_the_summary_is_written_by_the_model_the_settings_name_or_else_the_agents_own(acts, log):
+    await fill(log, 30)
+    with_summaries(acts, 2500, model="cheap-summariser")
+    await on_attempt(1).run(acts.call_model, ModelRequest("s1", 30, [], [tool("lookup")], False, "acme", "big-model"))
+    assert acts._model.summaries[0].model == "cheap-summariser" and summaries_in(log)[0].payload.model == "cheap-summariser"
+    await log.append(put("acme", "s2", 0, Kind.INPUT, InputPayload(messages=[{"content": "task"}])))
+    for n in range(30):
+        await log.append(put("acme", "s2", n, Kind.MODEL_REPLY, ModelReplyPayload(action=tool("lookup", q="x" * 200))))
+        await log.append(put("acme", "s2", n, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"out": "y" * 200})))
+    with_summaries(acts, 2500)
+    await on_attempt(1).run(acts.call_model, ModelRequest("s2", 30, [], [tool("lookup")], False, "acme", "big-model"))
+    assert acts._model.summaries[1].model == "big-model"
+
+
+async def test_a_summary_is_scrubbed_like_everything_a_tool_did(acts, log):
+    await fill(log, 30)
+    acts._model.summarize = lambda req: "the key was api_key=hunter22hunter, then it moved on"
+    with_summaries(acts, 2500)
+    await on_attempt(1).run(acts.call_model, model_request(30))
+    assert "hunter22hunter" not in str(summaries_in(log)[0].payload) and "hunter22hunter" not in str(seen_by_the_model(acts, 30))
+
+
+async def test_when_the_summarising_model_fails_nothing_is_stored_and_the_step_is_retried(acts, log):
+    await fill(log, 30)
+
+    def down(req):
+        raise ConnectionError("the summarising model is unreachable")
+
+    acts._model.summarize = down
+    with_summaries(acts, 2500)
+    with pytest.raises(ConnectionError):  # an ordinary failure: Temporal retries the activity, as for any model call
+        await on_attempt(1).run(acts.call_model, model_request(30))
+    assert summaries_in(log) == [] and await log.get("acme", "s1", 30, Kind.MODEL_REPLY) is None
+
+
+async def test_a_session_far_longer_than_the_window_is_summarised_a_few_times_and_the_model_never_sees_more_than_its_budget(env, tmp_path, log):
+    from agent_executor.context.tokens import ApproxTokenCounter
+
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    model = ScriptedModel(record=True)
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), model=model, session_log=log)
+    with_summaries(acts, 2500)
+    script = [tool("lookup", k="x" * 100)] * 80 + [{"do": "finish"}]
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script, step_cap=200), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    assert result.status == "finished" and result.steps == 80
+    counter = ApproxTokenCounter()
+    assert max(sum(counter.count(m) for m in r.history) for r in model.seen) <= 2500
+    made = summaries_in(log, session_id)
+    assert 3 <= len(made) <= 12 and len(model.summaries) == len(made)  # rare: each one makes room for many steps, not one per step
+    assert len({e.step for e in made}) == len(made)  # each reaches further than the one before: one per last step covered
+    assert not any("not shown here" in str(r.history) for r in model.seen)  # the summary did the work: nothing needed dropping
+    assert len(result.history) == 1 + 80 * 2 + 1  # the whole conversation is still in the log: the task, 80 steps, the final reply

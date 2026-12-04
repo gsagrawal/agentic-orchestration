@@ -62,7 +62,7 @@ class Activities:
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
         self.log = session_log or InMemorySessionLog()
         self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
-        self._view = ContextBuilder(self._context, self.log)
+        self._view = ContextBuilder(self._context, self.log, self._model.summarize)
         self._audit = audit  # None: the executor runs without an audit trail
         # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
         # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
@@ -78,7 +78,7 @@ class Activities:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
             try:
                 view = await self._view.view(
-                    ViewRequest(req.tenant, req.session_id, req.step, req.model, req.can_fetch))
+                    ViewRequest(req.tenant, req.session_id, req.step, req.model, req.can_fetch), activity.info().attempt)
             except ContextTooLarge as e:  # no retry can make the task and the newest step smaller
                 raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
             action = self._model.call(dataclasses.replace(req, history=view))

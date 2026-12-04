@@ -120,7 +120,7 @@ async def run_chaos(
         log = SqliteSessionLog(f"{data_dir}/session_log.db")
         results = {}
         for (sid, handle), result in zip(handles.items(), all_done.result()):
-            results[sid] = SessionOutcome(result.status, result.steps, build_context(await log.read("tenant-1", sid)))
+            results[sid] = SessionOutcome(result.status, result.steps, build_context(await log.read("tenant-1", sid), use_summary=False))
     finally:
         for t in answerers:
             t.cancel()
