@@ -111,11 +111,10 @@ class FileSource:
             if start:
                 if self._last_byte(f, start) != b"\n":  # a position is always just after a newline
                     raise SourceFatal(f"{self.path}: the stored position {start} is not at the start of a line")
-                crc = self._checksum(f, start)
+                crc, tail = self._checksum(f, start)  # one pass: the checksum that is checked and the tail that is carried on come from the same bytes
                 if stored_crc is not None and crc != stored_crc:
                     raise SourceFatal(f"{self.path}: the bytes before the stored position {start} are not the ones that were read (the file was truncated and rewritten?)")
-                f.seek(start - min(start, TAIL_BYTES))
-                consumed = _Consumed(start, crc if start <= PREFIX_CHECK_BYTES else None, f.read(min(start, TAIL_BYTES)))
+                consumed = _Consumed(start, crc if start <= PREFIX_CHECK_BYTES else None, tail)
             f.seek(start)
             while len(batch) < max_events:
                 line = f.readline(MAX_RECORD_BYTES + 1)
@@ -177,19 +176,21 @@ class FileSource:
         return f.read(1)
 
     @staticmethod
-    def _checksum(f, end: int) -> int:
-        """CRC-32 of the consumed part of the file, [0, end): all of it if it is small enough, otherwise its last TAIL_BYTES."""
+    def _checksum(f, end: int) -> tuple[int, bytes]:
+        """(CRC-32, last TAIL_BYTES) of the consumed part of the file, [0, end), read once. The CRC covers all of it if it is small enough,
+        otherwise only that tail."""
         if end > PREFIX_CHECK_BYTES:
             f.seek(end - TAIL_BYTES)
-            return zlib.crc32(f.read(TAIL_BYTES))
+            tail = f.read(TAIL_BYTES)
+            return zlib.crc32(tail), tail
         f.seek(0)
-        crc, left = 0, end
+        crc, left, tail = 0, end, b""
         while left:
             chunk = f.read(min(left, 1024 * 1024))
             if not chunk:
                 break
-            crc, left = zlib.crc32(chunk, crc), left - len(chunk)
-        return crc
+            crc, left, tail = zlib.crc32(chunk, crc), left - len(chunk), (tail + chunk)[-TAIL_BYTES:]
+        return crc, tail
 
     def close(self) -> None:
         pass
