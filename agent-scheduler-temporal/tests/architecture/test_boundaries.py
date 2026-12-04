@@ -10,7 +10,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "audit"]
+PACKAGES = ["session_manager", "agent_executor", "tool_service", "shared", "fakes", "testkit", "audit", "audit_writer"]
 
 # (module prefix, internal prefixes it may import, may it import temporalio?). The longest matching prefix wins.
 RULES = [
@@ -31,6 +31,7 @@ RULES = [
     # The executor's settings import only the session log's own config.
     ("agent_executor.config", ["agent_executor.session_log.config"], False),
     ("audit", ["audit", "shared.scrub", "shared.ids"], False),  # the audit pipeline knows nothing of Temporal or the other services
+    ("audit_writer", ["audit_writer", "audit"], False),  # the writer reads the event format and nothing of the executor
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]
 

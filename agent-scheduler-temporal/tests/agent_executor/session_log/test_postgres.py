@@ -328,7 +328,7 @@ def test_the_forward_migration_gives_an_older_database_the_grants_and_the_marker
 
     owner, _, retention_dsn = pg_db
     cfg = Config(str(Path(__file__).resolve().parents[3] / "agent_executor" / "session_log" / "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", owner)
+    cfg.set_main_option("sqlalchemy.url", owner.replace("%", "%%"))
     command.downgrade(cfg, "0001")  # as a database that ran 0001 and has not seen 0002
     with psycopg.connect(owner) as conn:
         conn.execute("REVOKE UPDATE (ended_at) ON session_log_sessions FROM session_log_retention")  # the grant the older 0001 never had
