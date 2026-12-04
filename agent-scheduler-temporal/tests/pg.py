@@ -5,6 +5,7 @@ TEST_POSTGRES_ADMIN_DSN (a superuser connection string, for example the Docker o
 Otherwise a temporary cluster is started from the Postgres binaries on the machine and removed afterwards."""
 import glob
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -28,7 +30,8 @@ def _free_port() -> int:
 
 
 def _as_postgres(cmd: list[str]) -> list[str]:
-    return ["su", "postgres", "-s", "/bin/bash", "-c", " ".join(cmd)] if os.geteuid() == 0 else cmd  # postgres refuses root
+    # postgres refuses root. shlex.join keeps each argument whole through the extra shell that `su -c` runs.
+    return ["su", "postgres", "-s", "/bin/bash", "-c", shlex.join(cmd)] if os.geteuid() == 0 else cmd
 
 
 @contextmanager
@@ -49,7 +52,7 @@ def server():
     run = lambda cmd: subprocess.run(_as_postgres(cmd), check=True, capture_output=True, text=True)
     run([f"{bin_dir}/initdb", "-D", str(data), "-A", "trust", "-U", "postgres"])
     run([f"{bin_dir}/pg_ctl", "-D", str(data), "-w", "-l", str(work / "log"),
-         "-o", f"'-p {port} -k {work} -c listen_addresses=127.0.0.1'", "start"])
+         "-o", f"-p {port} -k {work} -c listen_addresses=127.0.0.1", "start"])  # no quotes of our own: pg_ctl puts the value in a shell command
     try:
         yield f"postgresql://postgres@127.0.0.1:{port}/postgres"
     finally:
@@ -66,6 +69,14 @@ def run_script(admin_dsn: str, path: Path) -> None:
                 conn.execute(statement)
 
 
+def with_database(dsn: str, dbname: str) -> str:
+    """The same connection string (user, password, host, options) pointed at another database. Needs the URL form of a DSN."""
+    parts = urlsplit(dsn)
+    if parts.scheme not in ("postgresql", "postgres"):
+        raise ValueError("TEST_POSTGRES_ADMIN_DSN must be a URL: postgresql://user:password@host:port/dbname")
+    return urlunsplit(parts._replace(path=f"/{dbname}"))
+
+
 def with_user(dsn: str, user: str, dbname: str) -> str:
     base = dsn.split("@", 1)[1].split("/", 1)[0]
     return f"postgresql://{user}@{base}/{dbname}"
@@ -77,7 +88,7 @@ def migrated_database(admin_dsn: str, alembic_ini: Path):
     name = f"t_{uuid.uuid4().hex[:10]}"
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
-    owner = with_user(admin_dsn, "postgres", name)
+    owner = with_database(admin_dsn, name)  # the administrator's own credentials: an external server may need a password
     cfg = Config(str(alembic_ini))
     cfg.set_main_option("sqlalchemy.url", owner)
     command.upgrade(cfg, "head")

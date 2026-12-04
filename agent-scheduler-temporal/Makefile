@@ -135,10 +135,10 @@ purge-session-log:
 AUDIT_OWNER_DSN := postgresql://postgres:dev@localhost:5434/audit
 AUDIT_WRITER_DEFAULT_DSN := postgresql://audit_writer:dev-writer-password@localhost:5434/audit
 audit-db-migrate:
-	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m alembic -c audit_writer/alembic.ini upgrade head
+	AUDIT_MIGRATE_DSN=$(or $(AUDIT_MIGRATE_DSN),$(AUDIT_OWNER_DSN)) $(PY) -m alembic -c audit_writer/alembic.ini upgrade head
 # Creates the next 14 days' partitions of the audit table; run it daily, as the schema owner.
 audit-partitions:
-	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m audit_writer.partitions
+	AUDIT_MIGRATE_DSN=$(or $(AUDIT_MIGRATE_DSN),$(AUDIT_OWNER_DSN)) $(PY) -m audit_writer.partitions
 # Reads AUDIT_FAKE_FILE (default .run/audit.jsonl); give the executor the same file. AUDIT_WRITER_DSN overrides the database.
 audit-writer-start:
 	$(call start,audit-writer,env AUDIT_FAKE_FILE=$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl) AUDIT_WRITER_DSN=$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN)) $(PY) -m audit_writer.main)

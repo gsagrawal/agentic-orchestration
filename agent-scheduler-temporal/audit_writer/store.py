@@ -43,6 +43,12 @@ def _bad_text(value) -> str | None:
 
 
 INT4_MAX = 2**31 - 1
+# Postgres errors that are about the event itself and will repeat on every retry: a bad value (DataError), a constraint (IntegrityError), and a value
+# too big for an index entry (ProgramLimitExceeded, SQLSTATE 54000, which psycopg files under OperationalError, a class of transient failures).
+REFUSED_BY_THE_DATA = (psycopg.errors.DataError, psycopg.errors.IntegrityError, psycopg.errors.ProgramLimitExceeded)
+# The fields that are indexed, and the most bytes each may take: a b-tree entry cannot exceed about a third of a page, so a field this long that
+# does not compress would be refused by the index on every retry. Kept well under that limit.
+MAX_INDEXED_BYTES = 1000
 
 
 # What to look for in an event's JSON before bothering to walk it: the escapes for a NUL and for a surrogate, and NaN or Infinity. Almost
@@ -69,6 +75,9 @@ def unstorable(event: AuditEvent, body: str) -> str | None:
     for name in ("user", "agent_id", "tool", "reason", "log_point", "ts"):
         if not isinstance(getattr(event, name), str):
             return f"ValueError: {name} is not text"
+    for name in ("event_id", "tenant", "session_id", "agent_id"):
+        if len(getattr(event, name).encode("utf-8", "replace")) > MAX_INDEXED_BYTES:
+            return f"ValueError: {name} is longer than {MAX_INDEXED_BYTES} bytes, too long to index"
     return None
 
 
@@ -128,7 +137,7 @@ class PostgresAuditStore:
             set_aside.append(DeadLetter(where, body[:10_000], problem))
         try:
             new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=False)
-        except (psycopg.errors.DataError, psycopg.errors.IntegrityError):
+        except REFUSED_BY_THE_DATA:
             new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=True)
         self.dead_lettered += len(set_aside) + rejected  # counted once the batch has committed, not on every retry
         return new
@@ -171,7 +180,7 @@ class PostgresAuditStore:
                 try:
                     with conn.transaction():  # a savepoint: a refused row is undone and the rest of the batch carries on
                         conn.execute(INSERT_EVENT, row)
-                except (psycopg.errors.DataError, psycopg.errors.IntegrityError) as e:
+                except REFUSED_BY_THE_DATA as e:
                     rejected.append(DeadLetter(where, body[:10_000], f"{type(e).__name__}: {e}"))
                     continue
             else:
@@ -208,6 +217,7 @@ class PostgresAuditStore:
                 problems.append(f"event {event_id}: hash does not match its body")
             try:
                 event = AuditEvent.from_json(body)
+                body_ts = parse_ts(event.ts)  # inside the handler: a body whose time is not a time is damaged too, and must not abort the check
             except (ValueError, TypeError, KeyError) as e:  # a damaged body is a finding, not a crash
                 problems.append(f"event {event_id}: its body is not a valid event ({type(e).__name__})")
                 prev, expected_seq = bytes(digest), seq + 1
@@ -215,7 +225,7 @@ class PostgresAuditStore:
             stored = (event_id, t, user, agent, version, session, step, log_point, tool, decision, reason, args)
             parsed = (event.event_id, event.tenant, event.user, event.agent_id, event.agent_version, event.session_id, event.step,
                       event.log_point, event.tool, event.decision, event.reason, event.args)
-            if stored != parsed or parse_ts(event.ts) != ts:
+            if stored != parsed or body_ts != ts:
                 problems.append(f"event {event_id}: its columns differ from its body")
             prev, expected_seq = bytes(digest), seq + 1
         if check_head and (head is None and rows or head is not None and (head[0] != expected_seq - 1 or bytes(head[1]) != prev)):
