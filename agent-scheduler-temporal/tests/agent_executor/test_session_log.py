@@ -90,11 +90,68 @@ async def test_a_tool_call_writes_its_request_before_the_effect_and_its_result_a
     assert (await log.get("acme", "s1", 0, Kind.TOOL_REQUEST)).payload.args == {"k": "a", "v": "1"}
 
 
-async def test_a_finished_tool_call_is_not_run_again_on_retry(acts, log):
+async def test_the_workflow_gets_the_real_result_and_the_log_the_scrubbed_one(acts, log):
+    from tool_service.service import ToolResult
+
+    acts._tools.execute = lambda *a, **k: ToolResult("ok", {"out": "api_key=hunter22hunter"})
+    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "acme"))
+    assert result["value"] == {"out": "api_key=hunter22hunter"}  # the agent sees what the tool returned, log on or off
+    assert "hunter22hunter" not in str((await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload)
+
+
+async def test_a_log_failure_after_the_effect_does_not_fail_the_call(acts, log):
+    real = log.append
+
+    async def flaky(entry):
+        if entry.kind is Kind.TOOL_RESULT:
+            raise RuntimeError("the session log database dropped the connection")
+        return await real(entry)
+
+    log.append = flaky
+    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert result["status"] == "ok"  # the email was sent; the model must not be told it failed
+    assert acts._tools.ledger.count("s1:0") == 1
+
+
+async def test_a_log_failure_before_the_effect_fails_the_call_before_anything_happens(acts, log):
+    async def down(entry):
+        raise RuntimeError("down")
+
+    log.append = down
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert e.value.type == "SessionLogUnavailable" and not e.value.non_retryable  # retried, then the workflow reads the type
+    assert acts._tools.ledger.count("s1:0") == 0
+
+
+async def test_when_the_log_stays_down_the_model_is_told_the_call_was_not_made_not_outcome_unknown(env, tmp_path, log):
+    real_append = log.append
+
+    async def down_for_requests(entry):
+        if entry.kind is Kind.TOOL_REQUEST:
+            raise RuntimeError("down")
+        return await real_append(entry)
+
+    log.append = down_for_requests
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    tools = ToolService(str(tmp_path / "t.db"))
+    acts = Activities(tools, FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    script = [tool("send_email", to="x"), {"do": "finish"}]  # not idempotent: "outcome unknown" would be the wrong answer
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    [reply] = [h for h in result.history if h["role"] == "tool"]
+    assert reply["status"] == "error" and "was not made" in reply["value"]["error"]
+    assert tools.ledger.counts() == {}
+
+
+async def test_a_retry_after_a_finished_tool_call_returns_the_same_result_without_a_second_effect(acts, log):
     call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
     first = await on_attempt(1).run(acts.run_tool, call)
-    acts._tools.execute = lambda *a, **k: pytest.fail("the tool service was called again")
-    assert await on_attempt(2).run(acts.run_tool, call) == first
+    assert await on_attempt(2).run(acts.run_tool, call) == first  # the tool service's key gives the recorded result back
+    assert acts._tools.ledger.count("s1:0") == 1
+    assert [e.kind for e in await log.read("acme", "s1")] == [Kind.TOOL_REQUEST, Kind.TOOL_RESULT]  # and no second pair of entries
 
 
 async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log):
@@ -104,12 +161,11 @@ async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log
     assert e.value.type == "StaleAttempt" and e.value.non_retryable
 
 
-async def test_a_missing_tenant_is_refused_when_there_is_a_log(acts):
-    with pytest.raises(ApplicationError) as e:  # non-retryable: the activity retries are unbounded
-        await on_attempt(1).run(acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False))
-    assert e.value.type == "MissingTenant" and e.value.non_retryable
-    with pytest.raises(ApplicationError):
-        await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, ""))
+async def test_a_call_with_no_tenant_is_not_logged_instead_of_failing_the_session(acts, log):
+    # An activity scheduled before the log was switched on has no tenant; the session must not die for it.
+    assert (await on_attempt(1).run(acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False)))["do"] == "tool"
+    assert (await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "")))["status"] == "ok"
+    assert await log.read("acme", "s1") == []
 
 
 async def test_without_a_session_log_nothing_changes(tmp_path):
@@ -132,9 +188,9 @@ async def test_an_id_the_log_would_refuse_fails_for_good_instead_of_retrying_for
     assert e.value.non_retryable and e.value.type == "BadId"
 
 
-async def test_closing_with_no_tenant_is_not_retried(acts):
+async def test_closing_with_a_bad_id_is_not_retried(acts):
     with pytest.raises(ApplicationError) as e:
-        await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", ""))
+        await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", "bad tenant"))
     assert e.value.non_retryable
 
 
@@ -150,3 +206,34 @@ async def test_a_log_outage_at_the_end_does_not_hold_a_finished_session_open(env
             AgentSession.run, SessionInput(session_id, "acme", agent([{"do": "finish"}]), "hi"),
             id=session_id, task_queue=TASK_QUEUE + session_id)
         assert (await outcome(handle)).status == "finished"  # a few bounded tries, then it ends anyway
+
+
+async def test_a_cancelled_session_still_closes_its_log(env, tmp_path, log):
+    """The cleanup runs in the workflow's finally block; check that a cancel does not skip it."""
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    script = [{"do": "ask_human", "question": "ok?"}]  # waits for a human, holding no worker
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        for _ in range(100):
+            if await handle.query(AgentSession.open_step) == 0:
+                break
+            await __import__("asyncio").sleep(0.05)
+        await handle.cancel()
+        with pytest.raises(Exception):
+            await handle.result()
+    assert ("acme", session_id) in log.ended
+
+
+async def test_when_the_log_is_down_after_the_tool_already_ran_the_error_is_not_reported_as_not_made(acts, log):
+    call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
+    await on_attempt(1).run(acts.run_tool, call)  # attempt 1 ran the tool (then, say, the worker died)
+
+    async def down(entry):
+        raise RuntimeError("down")
+
+    log.append = down
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(2).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
+    assert e.value.type == "SessionLogDown"  # the workflow will say "outcome unknown", not "the call was not made"

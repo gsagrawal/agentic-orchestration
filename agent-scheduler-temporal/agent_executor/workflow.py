@@ -17,7 +17,10 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from agent_executor.activities import Activities
-    from agent_executor.models import HEARTBEAT_TIMEOUT_S, TOOL_MAX_ATTEMPTS, HumanRequest, ModelRequest, SessionEnd, ToolCall
+    from agent_executor.models import (
+        AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, LOG_UNAVAILABLE, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, ModelRequest, SessionEnd, ToolCall,
+    )
+    from audit.models import DECISION_ALLOWED, DECISION_DENIED
     from shared.contract import (
         QUERY_COUNTERS, QUERY_HISTORY, QUERY_OPEN_STEP, SIGNAL_MESSAGE, SIGNAL_STOP, UPDATE_REJECT, UPDATE_REPLY,
         WORKFLOW_NAME, Counters, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput, SessionResult, SessionState,
@@ -30,6 +33,14 @@ RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=time
 TOOL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10), maximum_attempts=TOOL_MAX_ATTEMPTS)
 # Closing the session log is bookkeeping: a few tries, then give up rather than hold a finished session open.
 CLOSE_LOG_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10), maximum_attempts=5)
+# The audit entry before a tool call: bounded, because past the limit the call is refused ("audit unavailable"), not held forever.
+AUDIT_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10),
+                          maximum_attempts=AUDIT_MAX_ATTEMPTS, non_retryable_error_types=["BadAuditEvent"])
+# How long the audit activity may wait for a worker to start it. The retry limit and the start-to-close timeout bound only the attempts that
+# start; with no worker taking the task (none running, or none that has the activity), this is what makes the call end as "audit unavailable".
+AUDIT_SCHEDULE_TO_START = timedelta(seconds=60)
+AUDIT_UNAVAILABLE = "audit unavailable: the call was not made"
+AUDIT_INVALID = "no valid audit entry can be made for this call: the call was not made"
 MODEL_TIMEOUT = timedelta(seconds=60)
 SHORT_TIMEOUT = timedelta(seconds=30)
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
@@ -146,7 +157,7 @@ class AgentSession:
                         inp.session_id, inp.tenant, agent, inp.message,
                         SessionState(history, step, sorted(self._seen_message_ids), sandbox_created_before,
                                      sandbox_used, carry.continued + 1, self._counters, started_at),
-                        continue_after_steps=inp.continue_after_steps,
+                        continue_after_steps=inp.continue_after_steps, user=inp.user,
                     ))
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
@@ -177,7 +188,24 @@ class AgentSession:
                     raise ApplicationError(f"unsupported action {action['do']!r}", non_retryable=True)
 
                 spec = specs.get(action["tool"])
-                if spec is None or spec.grant not in agent.grants:
+                allowed = spec is not None and spec.grant in agent.grants
+                if workflow.patched("audit-tool-calls"):
+                    # [log 1]: the decision is recorded before anything happens. If the record cannot be made durable,
+                    # an allowed call is not made (fail closed); a denied one is denied either way.
+                    audit = await self._audit_call(
+                        inp, step, action["tool"], action.get("args", {}), DECISION_ALLOWED if allowed else DECISION_DENIED,
+                        "" if allowed else ("unknown tool" if spec is None else f"grant {spec.grant!r} not held"))
+                    if audit != "ok":
+                        if audit == "unavailable":
+                            self._counters.audit_unavailable += 1  # the stream's fault; not counted when the entry itself is invalid
+                        if allowed:
+                            history.append({"role": "tool", "step": step, "tool": spec.name, "status": "error",
+                                            "value": {"error": AUDIT_UNAVAILABLE if audit == "unavailable" else AUDIT_INVALID}})
+                            if audit == "invalid":
+                                self._counters.tool_errors += 1
+                            step += 1
+                            continue
+                if not allowed:
                     # Grant check is data-driven and needs no activity: the agent version is input.
                     self._counters.tool_denied += 1
                     history.append({"role": "tool", "step": step, "tool": action["tool"], "status": "denied"})
@@ -202,7 +230,11 @@ class AgentSession:
                     except ActivityError as e:
                         if isinstance(e.cause, ApplicationError) and e.cause.non_retryable:
                             raise  # a data error such as an unknown tool: the session fails, as before
-                        result = self._gave_up(spec)  # the retries ran out
+                        if isinstance(e.cause, ApplicationError) and e.cause.type == LOG_UNAVAILABLE:
+                            # The session log was down before the tool ran: the call was not made.
+                            result = {"status": "error", "value": {"error": "session log unavailable: the call was not made"}}
+                        else:
+                            result = self._gave_up(spec)  # the retries ran out
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
@@ -236,6 +268,20 @@ class AgentSession:
                     except ActivityError:
                         pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
+
+    async def _audit_call(self, inp: SessionInput, step: int, tool: str, args: dict, decision: str, reason: str) -> str:
+        """"ok" once the audit entry for this call is durable; "unavailable" if the stream could not take it after the bounded
+        retries; "invalid" if no valid entry can be made for the call (for example a session with no tenant), which no retry fixes."""
+        try:
+            await workflow.execute_activity_method(
+                Activities.audit_tool_call,
+                AuditCall(inp.session_id, inp.tenant, inp.user, inp.agent.agent_id, inp.agent.version, step, str(tool), args,
+                          decision, workflow.now().isoformat(), reason),
+                start_to_close_timeout=SHORT_TIMEOUT, schedule_to_start_timeout=AUDIT_SCHEDULE_TO_START, retry_policy=AUDIT_RETRY,
+            )
+            return "ok"
+        except ActivityError as e:
+            return "invalid" if isinstance(e.cause, ApplicationError) and e.cause.type == "BadAuditEvent" else "unavailable"
 
     @staticmethod
     def _gave_up(spec) -> dict:

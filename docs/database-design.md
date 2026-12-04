@@ -297,6 +297,14 @@ three entries per tool step with idempotent, fenced writes. Not yet done, tracke
 poc-vs-production.md: reading the context back from the log instead of the workflow history, logging denied calls
 and human messages, a real object store, and per-tenant keys.
 
+PR 2 (audit publisher): the `AuditPublisher` interface (returns only when the event is durable, raises
+`AuditUnavailable` otherwise), the event format, a fake that appends JSON lines to a file, and the executor's
+[log 1] entry before every tool call, allowed or denied. It is a separate activity with a bounded retry (five
+tries), so past the limit the model is told "audit unavailable" and the call is not made (fail closed); it does not
+reuse the tool activity's retries, which would have reported "outcome unknown" for a call that never ran. The entry
+after the effect ([log 2], [log 3]) belongs to the proxy and the sandbox, which are faked, so it is not emitted yet
+(AUDIT-4). The event id is `<session>:<step>:executor.authorize`, the same on every retry, for the writer's dedupe.
+
 ## 5. Encryption keys (design)
 
 MVP uses shared keys (DESIGN.pdf); the target is per-tenant keys. Build the schema for the target now so

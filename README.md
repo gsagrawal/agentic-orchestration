@@ -59,6 +59,22 @@ Settings (the large-body threshold, retention days, per-tenant overrides) are in
 `make purge-session-log` deletes sessions past their retention (set `SESSION_LOG_RETENTION_DSN` to the retention role).
 The session-log tests start a throwaway Postgres from the binaries on the machine, or use `TEST_POSTGRES_ADMIN_DSN`.
 
+### Audit trail (optional)
+
+Before each tool call the executor publishes an audit event (who, which agent, session, step, tool, allowed or denied,
+the arguments with secrets scrubbed). The event must be acknowledged before the call is made: if the stream stays
+down for five tries the call is **not** made and the model is told "audit unavailable" (fail closed). A denied call is
+recorded too.
+
+The stream is behind the `AuditPublisher` interface (`audit/publisher.py`). The only implementation so far is a fake that
+appends one JSON line per event to a file; turn it on with `make executor-stop; AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start` (stop an
+executor that `make servers-start` already started first: `executor-start` leaves a running one alone, and it would keep running unaudited).
+Without it the executor runs unaudited and says so in its log; with `AUDIT_REQUIRED=1` (the setting for a real deployment) a worker
+without a publisher refuses to start. That check only says a publisher is configured: the file fake is a stand-in, not the replicated
+broker the design calls for (DB-1), so a worker using it is not audit-enforcing in the sense the design means. Only a durable broker is.
+A separate service that stores the events in Postgres, and a Kafka publisher, come next
+([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
+
 ## What is real and what is faked
 
 **Real**

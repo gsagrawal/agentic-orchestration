@@ -44,6 +44,8 @@ STATEMENTS = [
     "GRANT SELECT, INSERT ON session_log_entries TO session_log_app",
     "GRANT SELECT, INSERT, UPDATE ON session_log_sessions TO session_log_app",
     "GRANT SELECT, DELETE ON session_log_entries, session_log_sessions TO session_log_retention",
+    # The purge marks a session ended (and so closed to writes) before it deletes anything: only that column.
+    "GRANT UPDATE (ended_at) ON session_log_sessions TO session_log_retention",
     # FORCE: the policies also apply to the table's owner, so nothing but a superuser sees across tenants.
     "ALTER TABLE session_log_entries ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE session_log_entries FORCE ROW LEVEL SECURITY",

@@ -37,6 +37,32 @@ class ToolCall:
 
 
 @dataclass
+class AuditCall:
+    """What the executor tells the audit trail about a tool call before it is dispatched (or refused)."""
+
+    session_id: str
+    tenant: str
+    user: str
+    agent_id: str
+    agent_version: int
+    step: int
+    tool: str
+    args: dict
+    decision: str  # "allowed" or "denied"
+    ts: str  # workflow time (ISO 8601): the same on every retry, so a retried event is byte-identical to the first
+    reason: str = ""
+
+
+# The audit entry before a call is mandatory: if it cannot be published, the call is not made. It is tried this
+# many times in all (with the backoff below) and then the model is told "audit unavailable". ASSUMPTION: 5, not tuned.
+AUDIT_MAX_ATTEMPTS = 5
+
+# The type of the error run_tool raises when it could not write the session log entry that goes before the effect. The tool
+# has not run, so the workflow tells the model that, not "outcome unknown".
+LOG_UNAVAILABLE = "SessionLogUnavailable"
+
+
+@dataclass
 class SessionEnd:
     session_id: str
     tenant: str

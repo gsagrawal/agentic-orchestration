@@ -5,7 +5,7 @@ seq), first writer wins, a stale attempt is refused, an ended session refuses wr
 from datetime import datetime
 
 from agent_executor.session_log.models import PAYLOAD_MODELS, Entry, Kind, SessionClosed, StaleAttempt, check_id, seq_for
-from agent_executor.session_log.scrub import scrub
+from shared.scrub import scrub
 
 
 class InMemorySessionLog:

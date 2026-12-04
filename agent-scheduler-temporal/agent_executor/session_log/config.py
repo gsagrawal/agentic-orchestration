@@ -15,7 +15,8 @@ class SessionLogConfig(BaseModel):
     payload_threshold_bytes: int = Field(default=64 * 1024, ge=1)  # bodies larger than this go to the object store
     default_retention_days: int = Field(default=30, ge=1)  # after the session ends
     # A session that never closed (its workflow was terminated or failed hard) is purged this many days later still,
-    # counted from its start. Must be longer than the longest session (the agent's active limit, 7 days by default).
+    # counted from its start, and only if nothing was written for that long either. Must be longer than the longest
+    # session (the agent's active limit, 7 days by default).
     unclosed_grace_days: int = Field(default=14, ge=1)
     tenant_retention_days: dict[str, int] = Field(default_factory=dict)
     # A relative folder is from the project root, so the executor and the purge job find the same folder wherever they start.

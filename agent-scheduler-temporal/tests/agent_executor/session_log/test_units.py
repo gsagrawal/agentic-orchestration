@@ -8,7 +8,7 @@ from agent_executor.session_log.blobs import LocalBlobStore
 from agent_executor.session_log.config import SessionLogConfig
 from agent_executor.session_log.crypto import Cipher, SharedKeyProvider
 from agent_executor.session_log.models import Entry, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload, check_id, seq_for
-from agent_executor.session_log.scrub import REDACTED, scrub, scrub_text
+from shared.scrub import REDACTED, scrub, scrub_text
 
 
 def test_seq_is_deterministic_and_ordered_within_a_step():
@@ -16,7 +16,7 @@ def test_seq_is_deterministic_and_ordered_within_a_step():
     assert seq_for(3, Kind.TOOL_RESULT) == seq_for(3, Kind.TOOL_RESULT)
 
 
-@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb"])
+@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb", "abc\n"])
 def test_unsafe_ids_are_refused(bad):
     with pytest.raises(ValueError):
         check_id("tenant", bad)
@@ -69,10 +69,17 @@ def test_scrub_removes_secrets(secret):
 def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
     prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
     assert scrub_text(prose) == prose
+    assert scrub_text("login password=admin api_key=k1 secret: x") == f"login password={REDACTED} api_key={REDACTED} secret: {REDACTED}"  # short is still leaked
+    assert scrub_text("token=abc") == f"token={REDACTED}" and scrub_text("token: 123456789") == f"token: {REDACTED}"
+    assert scrub({"password": 123456, "api_key": 7, "credentials": {"user": "bob", "port": 5432}, "max_tokens": 1024}) == {
+        "password": REDACTED, "api_key": REDACTED, "credentials": {"user": REDACTED, "port": 5432}, "max_tokens": 1024}
+    assert scrub_text("max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234") == "max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234"
+    assert scrub({"credentials": {"user": "bob", "pw": "hunter2hunter2", "port": 5432}, "secrets": ["abc123", 7], "tags": ["a"]}) == {
+        "credentials": {"user": REDACTED, "pw": REDACTED, "port": 5432}, "secrets": [REDACTED, 7], "tags": ["a"]}
     assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": "",
-                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5}) == {
+                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5, "max_tokens": 1024}) == {
         "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": "",
-        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5}
+        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5, "max_tokens": 1024}
 
 
 def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():
