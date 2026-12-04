@@ -324,10 +324,10 @@ def test_the_forward_migration_gives_an_older_database_the_grants_and_the_marker
     from alembic import command
     from alembic.config import Config
 
-    from tests.agent_executor.session_log.conftest import ROOT
+    from pathlib import Path
 
     owner, _, retention_dsn = pg_db
-    cfg = Config(str(ROOT / "agent_executor" / "session_log" / "alembic.ini"))
+    cfg = Config(str(Path(__file__).resolve().parents[3] / "agent_executor" / "session_log" / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", owner)
     command.downgrade(cfg, "0001")  # as a database that ran 0001 and has not seen 0002
     with psycopg.connect(owner) as conn:
