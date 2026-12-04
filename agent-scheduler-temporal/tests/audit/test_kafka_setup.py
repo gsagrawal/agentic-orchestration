@@ -58,6 +58,7 @@ def test_an_existing_topic_that_is_safer_than_asked_is_fine():
     ({"min.insync.replicas": "1", "retention.ms": "604800000", "cleanup.policy": "delete"}, (3, 3), "min.insync.replicas is 1"),
     ({"min.insync.replicas": "2", "retention.ms": "3600000", "cleanup.policy": "delete"}, (3, 3), "retention.ms is 3600000"),
     ({"min.insync.replicas": "2", "retention.ms": "604800000", "cleanup.policy": "compact"}, (3, 3), "compaction deletes events"),
+    ({"min.insync.replicas": "2", "retention.ms": "604800000", "retention.bytes": "1073741824", "cleanup.policy": "delete"}, (3, 3), "retention.bytes is 1073741824"),
     ({"min.insync.replicas": "2", "retention.ms": "604800000", "cleanup.policy": "delete"}, (3, 1, 3), "1 replica"),
 ])
 def test_an_existing_topic_with_weaker_settings_is_an_error_not_a_quiet_success(config, replicas, fragment):
@@ -73,3 +74,15 @@ def test_a_failure_that_is_not_already_exists_is_raised():
 
     with pytest.raises(RuntimeError, match="no broker"):
         run(Broken())
+
+
+def test_a_new_topic_is_created_with_no_size_limit_on_retention():
+    created = []
+
+    class Recording(FakeAdmin):
+        def create_topics(self, topics, operation_timeout=None):
+            created.append(topics[0].config)
+            return super().create_topics(topics, operation_timeout)
+
+    run(Recording(exists=False))
+    assert created[0]["retention.bytes"] == "-1" and created[0]["cleanup.policy"] == "delete"

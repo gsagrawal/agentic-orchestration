@@ -18,11 +18,11 @@ class TopicSettingsMismatch(Exception):
 
 def ensure_topic(settings: KafkaSettings, partitions: int, replication: int, min_insync: int, retention_ms: int = WEEK_MS, admin=None) -> bool:
     """Returns True if it created the topic, False if it already existed with settings at least as safe as asked for. Raises
-    TopicSettingsMismatch if it exists with weaker ones (fewer replicas, a lower min.insync.replicas, shorter retention, or compaction, which
-    deletes events): `create` would otherwise report success and leave an acknowledgement meaning less than the deployment thinks."""
+    TopicSettingsMismatch if it exists with weaker ones (fewer replicas, a lower min.insync.replicas, shorter retention, a size limit on
+    retention, or compaction, which deletes events): `create` would otherwise report success and leave an acknowledgement meaning less than the deployment thinks."""
     admin = admin or AdminClient({"bootstrap.servers": settings.bootstrap, **settings.extra})
     topic = NewTopic(settings.topic, num_partitions=partitions, replication_factor=replication,
-                     config={"min.insync.replicas": str(min_insync), "retention.ms": str(retention_ms), "cleanup.policy": "delete"})
+                     config={"min.insync.replicas": str(min_insync), "retention.ms": str(retention_ms), "retention.bytes": "-1", "cleanup.policy": "delete"})
     (future,) = admin.create_topics([topic], operation_timeout=30).values()
     try:
         future.result(timeout=60)
@@ -48,6 +48,9 @@ def existing_topic_problems(admin, topic: str, replication: int, min_insync: int
     have_retention = int(config.get("retention.ms") or 0)
     if 0 <= have_retention < retention_ms:  # -1 is "keep for ever", which is fine
         problems.append(f"retention.ms is {have_retention}, wanted at least {retention_ms}")
+    have_bytes = int(config.get("retention.bytes") or -1)
+    if have_bytes >= 0:  # a size cap deletes the oldest segments when it is reached, however much of the time window is left
+        problems.append(f"retention.bytes is {have_bytes}, wanted -1 (no size limit): a size cap can delete events the writer has not read, inside the time window")
     if "compact" in (config.get("cleanup.policy") or "delete"):
         problems.append(f"cleanup.policy is {config.get('cleanup.policy')!r}: compaction deletes events, wanted 'delete'")
     meta = admin.list_topics(topic=topic, timeout=30).topics[topic]
