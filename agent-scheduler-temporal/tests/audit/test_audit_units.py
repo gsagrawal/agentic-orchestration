@@ -1,6 +1,7 @@
 """The audit event and the file fake."""
 import json
 import multiprocessing
+import os
 
 import pytest
 
@@ -168,3 +169,43 @@ def test_a_new_audit_file_also_has_its_directory_synced(tmp_path, monkeypatch):
     synced.clear()
     pub.publish(event(1))  # the file exists now: only the file
     assert [stat.S_ISREG(m) for m in synced] == [True]
+
+
+def test_a_stalled_lock_holder_makes_publish_give_up_instead_of_waiting_for_ever(tmp_path):
+    import fcntl
+    import time
+
+    path = str(tmp_path / "audit.jsonl")
+    pub = FileAuditPublisher(path, lock_timeout_s=0.3)
+    pub.publish(event(0))
+    holder = os.open(path, os.O_RDWR)  # another live process holds the file lock and has stopped
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        start = time.monotonic()
+        with pytest.raises(AuditUnavailable, match="timed out"):
+            pub.publish(event(1))
+        assert 0.25 < time.monotonic() - start < 3
+    finally:
+        os.close(holder)
+    pub.publish(event(2))  # once it lets go, publishing works again, and the thread lock was not left held
+    assert [e.step for e in pub.read_all()] == [0, 2]
+
+
+def test_a_thread_that_holds_the_publish_lock_too_long_makes_another_give_up(tmp_path):
+    import threading
+
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"), lock_timeout_s=0.2)
+    pub._lock.acquire()  # stands in for a thread stuck inside publish
+    result = []
+    t = threading.Thread(target=lambda: result.append(_try(pub)))
+    t.start()
+    t.join(3)
+    pub._lock.release()
+    assert result == ["gave up"]
+
+
+def _try(pub):
+    try:
+        pub.publish(event(0))
+    except AuditUnavailable:
+        return "gave up"

@@ -50,8 +50,9 @@ def test_the_writer_process_ingests_follows_the_file_and_stops_cleanly(audit_db,
         if proc.poll() is None:
             proc.kill()
         proc.stdout.close()
-    out = subprocess.run([sys.executable, "-m", "audit_writer.main"], cwd=ROOT, env={**os.environ, "AUDIT_FAKE_FILE": path, "PYTHONPATH": str(ROOT)},
-                         capture_output=True, text=True)
+    clean = {k: v for k, v in os.environ.items() if k != "AUDIT_WRITER_DSN"}  # a DSN in the runner's own environment would start the writer
+    out = subprocess.run([sys.executable, "-m", "audit_writer.main"], cwd=ROOT, env={**clean, "AUDIT_FAKE_FILE": path, "PYTHONPATH": str(ROOT)},
+                         capture_output=True, text=True, timeout=30)
     assert out.returncode != 0 and "AUDIT_WRITER_DSN" in out.stderr  # no database configured: it says so and exits
 
 

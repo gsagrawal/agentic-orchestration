@@ -126,3 +126,38 @@ def test_absurdly_nested_json_is_a_dead_letter_not_a_crash(path):
     pub.publish(event(1))
     batch = FileSource(path).read(None, 10)
     assert [e.step for e in batch.events] == [0, 1] and len(batch.dead_letters) == 1
+
+
+def test_a_line_that_is_not_valid_utf8_is_a_dead_letter_not_a_quietly_changed_event(path):
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(event(1).to_json().encode().replace(b"u1", b"u\xff") + b"\n")  # a valid event whose user has a byte that is not UTF-8
+    pub.publish(event(2))
+    batch = FileSource(path).read(None, 10)
+    assert [e.step for e in batch.events] == [0, 2]  # the damaged one was not repaired into "u" + U+FFFD and stored
+    (letter,) = batch.dead_letters
+    assert "UnicodeDecodeError" in letter.error and "\ufffd" in letter.raw  # kept for a person, shown with a replacement character
+
+
+def test_the_position_and_checks_come_from_the_file_that_is_actually_open(path, monkeypatch):
+    import os as _os
+
+    pub = FileAuditPublisher(path)
+    for n in range(3):
+        pub.publish(event(n))
+    src = FileSource(path)
+    real_open = open
+    inode_of_opened = []
+
+    def spy_open(p, *a, **k):
+        f = real_open(p, *a, **k)
+        inode_of_opened.append(_os.fstat(f.fileno()).st_ino)
+        return f
+
+    import builtins
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    batch = src.read(None, 10)
+    monkeypatch.undo()
+    assert batch.next_position.split(":")[0] == str(inode_of_opened[0])  # the inode in the position is the opened file's

@@ -5,6 +5,7 @@ Activities hold no secrets. The model, sandbox and tool service are injected.
 """
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from temporalio import activity
@@ -21,6 +22,11 @@ from agent_executor.session_log.models import (
 )
 from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
+
+
+# The audit publisher's own threads, and how long an activity waits for one publish (less than the activity's start-to-close timeout).
+AUDIT_PUBLISH_THREADS = 4
+AUDIT_PUBLISH_WAIT_S = 20.0
 
 
 def _consume(future: asyncio.Future) -> None:
@@ -45,6 +51,10 @@ class Activities:
         self._model = model or ScriptedModel()
         self._session_log = session_log  # None: the executor runs without a session log
         self._audit = audit  # None: the executor runs without an audit trail
+        # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
+        # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
+        self._audit_pool = ThreadPoolExecutor(max_workers=AUDIT_PUBLISH_THREADS, thread_name_prefix="audit-publish")
+        self._audit_busy = 0  # publishes started and not yet finished (including ones whose caller gave up waiting)
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
@@ -74,7 +84,7 @@ class Activities:
         except (ValueError, TypeError, RecursionError) as e:  # a malformed id or decision, or arguments that cannot be made into JSON
             raise ApplicationError(f"{type(e).__name__}: {e}", type="BadAuditEvent", non_retryable=True)  # retrying cannot help
         try:
-            await asyncio.to_thread(self._audit.publish, event)  # blocking I/O: off the event loop
+            await self._publish(event)
         except AuditRejected as e:  # the stream will never take this event: not an outage, and a retry cannot help
             raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
         except AuditUnavailable as e:
@@ -171,6 +181,7 @@ class Activities:
                         await closing
             except Exception:  # logged, not raised: this runs while the worker shuts down, possibly because of another error
                 logging.getLogger("agent_executor").warning("closing %r failed", part, exc_info=True)
+        self._audit_pool.shutdown(wait=False, cancel_futures=True)  # a stalled publish thread must not hold up shutdown
 
     @property
     def all(self):
@@ -180,6 +191,21 @@ class Activities:
         ]
 
     # ---- private helpers, after the activities that call them ----
+
+    async def _publish(self, event) -> None:
+        """Publishes on the audit pool, waiting at most AUDIT_PUBLISH_WAIT_S. The event id is the same on every attempt, so if a publish
+        that was given up on still lands later, the retry's duplicate is dropped by the writer."""
+        if self._audit_busy >= AUDIT_PUBLISH_THREADS:  # every audit thread is stuck: say so at once rather than queue behind them
+            raise AuditUnavailable("all the audit publisher's threads are busy (a publish is stalled)")
+        loop = asyncio.get_running_loop()
+        self._audit_busy += 1
+        future = loop.run_in_executor(self._audit_pool, self._audit.publish, event)
+        future.add_done_callback(lambda _f: setattr(self, "_audit_busy", self._audit_busy - 1))
+        try:
+            await asyncio.wait_for(asyncio.shield(future), AUDIT_PUBLISH_WAIT_S)
+        except asyncio.TimeoutError:
+            future.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
+            raise AuditUnavailable(f"the audit publish did not finish within {AUDIT_PUBLISH_WAIT_S:.0f}s") from None
 
     def _logging(self, tenant: str, session_id: str) -> bool:
         """True if this call is logged. An activity scheduled before the session log was switched on carries no tenant;
