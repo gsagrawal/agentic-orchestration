@@ -305,7 +305,7 @@ human's answer and the model's replies are replayed as they are. A result that c
 the activity (retried; the tool service hands the stored result back) instead of being dropped, because the next context
 is read from it. A context larger than the model's window is
 handled when the view is built, not in the log: the log keeps everything, in full. It has one more kind for that (migration
-0003): `summary`, a model-written summary of the steps up to a step, stored once at the negative position `-(step+1)` so
+0004): `summary`, a model-written summary of the steps up to a step, stored once at the negative position `-(step+1)` so
 that it collides with no step's entries. It is scrubbed like a tool result (it is derived from them). See
 [large-context-proposal.md](large-context-proposal.md).
 
