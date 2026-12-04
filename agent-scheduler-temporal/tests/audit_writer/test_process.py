@@ -6,6 +6,7 @@ import sys
 import time
 
 import psycopg
+import pytest
 
 from audit.models import make_event
 from fakes.audit_publisher import FileAuditPublisher
@@ -129,7 +130,7 @@ def test_the_lag_is_reported_again_when_the_writer_goes_idle(caplog):
         def read(self, position, max_events):
             return Batch()  # nothing to read: idle
 
-        def lag(self):
+        def lag(self, committed_position):
             return self.remaining
 
         def close(self):
@@ -150,3 +151,41 @@ def test_the_lag_is_reported_again_when_the_writer_goes_idle(caplog):
         writer._last_lag_log = 0  # the throttle interval has passed
         writer.run_once()
     assert "lag: 0 event" in caplog.text  # reported on an empty read too, so it does not stay at 1
+
+
+def test_the_lag_logged_while_batches_fail_is_measured_from_the_stored_position(caplog):
+    import logging
+
+    from audit_writer.sources import Batch
+    from audit_writer.writer import AuditWriter
+
+    asked = []
+
+    class Source:
+        source_id = "s"
+
+        def read(self, position, max_events):
+            return Batch(next_position="ahead")  # the read moves on, the write will fail
+
+        def lag(self, committed_position):
+            asked.append(committed_position)
+            return 7
+
+        def close(self):
+            pass
+
+    class Store:
+        dead_lettered = 0
+
+        def position(self, source_id):
+            return "stored"
+
+        def write_batch(self, *a, **k):
+            raise RuntimeError("the database is down")
+
+    writer = AuditWriter(Source(), Store())
+    with caplog.at_level(logging.INFO, logger="audit_writer"):
+        with pytest.raises(RuntimeError):
+            writer.run_once()
+        writer._log_lag()  # what run_forever does after a failed batch
+    assert asked == ["stored"] and "lag: 7 event(s)" in caplog.text  # from what the database holds, not from how far the source read

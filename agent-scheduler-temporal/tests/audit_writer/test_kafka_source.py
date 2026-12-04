@@ -141,12 +141,21 @@ def test_an_unknown_topic_is_an_error():
         KafkaSource(KafkaSettings("b:9092", "no-such-topic"), consumer=consumer).read(None, 1)
 
 
-def test_lag_is_what_the_writer_has_not_read_yet_and_close_closes_the_client():
+def test_lag_is_measured_from_what_the_writer_committed_and_close_closes_the_client():
     src, consumer = source({0: values(*[event(n) for n in range(5)]), 1: values(event(9, "s2"))})
-    src.read(None, 2)
-    assert src.lag() == 4  # 6 events in the topic, 2 read
+    batch = src.read(None, 2)  # read 2 of the 6
+    assert src.lag(batch.next_position) == 4  # the writer stored them: 4 left
+    assert src.lag(None) == 6  # the write FAILED, nothing is committed: all 6 are still behind (not a false 4, and never 0)
     src.close()
     assert consumer.closed
+
+
+def test_the_lag_is_unknown_not_zero_when_it_cannot_be_measured():
+    fresh, _ = source({0: values(event(0))})
+    assert fresh.lag(None) is None  # nothing committed and no starting offset chosen yet
+    broken, consumer = source({0: values(event(0))})
+    consumer.list_topics = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("broker down"))
+    assert broken.lag(encode_position({0: 0})) is None
 
 
 def test_positions_round_trip():
@@ -209,3 +218,17 @@ def test_a_first_read_of_an_empty_topic_still_stores_the_starting_offsets():
     batch = src.read(None, 10)
     assert len(batch) == 0 and decode_position(batch.next_position) == {0: 0, 1: 0}
     assert src.read(batch.next_position, 10).next_position is None  # and then it is quiet
+
+
+def test_partition_eof_notices_cannot_be_switched_on_by_extra_properties_and_are_not_failures():
+    from audit_writer.kafka_source import consumer_config
+
+    assert consumer_config(KafkaSettings("b:9092", TOPIC, 10, {"enable.partition.eof": "true"}))["enable.partition.eof"] is False
+    src, consumer = source({0: values(event(0), event(1))})
+    real = consumer.consume
+
+    def with_eof(num_messages, timeout=None):  # a client that still sends one: it must not fail the read or lose the batch
+        return [Msg(0, 2, None, KafkaError(KafkaError._PARTITION_EOF))] + real(num_messages, timeout)
+
+    consumer.consume = with_eof
+    assert [e.step for e in src.read(None, 10).events] == [0, 1]

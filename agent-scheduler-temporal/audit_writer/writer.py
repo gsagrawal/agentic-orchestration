@@ -17,6 +17,7 @@ class AuditWriter:
         self._poll_interval_s = poll_interval_s
         self._max_backoff_s = max_backoff_s
         self._last_lag_log = 0.0
+        self._stored_position: str | None = None  # the position in the database as far as this process knows
         self.stored = 0  # events written by this process (new ones only)
         self.dead = 0  # records that could not be read, kept as dead letters
 
@@ -24,12 +25,14 @@ class AuditWriter:
         """Reads and stores one batch. Returns how many records it read (0: nothing to do). An error leaves the stored position
         where it was, so the same batch is read again next time."""
         position = self._store.position(self._source.source_id)
+        self._stored_position = position  # what the database holds: the lag is measured from here
         batch = self._source.read(position, self._batch_size)
         if not len(batch) and batch.next_position is None:
             self._log_lag()  # also when idle, so that the figure comes back down to zero once the writer has caught up
             return 0
         set_aside = self._store.dead_lettered
         self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters, batch.positions)
+        self._stored_position = batch.next_position or position  # committed now
         dead = len(batch.dead_letters) + (self._store.dead_lettered - set_aside)  # unreadable records, and events the database could not take
         self.dead += dead
         if dead:
@@ -43,7 +46,8 @@ class AuditWriter:
         if lag is not None and time.monotonic() - self._last_lag_log >= every_s:
             self._last_lag_log = time.monotonic()
             try:
-                log.info("audit writer lag: %d event(s) behind the stream", lag())
+                behind = lag(self._stored_position)
+                log.info("audit writer lag: %s behind the stream", "unknown (could not be measured)" if behind is None else f"{behind} event(s)")
             except Exception:  # a lag reading must never stop the writer
                 log.debug("could not read the lag", exc_info=True)
 

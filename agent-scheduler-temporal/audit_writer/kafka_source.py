@@ -24,7 +24,6 @@ def consumer_config(settings: KafkaSettings) -> dict:
         "bootstrap.servers": settings.bootstrap,
         "client.id": "audit-writer",
         "group.id": "audit-writer-unused",  # the client insists on one; nothing is committed to it
-        "enable.partition.eof": False,
         **settings.extra,  # TLS, SASL and the like
         # Set AFTER the extras, so a deployment cannot switch them back: nothing is committed to Kafka (the writer keeps its position in Postgres), and
         # "error", not "earliest": if retention removes events the writer has not read, a fetch below the oldest kept offset must FAIL, not quietly
@@ -32,6 +31,7 @@ def consumer_config(settings: KafkaSettings) -> dict:
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
         "auto.offset.reset": "error",
+        "enable.partition.eof": False,  # an end-of-partition notice among the messages is not an error, and must not be able to make a read fail
     }
 
 
@@ -93,6 +93,8 @@ class KafkaSource:
             batch, nxt = Batch(), dict(self._at)
             for m in messages:
                 if m.error() is not None:
+                    if m.error().code() == KafkaError._PARTITION_EOF:  # only if a deployment still got it switched on: not a failure
+                        continue
                     if m.error().code() == KafkaError._AUTO_OFFSET_RESET:  # the position is outside what Kafka still has: events expired unread
                         raise SourceFatal(f"events expired before they were stored (the fetch position is outside the topic's retained range): {m.error()}")
                     raise SourceError(f"Kafka error: {m.error()}")
@@ -114,13 +116,22 @@ class KafkaSource:
             batch.next_position = encode_position(nxt)
         return batch
 
-    def lag(self) -> int:
-        """Events in the topic the writer has not read yet (the number to alert on: a growing lag means the writer is behind or down)."""
-        total = 0
-        for p, at in (self._at or {}).items():
-            _, high = self._consumer.get_watermark_offsets(TopicPartition(self._topic, p), timeout=10)
-            total += max(0, high - (at if at >= 0 else 0))
-        return total
+    def lag(self, committed_position: str | None) -> int | None:
+        """Events in the topic that are not yet stored: measured from the position the WRITER has committed to its database, not from how far this
+        source has read (a batch that was read but failed to store is still lag). None if that cannot be told (nothing committed and no
+        starting offset chosen yet, or the topic cannot be read): "unknown", never a false zero."""
+        try:
+            committed = decode_position(committed_position)
+            total = 0
+            for p in self._partitions():
+                start = committed.get(p, self._initial.get(p))
+                if start is None:
+                    return None
+                _, high = self._consumer.get_watermark_offsets(TopicPartition(self._topic, p), timeout=10)
+                total += max(0, high - start)
+            return total
+        except Exception:
+            return None
 
     def close(self) -> None:
         self._consumer.close()
