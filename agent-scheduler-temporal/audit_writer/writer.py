@@ -4,7 +4,7 @@ import threading
 import time
 
 from audit_writer.sources import EventSource, SourceFatal
-from audit_writer.store import PostgresAuditStore
+from audit_writer.store import PositionConflict, PostgresAuditStore
 
 log = logging.getLogger("audit_writer")
 
@@ -31,7 +31,8 @@ class AuditWriter:
             self._log_lag()  # also when idle, so that the figure comes back down to zero once the writer has caught up
             return 0
         set_aside = self._store.dead_lettered
-        self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters, batch.positions)
+        self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters, batch.positions,
+                                               expected_position=position)
         self._stored_position = batch.next_position or position  # committed now
         dead = len(batch.dead_letters) + (self._store.dead_lettered - set_aside)  # unreadable records, and events the database could not take
         self.dead += dead
@@ -61,8 +62,8 @@ class AuditWriter:
                 backoff = self._poll_interval_s
                 if not busy:
                     stop.wait(self._poll_interval_s)
-            except SourceFatal:
-                log.critical("audit writer: the source is in a state that needs a person; stopping (nothing is stored until it is resolved)", exc_info=True)
+            except (SourceFatal, PositionConflict):
+                log.critical("audit writer: the source (or another writer) needs a person; stopping (nothing is stored until it is resolved)", exc_info=True)
                 raise
             except Exception:
                 log.exception("audit writer: batch failed, retrying in %.1fs", backoff)

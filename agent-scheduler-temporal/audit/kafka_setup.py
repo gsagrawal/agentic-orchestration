@@ -46,7 +46,10 @@ def existing_topic_problems(admin, topic: str, replication: int, min_insync: int
     if have_isr < min_insync:
         problems.append(f"min.insync.replicas is {have_isr}, wanted at least {min_insync}")
     have_retention = int(config.get("retention.ms") or 0)
-    if 0 <= have_retention < retention_ms:  # -1 is "keep for ever", which is fine
+    if retention_ms == -1:  # "keep for ever" was asked for: anything finite would let events expire
+        if have_retention != -1:
+            problems.append(f"retention.ms is {have_retention}, wanted -1 (keep for ever)")
+    elif 0 <= have_retention < retention_ms:  # -1 (keep for ever) is longer than any finite request, which is fine
         problems.append(f"retention.ms is {have_retention}, wanted at least {retention_ms}")
     have_bytes = int(config.get("retention.bytes") or -1)
     if have_bytes >= 0:  # a size cap deletes the oldest segments when it is reached, however much of the time window is left

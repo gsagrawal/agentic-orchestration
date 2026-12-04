@@ -86,3 +86,10 @@ def test_a_new_topic_is_created_with_no_size_limit_on_retention():
 
     run(Recording(exists=False))
     assert created[0]["retention.bytes"] == "-1" and created[0]["cleanup.policy"] == "delete"
+
+
+def test_a_request_for_unlimited_retention_is_not_met_by_a_finite_one():
+    with pytest.raises(TopicSettingsMismatch, match="wanted -1 .keep for ever"):
+        ensure_topic(SETTINGS, partitions=3, replication=3, min_insync=2, retention_ms=-1, admin=FakeAdmin())  # the topic has 7 days
+    unlimited = FakeAdmin(config={"min.insync.replicas": "2", "retention.ms": "-1", "cleanup.policy": "delete"})
+    assert ensure_topic(SETTINGS, partitions=3, replication=3, min_insync=2, retention_ms=-1, admin=unlimited) is False

@@ -37,7 +37,9 @@ class ExecutorSettings(BaseSettings):
     audit_required: bool = False
     audit_kafka_bootstrap: str | None = None
     audit_kafka_topic: str = DEFAULT_TOPIC
-    audit_kafka_timeout_s: float = Field(default=10.0, gt=0)
+    # At most 15: the audit activity gives up waiting for a publish after 20 s (agent_executor/activities.py), and the publisher waits this long
+    # plus a 5 s backstop. A larger value would let the activity give up before Kafka has reported, and retry an event that was acknowledged.
+    audit_kafka_timeout_s: float = Field(default=10.0, gt=0, le=15)
     audit_kafka_props: str = ""
 
     def audit_kafka(self) -> KafkaSettings | None:
