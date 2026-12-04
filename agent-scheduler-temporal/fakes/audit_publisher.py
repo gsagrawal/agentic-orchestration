@@ -31,6 +31,12 @@ class FileAuditPublisher:
                         if os.write(fd, line) != len(line):  # one write call, so a line is never split by another process
                             raise OSError("short write")
                         os.fsync(fd)
+                        if size == 0:  # a new file: its directory entry has to reach the disk too, or a crash can lose the whole file
+                            dir_fd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
+                            try:
+                                os.fsync(dir_fd)
+                            finally:
+                                os.close(dir_fd)
                     except OSError:
                         os.ftruncate(fd, size)  # take back a partial write, so a retry starts clean
                         raise

@@ -135,3 +135,33 @@ def test_a_tool_with_no_metadata_is_refused_before_anything_is_recorded(path):
     with pytest.raises(UnknownTool):
         svc.execute("s1:1", 1, "no_such_tool", {})
     assert svc.state("s1:1") == "none"
+
+
+def test_fencing_a_call_that_was_never_made_rejects_an_older_attempt_that_arrives_late(path):
+    svc = ToolService(path)
+    assert svc.fence_if_unseen("s:0", 2) is True  # attempt 2 gives up without running; nothing has reached the tool service
+    with pytest.raises(StaleAttempt):  # attempt 1, a thread that could not be interrupted, arrives now: too late
+        svc.execute("s:0", 1, "set_value", {"k": "a", "v": "1"})
+    assert svc.ledger.count("s:0") == 0
+    assert svc.fence_if_unseen("s:0", 3) is True  # asking again (a later attempt) is fine
+    assert svc.execute("s:0", 4, "set_value", {"k": "a", "v": "1"}).status == OK  # and a later attempt still runs normally
+    assert svc.ledger.count("s:0") == 1
+
+
+def test_a_call_that_reached_the_tool_service_is_not_reported_as_not_made(path):
+    svc = ToolService(path, tools=CrashingTools("after"))
+    with pytest.raises(Crash):
+        svc.execute("s:0", 1, "send_email", {"to": "x"})  # the effect happened, the result was lost
+    assert svc.fence_if_unseen("s:0", 2) is False  # so "not made" would be false
+    assert svc.execute("s:0", 2, "send_email", {"to": "x"}).status == OUTCOME_UNKNOWN  # and a retry is still handled as before
+    assert svc.ledger.count("s:0") == 1
+
+
+def test_a_fence_only_row_becomes_a_real_started_marker_when_an_attempt_runs(path):
+    svc = ToolService(path, tools=CrashingTools("after"))
+    svc.fence_if_unseen("s:0", 1)
+    with pytest.raises(Crash):
+        svc.execute("s:0", 2, "send_email", {"to": "x"})  # runs, effect happens, result lost
+    assert svc.state("s:0") == "started"
+    assert svc.execute("s:0", 3, "send_email", {"to": "x"}).status == OUTCOME_UNKNOWN  # not run a second time
+    assert svc.ledger.count("s:0") == 1

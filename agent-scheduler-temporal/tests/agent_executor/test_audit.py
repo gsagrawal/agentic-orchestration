@@ -197,3 +197,18 @@ def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monke
     monkeypatch.setenv("AUDIT_REQUIRED", "1")
     with pytest.raises(RuntimeError, match="AUDIT_REQUIRED"):
         audit_from_env()
+
+
+async def test_the_audit_activity_is_bounded_in_how_long_it_may_wait_for_a_worker(env, tool_service, tmp_path, sink):
+    from datetime import timedelta
+
+    from temporalio.api.enums.v1 import EventType
+
+    _, _, handle = await run(env, tool_service, tmp_path, [tool("lookup"), {"do": "finish"}], sink)
+    found = []
+    async for ev in handle.fetch_history_events():
+        if ev.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+            attrs = ev.activity_task_scheduled_event_attributes
+            if attrs.activity_type.name == "audit_tool_call":
+                found.append(attrs.schedule_to_start_timeout.ToTimedelta())
+    assert found == [timedelta(seconds=60)]  # without it a task nobody picks up would hold the workflow open
