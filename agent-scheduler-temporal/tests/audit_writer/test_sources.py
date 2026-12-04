@@ -1,4 +1,6 @@
 """Reading the audit file: positions, partial lines, unreadable records."""
+import os
+
 import pytest
 
 from audit.models import make_event
@@ -161,3 +163,67 @@ def test_the_position_and_checks_come_from_the_file_that_is_actually_open(path, 
     batch = src.read(None, 10)
     monkeypatch.undo()
     assert batch.next_position.split(":")[0] == str(inode_of_opened[0])  # the inode in the position is the opened file's
+
+
+def test_a_record_larger_than_the_limit_is_a_dead_letter_read_in_bounded_pieces(path, monkeypatch):
+    import audit_writer.sources as module
+
+    monkeypatch.setattr(module, "MAX_RECORD_BYTES", 1000)
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(b"x" * 50_000 + b"\n")  # a runaway line, far over the limit
+    pub.publish(event(1))
+    batch = FileSource(path).read(None, 10)
+    assert [e.step for e in batch.events] == [0, 1]
+    (letter,) = batch.dead_letters
+    assert "larger than 1000 bytes" in letter.error and len(letter.raw) <= 1001 and letter.position.isdigit()
+
+
+def test_a_huge_record_still_being_written_is_left_alone_and_not_stored_in_memory(path, monkeypatch):
+    import audit_writer.sources as module
+
+    monkeypatch.setattr(module, "MAX_RECORD_BYTES", 1000)
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    with open(path, "ab") as f:
+        f.write(b"y" * 50_000)  # no newline yet
+    src = FileSource(path)
+    first = src.read(None, 10)
+    assert [e.step for e in first.events] == [0] and first.dead_letters == []  # the unfinished record is not consumed
+    with open(path, "ab") as f:
+        f.write(b"\n")
+    second = src.read(first.next_position, 10)
+    assert len(second.dead_letters) == 1 and "larger than" in second.dead_letters[0].error  # and once it is complete, it is set aside
+
+
+def test_error_text_and_raw_text_of_a_bad_record_are_capped(path):
+    pub = FileAuditPublisher(path)
+    with open(path, "ab") as f:
+        f.write(b'{"event_id": "' + b"a" * 100_000 + b'"}\n')
+    (letter,) = FileSource(path).read(None, 10).dead_letters
+    assert len(letter.raw) <= 10_000 and len(letter.error) <= 10_000
+
+
+def test_a_file_truncated_in_place_and_grown_back_is_noticed_by_the_checksum(path):
+    pub = FileAuditPublisher(path)
+    for n in range(3):
+        pub.publish(event(n))
+    src = FileSource(path)
+    position = src.read(None, 10).next_position
+    assert position.count(":") == 2  # inode:offset:checksum
+    old = open(path, "rb").read()
+    with open(path, "r+b") as f:  # the same file (same inode), emptied, then rewritten: the same line lengths, so a newline sits at the old
+        f.truncate(0)  # boundary, but different content before it, and then it has grown past the offset
+    with open(path, "ab") as f:
+        f.write(old.replace(b'"user":"u1"', b'"user":"u2"') + event(3).to_json().encode() + b"\n")
+    assert os.path.getsize(path) > len(old) and open(path, "rb").read()[len(old) - 1:len(old)] == b"\n"  # a bare offset check would pass
+    with pytest.raises(SourceFatal, match="not the ones that were read"):
+        src.read(position, 10)
+
+
+def test_an_older_position_without_a_checksum_is_still_understood(path):
+    FileAuditPublisher(path).publish(event(0))
+    src = FileSource(path)
+    ino, offset, _ = src.read(None, 10).next_position.split(":")
+    assert len(src.read(f"{ino}:{offset}", 10).events) == 0  # at the end already, and accepted without the checksum
