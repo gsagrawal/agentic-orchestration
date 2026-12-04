@@ -11,8 +11,10 @@ What is dropped, in this order of preference:
      it was too large to show. Nothing is cut in half: a result is shown whole or not at all.
   3. If that is not enough, the call cannot be made: ContextTooLarge.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from agent_executor.context.stub import is_stub
 from agent_executor.context.tokens import TokenCounter
 from agent_executor.session_log.context import Message
 
@@ -48,8 +50,8 @@ def _units(messages: list[Message]) -> list[list[Message]]:
 
 
 def _can_shrink(m: Message) -> bool:
-    """A tool result or human answer that has not been replaced by a notice already."""
-    if m["role"] not in _SHRINKABLE:
+    """A tool result or human answer that has not been replaced by a stub or a notice already."""
+    if m["role"] not in _SHRINKABLE or is_stub(m):
         return False
     shown = m.get("value", m.get("content"))
     return shown is not None and TOO_LARGE_MARK not in str(shown)
@@ -59,11 +61,15 @@ def _total(messages: list[Message], counter: TokenCounter) -> int:
     return sum(counter.count(m) for m in messages)
 
 
-def fit(messages: list[Message], budget: int, counter: TokenCounter) -> Fitted:
+def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Callable[[Message, int], Message] | None = None) -> Fitted:
+    """`shrink(message, tokens)` makes the replacement for a result that cannot be shown whole (a stub the model can read the rest
+    from); without it the replacement is a notice with no way back."""
     if _total(messages, counter) <= budget:
         return Fitted(messages)
     units = _units(messages)
-    first, rest = (units[0], units[1:]) if units and units[0][0]["role"] == "user" else ([], units)
+    pinned = 1 if units and units[0][0]["role"] == "user" else 0  # the task is always kept
+    first = [m for unit in units[:pinned] for m in unit]
+    rest = units[pinned:]
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 
@@ -86,8 +92,11 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter) -> Fitted:
         if not candidates:
             raise ContextTooLarge(f"the task and the newest step need more than the budget of {budget} tokens")
         tokens, i = max(candidates)
-        notice = TOO_LARGE.format(tokens=tokens)
-        view[i] = {**view[i], "value": {"error": notice}} if view[i]["role"] == "tool" else {**view[i], "content": notice}
+        if shrink is not None and view[i]["role"] == "tool":
+            view[i] = shrink(view[i], tokens)
+        else:
+            notice = TOO_LARGE.format(tokens=tokens)
+            view[i] = {**view[i], "value": {"error": notice}} if view[i]["role"] == "tool" else {**view[i], "content": notice}
         replaced += 1
 
     marker = [{"role": "system", "content": OMITTED.format(n=omitted)}] if omitted else []

@@ -23,6 +23,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from agent_executor.activities import Activities
+    from agent_executor.context.stub import READ_RESULT
     from agent_executor.models import (
         AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, LOG_UNAVAILABLE, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall,
     )
@@ -163,7 +164,8 @@ class AgentSession:
                     del self._inbox[:len(batch)]
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
-                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model),
+                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model,
+                                 can_fetch=READ_RESULT in specs and specs[READ_RESULT].grant in agent.grants),
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
                 )

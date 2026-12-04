@@ -29,6 +29,7 @@ class ModelRequest:
     loop: bool
     tenant: str = ""  # the session log's tenant (row-level isolation); the context is read from there, so it is required
     model: str = "default"  # picks the context budget
+    can_fetch: bool = False  # the agent holds read_result, so a large old result may be shown as a stub
 
 
 @dataclass

@@ -9,3 +9,12 @@ safety_margin = 0.15     # fraction of what is left that is kept free, because t
 # A model with a different window: [models.<name>] with the same keys (only the ones that differ).
 # [models.small]
 # window_tokens = 32000
+
+# Phase 2: for an agent that holds the read_result tool, a result larger than stub_over_tokens is replaced, once it is older than
+# keep_full_steps steps, by a stub: its size, the first preview_chars characters, and how to read the rest. One read_result call
+# returns at most fetch_chars characters and can be asked for the next part.
+[stubbing]
+stub_over_tokens = 1500
+keep_full_steps = 2
+preview_chars = 300
+fetch_chars = 8000

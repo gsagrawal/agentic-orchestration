@@ -22,10 +22,23 @@ class ModelLimits(BaseModel):
         return max(1, int(usable * (1 - self.safety_margin)))
 
 
+class Stubbing(BaseModel):
+    """When a large result is replaced by a stub, and how much one `read_result` call returns. Only for an agent that holds the
+    `read_result` tool: without it a stub would promise a way back that the agent does not have."""
+
+    model_config = ConfigDict(frozen=True)
+
+    stub_over_tokens: int = Field(default=1_500, ge=1)  # a result larger than this is stubbed once it is old
+    keep_full_steps: int = Field(default=2, ge=0)  # results of this many newest steps are shown in full whatever their size
+    preview_chars: int = Field(default=300, ge=0)  # how much of the start of a stubbed result the stub carries
+    fetch_chars: int = Field(default=8_000, ge=1)  # most characters one read_result call returns (it can be asked for the next part)
+
+
 class ContextConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     default: ModelLimits = ModelLimits()
+    stubbing: Stubbing = Stubbing()
     models: dict[str, ModelLimits] = Field(default_factory=dict)
 
     def limits_for(self, model: str) -> ModelLimits:
@@ -37,7 +50,7 @@ class ContextConfig(BaseModel):
         default = ModelLimits(**data.get("default", {}))
         # A model's table only has to name what differs from the default.
         models = {name: ModelLimits(**{**default.model_dump(), **table}) for name, table in data.get("models", {}).items()}
-        config = cls(default=default, models=models)
+        config = cls(default=default, models=models, stubbing=Stubbing(**data.get("stubbing", {})))
         for limits in (config.default, *config.models.values()):
             limits.budget()  # refuses a window the reserve swallows
         return config
