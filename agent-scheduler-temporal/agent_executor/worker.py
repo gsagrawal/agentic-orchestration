@@ -53,6 +53,9 @@ def audit_from_env(settings: ExecutorSettings | None = None):
     if kafka:
         from audit.kafka_publisher import KafkaAuditPublisher  # imported here so a worker without Kafka needs no client library
 
+        from audit.kafka_setup import verify_topic_for_audit
+
+        verify_topic_for_audit(kafka)  # refuses to start on a topic that would delete acknowledged events (compaction, a size cap, a short retention)
         return KafkaAuditPublisher(kafka)
     if not settings.audit_fake_file:
         if settings.audit_required:  # the strict mode for a real deployment: no audit, no worker

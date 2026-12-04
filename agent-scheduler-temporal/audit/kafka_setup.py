@@ -36,6 +36,29 @@ def ensure_topic(settings: KafkaSettings, partitions: int, replication: int, min
     return False
 
 
+def verify_topic_for_audit(settings: KafkaSettings, admin=None) -> None:
+    """The check a running process makes of the topic it is about to use: only what must never be true of an audit topic, whatever the deployment's
+    replication is: compaction (it deletes events), a size cap on retention (it deletes unread events inside the time window), and retention under
+    a day. Raises TopicSettingsMismatch on a definite finding. If the broker cannot be asked (it is down, or the topic is missing) it says nothing:
+    publishing fails closed by itself in that case, and a start-up check must not make a worker's start depend on the broker being up."""
+    try:
+        admin = admin or AdminClient({"bootstrap.servers": settings.bootstrap, **settings.extra})
+        (config_future,) = admin.describe_configs([ConfigResource(ConfigResource.Type.TOPIC, settings.topic)]).values()
+        config = {name: entry.value for name, entry in config_future.result(timeout=10).items()}
+    except Exception:
+        return
+    problems = []
+    if "compact" in (config.get("cleanup.policy") or "delete"):
+        problems.append(f"cleanup.policy is {config.get('cleanup.policy')!r}: compaction deletes acknowledged events")
+    if int(config.get("retention.bytes") or -1) >= 0:
+        problems.append(f"retention.bytes is {config.get('retention.bytes')}: a size cap deletes events the writer has not read")
+    retention = int(config.get("retention.ms") or 0)
+    if 0 <= retention < 24 * 3600 * 1000:
+        problems.append(f"retention.ms is {retention}, under a day: events could expire before the writer reads them")
+    if problems:
+        raise TopicSettingsMismatch(f"topic {settings.topic} is not safe for the audit stream: " + "; ".join(problems))
+
+
 def existing_topic_problems(admin, topic: str, replication: int, min_insync: int, retention_ms: int) -> list[str]:
     """What is weaker on an existing topic than the settings asked for (empty: nothing)."""
     problems = []

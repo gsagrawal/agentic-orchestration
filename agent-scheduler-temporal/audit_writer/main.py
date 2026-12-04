@@ -23,6 +23,9 @@ def build_source():
     if kafka:
         from audit_writer.kafka_source import KafkaSource  # imported here so the file source needs no Kafka client
 
+        from audit.kafka_setup import verify_topic_for_audit
+
+        verify_topic_for_audit(kafka)  # the same check the executor makes, for the reading side
         return KafkaSource(kafka)
     if path:
         return FileSource(path)

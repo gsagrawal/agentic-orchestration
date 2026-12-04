@@ -93,3 +93,23 @@ def test_a_request_for_unlimited_retention_is_not_met_by_a_finite_one():
         ensure_topic(SETTINGS, partitions=3, replication=3, min_insync=2, retention_ms=-1, admin=FakeAdmin())  # the topic has 7 days
     unlimited = FakeAdmin(config={"min.insync.replicas": "2", "retention.ms": "-1", "cleanup.policy": "delete"})
     assert ensure_topic(SETTINGS, partitions=3, replication=3, min_insync=2, retention_ms=-1, admin=unlimited) is False
+
+
+def test_a_running_process_refuses_a_topic_that_would_delete_acknowledged_events():
+    from audit.kafka_setup import verify_topic_for_audit
+
+    bad = {"cleanup.policy": "compact", "retention.bytes": "1000000", "retention.ms": "60000", "min.insync.replicas": "1"}
+    with pytest.raises(TopicSettingsMismatch) as e:
+        verify_topic_for_audit(SETTINGS, admin=FakeAdmin(config=bad))
+    assert "compaction" in str(e.value) and "size cap" in str(e.value) and "under a day" in str(e.value)
+    verify_topic_for_audit(SETTINGS, admin=FakeAdmin(config={"cleanup.policy": "delete", "retention.ms": "604800000", "min.insync.replicas": "1"}))  # fine
+
+
+def test_the_startup_check_stays_quiet_when_the_broker_cannot_be_asked():
+    from audit.kafka_setup import verify_topic_for_audit
+
+    class Down(FakeAdmin):
+        def describe_configs(self, resources):
+            raise RuntimeError("no broker available")
+
+    verify_topic_for_audit(SETTINGS, admin=Down())  # no exception: publishing fails closed on its own, and a worker's start does not depend on Kafka

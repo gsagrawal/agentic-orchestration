@@ -19,6 +19,13 @@ def event(n):
                       decision="allowed")
 
 
+def clean_environment(**extra) -> dict:
+    """The runner's environment without any audit setting of its own: an AUDIT_KAFKA_BOOTSTRAP or AUDIT_WRITER_DSN exported by a developer would
+    otherwise change which source the subprocess picks (setting both a file and Kafka is refused) or start a writer that should not start."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AUDIT_")}
+    return {**env, "PYTHONPATH": str(ROOT), **extra}
+
+
 def count(owner_dsn) -> int:
     with psycopg.connect(owner_dsn) as conn:
         return conn.execute("SELECT count(*) FROM audit_events").fetchone()[0]
@@ -38,7 +45,7 @@ def test_the_writer_process_ingests_follows_the_file_and_stops_cleanly(audit_db,
     path = str(tmp_path / "audit.jsonl")
     pub = FileAuditPublisher(path)
     pub.publish(event(0))
-    env = {**os.environ, "AUDIT_FAKE_FILE": path, "AUDIT_WRITER_DSN": writer_dsn, "PYTHONPATH": str(ROOT)}
+    env = clean_environment(AUDIT_FAKE_FILE=path, AUDIT_WRITER_DSN=writer_dsn)
     proc = subprocess.Popen([sys.executable, "-m", "audit_writer.main", "--poll-interval", "0.05"], cwd=ROOT, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -51,8 +58,7 @@ def test_the_writer_process_ingests_follows_the_file_and_stops_cleanly(audit_db,
         if proc.poll() is None:
             proc.kill()
         proc.stdout.close()
-    clean = {k: v for k, v in os.environ.items() if k != "AUDIT_WRITER_DSN"}  # a DSN in the runner's own environment would start the writer
-    out = subprocess.run([sys.executable, "-m", "audit_writer.main"], cwd=ROOT, env={**clean, "AUDIT_FAKE_FILE": path, "PYTHONPATH": str(ROOT)},
+    out = subprocess.run([sys.executable, "-m", "audit_writer.main"], cwd=ROOT, env=clean_environment(AUDIT_FAKE_FILE=path),
                          capture_output=True, text=True, timeout=30)
     assert out.returncode != 0 and "AUDIT_WRITER_DSN" in out.stderr  # no database configured: it says so and exits
 
@@ -83,7 +89,7 @@ def test_the_writer_process_exits_non_zero_when_its_source_needs_a_person(audit_
     owner, writer_dsn, _ = audit_db
     path = str(tmp_path / "audit.jsonl")
     FileAuditPublisher(path).publish(event(0))
-    env = {**os.environ, "AUDIT_FAKE_FILE": path, "AUDIT_WRITER_DSN": writer_dsn, "PYTHONPATH": str(ROOT)}
+    env = clean_environment(AUDIT_FAKE_FILE=path, AUDIT_WRITER_DSN=writer_dsn)
     proc = subprocess.Popen([sys.executable, "-m", "audit_writer.main", "--poll-interval", "0.05"], cwd=ROOT, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -108,7 +114,7 @@ def test_the_verify_command_works_for_the_least_privileged_reader_with_no_head_c
     store.close()
     run = lambda *extra, dsn=reader_dsn: subprocess.run(
         [sys.executable, "-m", "audit_writer.verify", "--tenant", "acme", *extra], cwd=ROOT, capture_output=True, text=True,
-        env={**os.environ, "AUDIT_VERIFY_DSN": dsn, "PYTHONPATH": str(ROOT)})
+        env=clean_environment(AUDIT_VERIFY_DSN=dsn))
     ok = run("--no-head-check")
     assert ok.returncode == 0 and "intact" in ok.stdout
     assert run().returncode != 0  # without the flag the reader cannot read the heads: it says so instead of claiming success
