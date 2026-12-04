@@ -315,6 +315,18 @@ Measured on this container with a local Postgres (one writer, batches of 500, 10
 8,000 before the writer learned to set aside events Postgres would refuse), still above the 5,000/s estimated for 10x; a real network and replicated database will be slower, so measure there. Not done: encrypting
 the arguments per tenant, dropping old partitions for retention, and the S3 archive consumer (AUDIT-3, AUDIT-5).
 
+PR 4 (Kafka): `KafkaAuditPublisher` (confluent-kafka) returns only when the broker has acknowledged the event (idempotent producer,
+`acks=all`, a per-message timeout), keys by `tenant/session`, and maps a failure to `AuditUnavailable` (retried, then the call is refused)
+or, for an event the broker will never take (too large), `AuditRejected` (not retried). `KafkaSource` reads every partition itself and
+seeks to the offsets the writer stored in Postgres with the events (no consumer group, so one writer); it re-seeks after a failed write,
+refuses to skip events that expired before they were stored, and reports its lag. `docker-compose.yml` has a single-node KRaft Kafka and a
+one-shot topic creator. What was verified without a broker is listed in the PR; the tests that need one are skipped unless
+`TEST_KAFKA_BOOTSTRAP` is set.
+
+Session ids are unique for the life of the system (the manager makes them, and the Temporal client now rejects a second start under an
+id that was used, even after the first session ended): the session log and the audit trail key their records by session id, and a reused id
+would meet the first session's closed records.
+
 ## 5. Encryption keys (design)
 
 MVP uses shared keys (DESIGN.pdf); the target is per-tenant keys. Build the schema for the target now so

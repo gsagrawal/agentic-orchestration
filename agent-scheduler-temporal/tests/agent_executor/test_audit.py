@@ -199,6 +199,72 @@ def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monke
         audit_from_env()
 
 
+def test_the_executor_picks_kafka_the_file_fake_or_neither_from_the_environment(monkeypatch, tmp_path):
+    from agent_executor.worker import audit_from_env
+    from audit.kafka_publisher import KafkaAuditPublisher
+
+    for name in ("AUDIT_FAKE_FILE", "AUDIT_KAFKA_BOOTSTRAP", "AUDIT_REQUIRED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AUDIT_FAKE_FILE", str(tmp_path / "a.jsonl"))
+    assert isinstance(audit_from_env(), FileAuditPublisher)
+    monkeypatch.setenv("AUDIT_KAFKA_BOOTSTRAP", "127.0.0.1:1")  # both set: refused, not guessed
+    with pytest.raises(RuntimeError, match="choose one"):
+        audit_from_env()
+    monkeypatch.delenv("AUDIT_FAKE_FILE")
+    publisher = audit_from_env()  # building the client does not need the broker to be up
+    try:
+        assert isinstance(publisher, KafkaAuditPublisher)
+    finally:
+        publisher.close()
+
+
+async def test_an_event_the_stream_will_never_take_is_not_reported_as_an_outage(tmp_path):
+    from audit.publisher import AuditRejected
+
+    class TooBig:
+        def publish(self, event):
+            raise AuditRejected("message too large")
+
+        def close(self):
+            pass
+
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=TooBig())
+    with pytest.raises(ApplicationError) as e:
+        await ActivityEnvironment().run(acts.audit_tool_call, call())
+    assert e.value.type == "BadAuditEvent" and e.value.non_retryable  # the workflow tells the model "invalid entry", not "audit unavailable"
+
+
+async def test_a_failure_setting_up_the_session_log_does_not_leave_the_audit_publisher_open(monkeypatch, tmp_path):
+    import agent_executor.worker as worker
+
+    closed = []
+
+    class Pub:
+        def close(self):
+            closed.append("audit")
+
+    async def broken(settings):
+        raise RuntimeError("SESSION_LOG_KEY is not set")
+
+    monkeypatch.setattr(worker, "audit_from_env", lambda settings=None: Pub())
+    monkeypatch.setattr(worker, "open_session_log", broken)
+    with pytest.raises(RuntimeError, match="SESSION_LOG_KEY"):
+        await worker.build_activities(str(tmp_path))
+    assert closed == ["audit"]
+
+
+async def test_arguments_that_cannot_be_made_into_json_fail_for_good_not_as_an_outage(tmp_path, sink):
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=sink)
+    deep = current = []
+    for _ in range(5000):
+        current.append([])
+        current = current[0]
+    for args in ({"a": 1, 2: "x"}, {"deep": deep}):  # mixed key types; absurd nesting
+        with pytest.raises(ApplicationError) as e:
+            await ActivityEnvironment().run(acts.audit_tool_call, call(args=args))
+        assert e.value.type == "BadAuditEvent" and e.value.non_retryable
+
+
 async def test_the_audit_activity_is_bounded_in_how_long_it_may_wait_for_a_worker(env, tool_service, tmp_path, sink):
     from datetime import timedelta
 

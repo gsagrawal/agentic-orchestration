@@ -1,7 +1,8 @@
 """Run the audit writer:  python -m audit_writer.main
 
-    AUDIT_WRITER_DSN   Postgres connection string of the writer role (required)
-    AUDIT_FAKE_FILE    the JSON-lines file the executor's file fake publishes to (the only source so far)
+    AUDIT_WRITER_DSN        Postgres connection string of the writer role (required)
+    AUDIT_KAFKA_BOOTSTRAP   read from this Kafka (with AUDIT_KAFKA_TOPIC, AUDIT_KAFKA_PROPS: see audit/kafka_config.py), or
+    AUDIT_FAKE_FILE         read the JSON-lines file the executor's file fake publishes to
 """
 import argparse
 import logging
@@ -9,16 +10,26 @@ import os
 import signal
 import threading
 
+from audit.kafka_config import KafkaSettings
 from audit_writer.sources import FileSource, SourceFatal
 from audit_writer.store import PositionConflict, PostgresAuditStore
 from audit_writer.writer import AuditWriter
 
 
 def build_source():
-    path = os.environ.get("AUDIT_FAKE_FILE")
+    path, kafka = os.environ.get("AUDIT_FAKE_FILE"), KafkaSettings.from_env()
+    if path and kafka:
+        raise RuntimeError("both AUDIT_FAKE_FILE and AUDIT_KAFKA_BOOTSTRAP are set: choose one source")
+    if kafka:
+        from audit_writer.kafka_source import KafkaSource  # imported here so the file source needs no Kafka client
+
+        from audit.kafka_setup import verify_topic_for_audit
+
+        verify_topic_for_audit(kafka)  # the same check the executor makes, for the reading side
+        return KafkaSource(kafka)
     if path:
         return FileSource(path)
-    raise RuntimeError("no audit source: set AUDIT_FAKE_FILE")
+    raise RuntimeError("no audit source: set AUDIT_KAFKA_BOOTSTRAP or AUDIT_FAKE_FILE")
 
 
 if __name__ == "__main__":

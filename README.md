@@ -86,7 +86,25 @@ make executor-stop; AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start   # sto
 make audit-writer-start                    # reads the same file; stop with make audit-writer-stop
 ```
 
-A Kafka publisher and reader come next ([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
+#### Kafka
+
+The stream can be Kafka instead of the file. The executor's publisher waits for the **broker's acknowledgement** (an idempotent
+producer with `acks=all`; `publish` fails after `AUDIT_KAFKA_TIMEOUT_S`, default 10 s, and the call is then refused) and keys events by
+tenant and session so one session stays in order. The writer reads the topic and keeps its offsets in Postgres with the events.
+
+```
+make kafka-start                           # Kafka (KRaft) in Docker on :9094, and the audit-events topic
+export AUDIT_KAFKA_BOOTSTRAP=localhost:9094   # and do NOT set AUDIT_FAKE_FILE: setting both is refused
+make executor-stop audit-writer-stop       # a running executor or writer keeps the settings it started with (and stays on the file or unaudited)
+make executor-start && make audit-writer-start
+TEST_KAFKA_BOOTSTRAP=localhost:9094 make test-kafka    # the tests that need a real broker
+```
+
+Settings for a real cluster (TLS, SASL, topic name) are `AUDIT_KAFKA_TOPIC` and `AUDIT_KAFKA_PROPS` (`key=value;key=value`, see
+`audit/kafka_config.py`); `python -m audit.kafka_setup --replication 3 --min-insync-replicas 2` makes the topic, since the brokers do
+not auto-create it. The writer logs how far behind the stream it is, also while its batches are failing. Alert on that lag, on its error logs, and on the process
+exiting (it exits non-zero when events expired before they were stored): the lag figure alone can miss a stalled writer. See
+[docs/database-design.md](docs/database-design.md), DB-1 and DB-2.
 
 ## What is real and what is faked
 
