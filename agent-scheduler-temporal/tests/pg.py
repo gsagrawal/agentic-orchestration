@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -99,10 +99,11 @@ def with_user(dsn: str, user: str, dbname: str) -> str:
     host_port = parts.netloc.rsplit("@", 1)[-1]
     # Connection options stay (port=, sslmode=, connect_timeout=...) so the role reaches the same server; anything that is the administrator's
     # own credential or login does not.
-    keep = [(k, v) for k, v in parse_qsl(parts.query) if k not in ADMIN_ONLY_OPTIONS]
+    # The segments stay exactly as they were written: decoding and re-encoding would turn a space into "+" (which libpq does not decode) or a "+" into a space.
+    keep = [seg for seg in parts.query.split("&") if seg and unquote(seg.partition("=")[0]) not in ADMIN_ONLY_OPTIONS]
     password = os.environ.get(f"TEST_PG_PASSWORD_{user.upper()}")
     login = f"{user}:{quote(password, safe='')}" if password else user
-    return urlunsplit(("postgresql", f"{login}@{host_port}", f"/{dbname}", urlencode(keep), ""))
+    return urlunsplit(("postgresql", f"{login}@{host_port}", f"/{dbname}", "&".join(keep), ""))
 
 
 @contextmanager
