@@ -33,16 +33,18 @@ def settings(kafka_bootstrap):
 
 
 def read_all(settings, expected, timeout=30.0):
-    src, events, position = KafkaSource(settings), [], None
+    """(events, final position, dead letters) read from the beginning until `expected` events have come."""
+    src, events, dead, position = KafkaSource(settings), [], [], None
     try:
         deadline = time.time() + timeout
         while len(events) < expected and time.time() < deadline:
             batch = src.read(position, 100)
             events += batch.events
+            dead += batch.dead_letters
             position = batch.next_position or position
     finally:
         src.close()
-    return events, position
+    return events, position, dead
 
 
 def test_published_events_are_read_back_in_order_per_session(settings):
@@ -53,7 +55,7 @@ def test_published_events_are_read_back_in_order_per_session(settings):
             pub.publish(event(n, session="b"))
     finally:
         pub.close()
-    events, position = read_all(settings, 20)
+    events, position, _ = read_all(settings, 20)
     assert len(events) == 20
     for session in ("a", "b"):  # one session lives in one partition, so its order is kept
         assert [e.step for e in events if e.session_id == session] == list(range(10))
@@ -108,7 +110,7 @@ def test_the_source_resumes_from_a_stored_position_and_keeps_unreadable_messages
     raw = Producer({"bootstrap.servers": settings.bootstrap})
     raw.produce(settings.topic, value=b"garbage", key=b"acme/s1")
     raw.flush(10)
-    events, position = read_all(settings, 4)
+    events, position, first_dead = read_all(settings, 4)
     assert [e.step for e in events] == [0, 1, 2, 3]
     pub = KafkaAuditPublisher(settings)
     pub.publish(event(4))
@@ -122,7 +124,8 @@ def test_the_source_resumes_from_a_stored_position_and_keeps_unreadable_messages
             position = batch.next_position or position
     finally:
         src.close()
-    assert [e.step for e in got] == [4] and len(dead) <= 1  # the new event; the garbage was passed over (once)
+    assert [e.step for e in got] == [4]  # the new event
+    assert len(first_dead) + len(dead) == 1  # and the garbage record was set aside exactly once, across both reads, not dropped
 
 
 def test_through_the_writer_into_postgres_with_a_duplicate_and_a_restart(settings, audit_db):

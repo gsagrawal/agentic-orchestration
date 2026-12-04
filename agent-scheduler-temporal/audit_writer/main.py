@@ -12,7 +12,7 @@ import threading
 
 from audit.kafka_config import KafkaSettings
 from audit_writer.sources import FileSource, SourceFatal
-from audit_writer.store import PostgresAuditStore
+from audit_writer.store import PositionConflict, PostgresAuditStore
 from audit_writer.writer import AuditWriter
 
 
@@ -23,6 +23,9 @@ def build_source():
     if kafka:
         from audit_writer.kafka_source import KafkaSource  # imported here so the file source needs no Kafka client
 
+        from audit.kafka_setup import verify_topic_for_audit
+
+        verify_topic_for_audit(kafka)  # the same check the executor makes, for the reading side
         return KafkaSource(kafka)
     if path:
         return FileSource(path)
@@ -45,7 +48,7 @@ if __name__ == "__main__":
     print(f"audit writer: source={source.source_id}", flush=True)
     try:
         writer.run_forever(stop)
-    except SourceFatal as e:
+    except (SourceFatal, PositionConflict) as e:
         raise SystemExit(f"audit writer stopped: {e}")  # a non-zero exit, so a supervisor notices
     finally:
         source.close()

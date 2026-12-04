@@ -69,9 +69,11 @@ down for five tries the call is **not** made and the model is told "audit unavai
 recorded too.
 
 The stream is behind the `AuditPublisher` interface (`audit/publisher.py`). The only implementation so far is a fake that
-appends one JSON line per event to a file; turn it on with `AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start`.
+appends one JSON line per event to a file; turn it on with `make executor-stop; AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start` (stop an
+executor that `make servers-start` already started first: `executor-start` leaves a running one alone, and it would keep running unaudited).
 Without it the executor runs unaudited and says so in its log; with `AUDIT_REQUIRED=1` (the setting for a real deployment) a worker
-without a publisher refuses to start.
+without a publisher refuses to start. That check only says a publisher is configured: the file fake is a stand-in, not the replicated
+broker the design calls for (DB-1), so a worker using it is not audit-enforcing in the sense the design means. Only a durable broker is.
 
 The **audit writer** (`audit_writer/`) is a separate service: it reads the stream and stores the events in a Postgres audit
 database, append-only for its role, each tenant's events hash-chained so a changed or removed row is detectable
@@ -82,7 +84,7 @@ as a dead letter instead of blocking the rest. If it is down, events wait in the
 ```
 make db-start && make audit-db-migrate     # Postgres on :5434 (Docker), then the Alembic migrations
 make audit-partitions                      # the next 14 days' partitions (run daily); a day with none still works
-AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start
+make executor-stop; AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start   # stop a running executor first, or it stays unaudited
 make audit-writer-start                    # reads the same file; stop with make audit-writer-stop
 ```
 
@@ -95,13 +97,15 @@ tenant and session so one session stays in order. The writer reads the topic and
 ```
 make kafka-start                           # Kafka (KRaft) in Docker on :9094, and the audit-events topic
 export AUDIT_KAFKA_BOOTSTRAP=localhost:9094   # and do NOT set AUDIT_FAKE_FILE: setting both is refused
+make executor-stop audit-writer-stop       # a running executor or writer keeps the settings it started with (and stays on the file or unaudited)
 make executor-start && make audit-writer-start
 TEST_KAFKA_BOOTSTRAP=localhost:9094 make test-kafka    # the tests that need a real broker
 ```
 
 Settings for a real cluster (TLS, SASL, topic name) are `AUDIT_KAFKA_TOPIC` and `AUDIT_KAFKA_PROPS` (`key=value;key=value`, see
 `audit/kafka_config.py`); `python -m audit.kafka_setup --replication 3 --min-insync-replicas 2` makes the topic, since the brokers do
-not auto-create it. The writer logs how far behind the stream it is; that number is the one to alert on. See
+not auto-create it. The writer logs how far behind the stream it is, also while its batches are failing. Alert on that lag, on its error logs, and on the process
+exiting (it exits non-zero when events expired before they were stored): the lag figure alone can miss a stalled writer. See
 [docs/database-design.md](docs/database-design.md), DB-1 and DB-2.
 
 ## What is real and what is faked

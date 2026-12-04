@@ -59,7 +59,7 @@ Most of the size is usually tool output (file contents, command output), not the
 
 ### Phase 3: summaries
 
-- A summary is a log entry of its own (kind `summary`, migration 0003), written once and used from then on.
+- A summary is a log entry of its own (kind `summary`, migration 0004), written once and used from then on.
 - When what the model would be shown reaches `trigger_fraction` (80%) of the budget, every step older than the newest `keep_recent_fraction` (40%) is summarised in one go, so the next summary is many steps away. A summary stands in for all the steps up to its own (it is made from the previous summary plus the steps since), so the context holds at most one. The task and the newest finished step are never summarised.
 - **Retry-safe.** The last step a summary covers is worked out from the log alone, and the summary is stored under a position derived from it (`-(step+1)`), so a retried step finds it and does not pay for a second summary. If the summarising model fails, nothing is stored and the step is retried like any failed model call.
 - **Which model writes it** is a setting (`[summaries] model`; empty means the agent's own). The summariser's own input is fitted to that model's window.

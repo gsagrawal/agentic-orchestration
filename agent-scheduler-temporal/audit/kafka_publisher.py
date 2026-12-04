@@ -22,6 +22,11 @@ PERMANENT = {KafkaError.MSG_SIZE_TOO_LARGE, KafkaError.INVALID_MSG_SIZE}
 
 
 def producer_config(settings: KafkaSettings) -> dict:
+    only_errors = str(settings.extra.get("delivery.report.only.error", "false")).strip().lower()
+    if only_errors in ("true", "1", "yes"):
+        # With it, successful deliveries are never reported, so publish() would wait for an acknowledgement that is never announced and fail
+        # every event although Kafka took it.
+        raise ValueError("delivery.report.only.error must not be true: the publisher needs the delivery report of every event")
     return {
         "bootstrap.servers": settings.bootstrap,
         "client.id": "agent-executor-audit",
@@ -31,6 +36,7 @@ def producer_config(settings: KafkaSettings) -> dict:
         "linger.ms": 5,  # a few ms of batching; each publish still waits for its own acknowledgement
         "compression.type": "lz4",
         **settings.extra,
+        "delivery.report.only.error": False,  # always: see above
     }
 
 
@@ -61,6 +67,9 @@ class KafkaAuditPublisher:
         except BufferError as e:  # the client's local queue is full: the broker is not keeping up
             raise AuditUnavailable("the Kafka producer's queue is full") from e
         except KafkaException as e:
+            err = e.args[0] if e.args else None
+            if err is not None and err.code() in PERMANENT:  # the client refused it up front (bigger than message.max.bytes): a retry cannot help
+                raise AuditRejected(f"the Kafka client refused the event: {err}") from e
             raise AuditUnavailable(f"could not queue the event: {e}") from e
         if not done.wait(self._wait_s):
             raise AuditUnavailable(f"no acknowledgement from Kafka within {self._wait_s:.0f}s")

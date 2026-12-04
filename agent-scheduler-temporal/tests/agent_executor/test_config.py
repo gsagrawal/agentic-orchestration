@@ -53,3 +53,13 @@ def test_the_audit_settings_are_the_executors_own(monkeypatch):
     monkeypatch.setenv("AUDIT_KAFKA_TIMEOUT_S", "0")
     with pytest.raises(ValueError):
         ExecutorSettings()
+
+
+def test_the_kafka_timeout_cannot_exceed_what_the_audit_activity_waits_for(monkeypatch):
+    for name in ("AUDIT_KAFKA_BOOTSTRAP", "AUDIT_KAFKA_TIMEOUT_S"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AUDIT_KAFKA_TIMEOUT_S", "15")
+    assert ExecutorSettings().audit_kafka_timeout_s == 15
+    monkeypatch.setenv("AUDIT_KAFKA_TIMEOUT_S", "16")
+    with pytest.raises(ValueError):
+        ExecutorSettings()

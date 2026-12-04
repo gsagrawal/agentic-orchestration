@@ -1,4 +1,4 @@
-"""a summary of the early conversation is stored in the log when the context outgrows its budget
+"""the context is read back from the log, so the log also holds the user's messages and a human's answers
 
 Revision ID: 0003
 Revises: 0002
@@ -10,8 +10,8 @@ down_revision = "0002"
 branch_labels = None
 depends_on = None
 
-KINDS = "'model_reply', 'tool_request', 'tool_result', 'human_reply', 'input'"
-NEW_KINDS = KINDS + ", 'summary'"
+KINDS = "'model_reply', 'tool_request', 'tool_result'"
+NEW_KINDS = KINDS + ", 'human_reply', 'input'"
 
 
 def upgrade() -> None:
@@ -20,7 +20,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # A summary row would break the old constraint and cannot become an old kind: refuse to lose it quietly.
+    # Rows of the new kinds would break the old constraint, and they cannot be turned into old ones: refuse to lose them quietly.
     op.execute(f"ALTER TABLE session_log_entries ADD CONSTRAINT session_log_entries_kind_check_old CHECK (kind IN ({KINDS})) NOT VALID")
     op.execute("ALTER TABLE session_log_entries VALIDATE CONSTRAINT session_log_entries_kind_check_old")
     op.execute("ALTER TABLE session_log_entries DROP CONSTRAINT session_log_entries_kind_check")
