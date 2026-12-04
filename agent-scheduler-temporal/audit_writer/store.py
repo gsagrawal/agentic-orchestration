@@ -98,6 +98,14 @@ def parse_ts(ts: str) -> datetime:
         raise ValueError(f"time {ts!r} is outside the range that can be stored") from None
 
 
+class PositionConflict(Exception):
+    """The stored source position is not the one this writer started from: another writer has moved it. Two writers on one source would store
+    each other's events twice and overwrite each other's checkpoints, so this writer must stop."""
+
+
+UNCHECKED = object()  # write_batch's default: do not compare the stored position (for callers that have only one writer by construction)
+
+
 class PostgresAuditStore:
     def __init__(self, dsn: str, max_connections: int = 4):
         self._pool = ConnectionPool(dsn, min_size=1, max_size=max_connections, open=True)
@@ -112,12 +120,14 @@ class PostgresAuditStore:
         return row[0] if row else None
 
     def write_batch(self, source_id: str, events: list[AuditEvent], next_position: str | None,
-                    dead_letters: list[DeadLetter], positions: list[str] | None = None) -> int:
+                    dead_letters: list[DeadLetter], positions: list[str] | None = None, expected_position=UNCHECKED) -> int:
         """Stores a batch and moves the source position, atomically. Returns how many events were new. `positions` says where each
         event was read from. An event the database cannot take is kept as a dead letter at that place instead of failing the batch for
         ever: the ones that can be recognised beforehand (see unstorable) are set aside first, and if Postgres still refuses something
         (a data error or a constraint) the batch is redone one event at a time under savepoints so only the offender is set aside. A
-        failure that is the database's own (it is down, a timeout) is raised, and the whole batch is retried by the caller."""
+        failure that is the database's own (it is down, a timeout) is raised, and the whole batch is retried by the caller. With
+        `expected_position` (the position the batch was read from, None for none yet) the new position is only stored if the stored one is still
+        exactly that; otherwise PositionConflict is raised and the whole batch, events included, is rolled back."""
         good: list[tuple[AuditEvent, datetime, str, str]] = []
         set_aside: list[DeadLetter] = []
         for i, event in enumerate(events):
@@ -136,13 +146,13 @@ class PostgresAuditStore:
                     problem = f"ValueError: {e}"
             set_aside.append(DeadLetter(where, body[:10_000], problem))
         try:
-            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=False)
+            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=False, expected=expected_position)
         except REFUSED_BY_THE_DATA:
-            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=True)
+            new, rejected = self._write(source_id, good, next_position, dead_letters + set_aside, careful=True, expected=expected_position)
         self.dead_lettered += len(set_aside) + rejected  # counted once the batch has committed, not on every retry
         return new
 
-    def _write(self, source_id, good, next_position, dead_letters, careful: bool) -> tuple[int, int]:
+    def _write(self, source_id, good, next_position, dead_letters, careful: bool, expected=UNCHECKED) -> tuple[int, int]:
         """One transaction. Returns (new events, events set aside by the savepoints in careful mode)."""
         new, rejected = 0, []
         with self._pool.connection() as conn, conn.transaction():
@@ -152,11 +162,24 @@ class PostgresAuditStore:
                 conn.execute("INSERT INTO audit_dead_letters (source_id, position, raw, error) VALUES (%s, %s, %s, %s)",
                              (source_id, pg_text(dl.position), pg_text(dl.raw), pg_text(dl.error)))
             if next_position is not None:
-                conn.execute(
-                    "INSERT INTO audit_offsets (source_id, position) VALUES (%s, %s)"
-                    " ON CONFLICT (source_id) DO UPDATE SET position = EXCLUDED.position, updated_at = now()",
-                    (source_id, next_position))
+                self._store_position(conn, source_id, next_position, expected)
         return new, len(rejected)
+
+    @staticmethod
+    def _store_position(conn, source_id: str, position: str, expected) -> None:
+        if expected is UNCHECKED:
+            conn.execute(
+                "INSERT INTO audit_offsets (source_id, position) VALUES (%s, %s)"
+                " ON CONFLICT (source_id) DO UPDATE SET position = EXCLUDED.position, updated_at = now()", (source_id, position))
+            return
+        if expected is None:  # nothing was stored when this batch was read: the row must still not exist
+            moved = conn.execute("INSERT INTO audit_offsets (source_id, position) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                                 (source_id, position)).rowcount == 0
+        else:  # compare and set, in one statement: it only takes effect if the stored position is still the one the batch was read from
+            moved = conn.execute("UPDATE audit_offsets SET position = %s, updated_at = now() WHERE source_id = %s AND position = %s",
+                                 (position, source_id, expected)).rowcount == 0
+        if moved:
+            raise PositionConflict(f"the stored position of {source_id} is no longer {expected!r}: another writer is storing events from it")
 
     def _store_events(self, conn, good, careful: bool) -> tuple[int, list[DeadLetter]]:
         tenants = sorted({e.tenant for e, _, _, _ in good})
