@@ -310,9 +310,9 @@ def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them
             conn.execute("INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, payload_size)"
                          " VALUES ('acme', 's1', 3, 0, 'input', 1, 'k', '\\x00', 1)")
             with pytest.raises(Exception):
-                command.downgrade(cfg, "0001")  # an input row cannot be turned into an old kind: refused, not quietly lost
+                command.downgrade(cfg, "0002")  # an input row cannot be turned into an old kind: refused, not quietly lost
             conn.execute("DELETE FROM session_log_entries")
-        command.downgrade(cfg, "0001")
+        command.downgrade(cfg, "0002")
         command.upgrade(cfg, "head")
 
 
