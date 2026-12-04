@@ -110,8 +110,9 @@ class TemporalClient:
                 WORKFLOW_NAME,
                 SessionInput(session_id, tenant, agent, message, continue_after_steps=self._continue_after_steps, user=user),
                 id=session_id,
-                # A session id is never used twice, even after the first session ended: the session log and the audit trail key
-                # their records by it, and a second session under the same id would clash with the first one's (closed) records.
+                # A second start under an id still in Temporal's history is refused, even after the first session ended: the session log and the
+                # audit trail key their records by it. This is a guard, not the guarantee. Temporal forgets a closed workflow after its retention,
+                # and then it cannot see the old id; what keeps ids apart for good is that the manager makes each one from a full random uuid.
                 id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
                 task_queue=self._task_queue,
                 search_attributes=TypedSearchAttributes([

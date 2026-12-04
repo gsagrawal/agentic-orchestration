@@ -71,5 +71,7 @@ def kafka_bootstrap():
 
     bootstrap = os.environ.get("TEST_KAFKA_BOOTSTRAP")
     if not bootstrap:
-        pytest.skip("no Kafka: set TEST_KAFKA_BOOTSTRAP (for example localhost:9094 after `make kafka-start`)")
+        from tests.pg import skip_or_fail
+
+        skip_or_fail("no Kafka: set TEST_KAFKA_BOOTSTRAP (for example localhost:9094 after `make kafka-start`)")
     return bootstrap

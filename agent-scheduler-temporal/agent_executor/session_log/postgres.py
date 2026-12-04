@@ -188,6 +188,7 @@ class SessionLogPurger:
         ended_before = now - retention
         started_before = now - retention - timedelta(days=self._config.unclosed_grace_days)
         quiet_since = now - timedelta(days=self._config.unclosed_grace_days)  # silent this long: not running any more
+        await self._finish_pending_cleanups(tenant)  # blobs a failed earlier run left behind, retried first
         purged = 0
         while True:  # sessions that ended: delete everything, the session row too
             sessions = await self._candidates(
@@ -195,19 +196,22 @@ class SessionLogPurger:
                 (tenant, ended_before, self._batch))
             if not sessions:
                 break
-            await self._delete(tenant, sessions, now, keep_session_row=False)
+            await self._delete_ended(tenant, sessions)
             purged += len(sessions)
-        while True:  # sessions that never ended: delete the data but keep the row, marked ended (see _delete)
+        skipped: list[str] = []  # selected as quiet but written to since: left alone, and not selected again in this run
+        while True:  # sessions that never ended: delete the data but keep the row, marked ended (see _delete_quiet)
             sessions = await self._candidates(
                 "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND s.ended_at IS NULL AND s.started_at < %s"
+                " AND s.session_id <> ALL(%s::text[])"
                 # a session that never closed but is still writing is alive, however old it is
                 " AND NOT EXISTS (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id"
                 "  AND e.session_id = s.session_id AND e.created_at >= %s) LIMIT %s",
-                (tenant, started_before, quiet_since, self._batch))
+                (tenant, started_before, skipped, quiet_since, self._batch))
             if not sessions:
                 break
-            await self._delete(tenant, sessions, now, keep_session_row=True)
-            purged += len(sessions)
+            done = await self._delete_quiet(tenant, sessions, now, quiet_since)
+            skipped += [sid for sid in sessions if sid not in done]
+            purged += len(done)
         return purged
 
     async def _candidates(self, sql: str, params: tuple) -> list[str]:
@@ -215,20 +219,56 @@ class SessionLogPurger:
             cur = await conn.execute(sql, params)
             return [r[0] for r in await cur.fetchall()]
 
-    async def _delete(self, tenant: str, sessions: list[str], now: datetime, keep_session_row: bool) -> None:
-        # The sessions are marked ended and their entries deleted in one transaction, so a writer that was still going
-        # (it checks the session row under a lock) is refused from then on. Then the blobs, then the session rows. The
-        # session row is what the purge looks for, so if a step fails the next run finds the session again and finishes:
-        # nothing is orphaned, and no entry is left pointing at a deleted blob. A session that never ended keeps its row
-        # (now marked ended) and is removed by the normal rule one retention period later: until then a straggler
-        # cannot bring it back to life. (After the row is gone a write from a worker that was away for longer than
-        # the whole retention period would register the session afresh; the active limit makes that implausible.)
+    async def _delete_ended(self, tenant: str, sessions: list[str]) -> None:
+        """Sessions that ended refuse new writes already. Entries, then blobs, then the session rows: the session row is what the purge
+        looks for, so if a step fails the next run finds the session again and finishes. Nothing is orphaned, and no entry is left
+        pointing at a deleted blob."""
         async with self._pool.connection() as conn, conn.transaction():
-            await conn.execute("UPDATE session_log_sessions SET ended_at = %s WHERE tenant_id = %s AND session_id = ANY(%s) AND ended_at IS NULL",
-                               (now, tenant, sessions))
             await conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
         for session_id in sessions:
             await self._blobs.delete_prefix(blob_prefix(tenant, session_id))
-        if not keep_session_row:
-            async with self._pool.connection() as conn, conn.transaction():
-                await conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, sessions))
+
+    async def _delete_quiet(self, tenant: str, sessions: list[str], now: datetime, quiet_since: datetime) -> list[str]:
+        """Purges sessions that never ended and went quiet; returns the ones it purged.
+
+        The sessions were picked a moment ago, and a late write may have arrived since. So: lock the session rows (a writer takes a
+        shared lock on its row, so this waits for one that is mid-write and keeps out new ones), THEN look again, in a fresh statement, for
+        an entry newer than `quiet_since`; a session with one is alive and is left alone. The rest are marked ended (so a straggler is
+        refused from now on), flagged "cleanup pending", and their entries deleted, in the one transaction. Then the blobs; only when they
+        are gone is the flag cleared, so a failed cleanup is picked up again by the next run. The session row stays (marked ended) and is
+        removed by the normal rule one retention period later, so a straggler cannot bring the session back to life in the meantime."""
+        async with self._pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND session_id = ANY(%s::text[]) AND ended_at IS NULL FOR UPDATE",
+                (tenant, sessions))
+            locked = [r[0] for r in await cur.fetchall()]
+            cur = await conn.execute(  # a new statement, so it sees what a writer that just committed wrote
+                "SELECT s.session_id FROM session_log_sessions s WHERE s.tenant_id = %s AND s.session_id = ANY(%s::text[]) AND NOT EXISTS"
+                " (SELECT 1 FROM session_log_entries e WHERE e.tenant_id = s.tenant_id AND e.session_id = s.session_id AND e.created_at >= %s)",
+                (tenant, locked, quiet_since))
+            eligible = [r[0] for r in await cur.fetchall()]
+            if eligible:
+                await conn.execute(
+                    "UPDATE session_log_sessions SET ended_at = %s, blob_cleanup_pending = true WHERE tenant_id = %s AND session_id = ANY(%s)",
+                    (now, tenant, eligible))
+                await conn.execute("DELETE FROM session_log_entries WHERE tenant_id = %s AND session_id = ANY(%s)", (tenant, eligible))
+        if eligible:
+            await self._delete_blobs_and_clear(tenant, eligible)
+        return eligible
+
+    async def _finish_pending_cleanups(self, tenant: str) -> None:
+        while True:
+            sessions = await self._candidates(
+                "SELECT session_id FROM session_log_sessions WHERE tenant_id = %s AND blob_cleanup_pending LIMIT %s", (tenant, self._batch))
+            if not sessions:
+                return
+            await self._delete_blobs_and_clear(tenant, sessions)
+
+    async def _delete_blobs_and_clear(self, tenant: str, sessions: list[str]) -> None:
+        for session_id in sessions:
+            await self._blobs.delete_prefix(blob_prefix(tenant, session_id))
+        async with self._pool.connection() as conn, conn.transaction():
+            await conn.execute("UPDATE session_log_sessions SET blob_cleanup_pending = false WHERE tenant_id = %s AND session_id = ANY(%s)",
+                               (tenant, sessions))
