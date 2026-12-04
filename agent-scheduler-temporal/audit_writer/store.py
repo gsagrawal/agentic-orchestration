@@ -218,7 +218,7 @@ class PostgresAuditStore:
             try:
                 event = AuditEvent.from_json(body)
                 body_ts = parse_ts(event.ts)  # inside the handler: a body whose time is not a time is damaged too, and must not abort the check
-            except (ValueError, TypeError, KeyError) as e:  # a damaged body is a finding, not a crash
+            except (ValueError, TypeError, KeyError, RecursionError) as e:  # a damaged body is a finding, not a crash
                 problems.append(f"event {event_id}: its body is not a valid event ({type(e).__name__})")
                 prev, expected_seq = bytes(digest), seq + 1
                 continue

@@ -379,3 +379,11 @@ def test_a_body_whose_time_is_not_a_time_is_reported_not_a_crash(audit_db, store
         conn.execute("UPDATE audit_events SET body = replace(body, '2026-01-01T10:00:01+00:00', 'invalid') WHERE event_id = 'acme-s:1:executor.authorize'")
     problems = store.verify_chain("acme")  # returns its findings instead of raising
     assert any("not a valid event" in p for p in problems) and any("hash does not match" in p for p in problems)
+
+
+def test_a_body_nested_beyond_the_recursion_limit_is_reported_not_a_crash(audit_db, store):
+    store.write_batch(SRC, [event(n) for n in range(3)], "9", [])
+    with psycopg.connect(audit_db[0]) as conn:
+        conn.execute("UPDATE audit_events SET body = repeat('[', 100000) WHERE event_id = 'acme-s:1:executor.authorize'")
+    problems = store.verify_chain("acme")  # the findings come back, including the hash mismatch
+    assert any("not a valid event" in p for p in problems) and any("hash does not match" in p for p in problems)

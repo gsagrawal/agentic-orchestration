@@ -4,6 +4,7 @@ the events, so a crash can never lose or double-count a batch.
 
 Events it cannot parse are returned as dead letters (kept, with the error), never as a reason to stop."""
 import os
+import zlib
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -45,17 +46,25 @@ class EventSource(Protocol):
     def close(self) -> None: ...
 
 
+# A record (one line) larger than this is not an event we produce (the arguments are cut far below it): it is set aside as a dead letter, and it is
+# read in bounded pieces, never loaded whole, so a runaway line cannot exhaust the writer's memory.
+MAX_RECORD_BYTES = 256 * 1024
+TAIL_BYTES = 64  # how much of the consumed file, ending at the stored offset, the position remembers a checksum of
+DEAD_LETTER_TEXT = 10_000  # the most of a bad record (or of an error message) that is kept
+
+
 class FileSource:
-    """Reads the JSON-lines file that fakes.audit_publisher.FileAuditPublisher writes. The position is a byte offset. A
-    last line without its newline is a write in progress and is left for the next read."""
+    """Reads the JSON-lines file that fakes.audit_publisher.FileAuditPublisher writes. The position is `inode:offset:checksum`: where the
+    consumed part of the file ends, and a checksum of the last bytes before that point, so a file that was truncated in place and has grown
+    back past the offset (a newline at the old boundary would satisfy a bare offset check) is noticed. A last line without its newline is a
+    write in progress and is left for the next read."""
 
     def __init__(self, path: str):
         self.path = os.path.abspath(path)
         self.source_id = f"file:{self.path}"
 
     def read(self, position: str | None, max_events: int) -> Batch:
-        stored_inode, _, stored_offset = (position or "").rpartition(":")
-        start = int(stored_offset or 0)
+        stored_inode, start, stored_crc = self._parse(position)
         try:
             f = open(self.path, "rb")
         except FileNotFoundError:
@@ -64,18 +73,28 @@ class FileSource:
             return Batch()  # the publisher has not written anything yet
         with f:
             stat = os.fstat(f.fileno())  # the file we actually have open: a path that is replaced meanwhile cannot mix two files into one batch
-            if stored_inode and int(stored_inode) != stat.st_ino:
+            if stored_inode is not None and stored_inode != stat.st_ino:
                 raise SourceFatal(f"{self.path} is a different file from the one the stored position belongs to (rotated or replaced)")
             if stat.st_size < start:
                 raise SourceFatal(f"{self.path} is smaller ({stat.st_size}) than the stored position ({start}): it was truncated")
             batch, offset = Batch(), start
             if start:
-                f.seek(start - 1)
-                if f.read(1) != b"\n":  # a position is always just after a newline
+                tail = self._tail(f, start)
+                if not tail.endswith(b"\n"):  # a position is always just after a newline
                     raise SourceFatal(f"{self.path}: the stored position {start} is not at the start of a line")
+                if stored_crc is not None and zlib.crc32(tail) != stored_crc:
+                    raise SourceFatal(f"{self.path}: the bytes before the stored position {start} are not the ones that were read (the file was truncated and rewritten?)")
             f.seek(start)
             while len(batch) < max_events:
-                line = f.readline()
+                line = f.readline(MAX_RECORD_BYTES + 1)
+                if len(line) > MAX_RECORD_BYTES and not line.endswith(b"\n"):
+                    size = self._skip_rest_of_line(f, len(line))
+                    if size is None:  # the end of the file came first: a huge record still being written; leave it for later
+                        break
+                    batch.dead_letters.append(DeadLetter(str(offset), line[:DEAD_LETTER_TEXT].decode("utf-8", errors="replace"),
+                                                         f"record larger than {MAX_RECORD_BYTES} bytes ({size} bytes)"))
+                    offset += size
+                    continue
                 if not line.endswith(b"\n"):  # end of file, or a line still being written
                     break
                 here = str(offset)
@@ -89,11 +108,43 @@ class FileSource:
                     batch.events.append(AuditEvent.from_json(text))
                     batch.positions.append(here)
                 except UnicodeDecodeError as e:
-                    batch.dead_letters.append(DeadLetter(here, line.decode("utf-8", errors="replace").strip()[:10_000], f"UnicodeDecodeError: {e}"))
+                    batch.dead_letters.append(DeadLetter(here, line.decode("utf-8", errors="replace").strip()[:DEAD_LETTER_TEXT],
+                                                         f"UnicodeDecodeError: {e}"[:DEAD_LETTER_TEXT]))
                 except (ValueError, TypeError, KeyError, RecursionError) as e:  # bad JSON, a missing field, an invalid value, absurd nesting
-                    batch.dead_letters.append(DeadLetter(here, text[:10_000], f"{type(e).__name__}: {e}"))
-            batch.next_position = f"{stat.st_ino}:{offset}" if offset != start else None
+                    batch.dead_letters.append(DeadLetter(here, text[:DEAD_LETTER_TEXT], f"{type(e).__name__}: {e}"[:DEAD_LETTER_TEXT]))
+            if offset != start:
+                batch.next_position = f"{stat.st_ino}:{offset}:{zlib.crc32(self._tail(f, offset))}"
             return batch
+
+    @staticmethod
+    def _parse(position: str | None) -> tuple[int | None, int, int | None]:
+        """(inode, offset, checksum) of a stored position. An older position without a checksum is still understood."""
+        if not position:
+            return None, 0, None
+        parts = position.split(":")
+        if len(parts) == 2:
+            return int(parts[0]), int(parts[1]), None
+        return int(parts[0]), int(parts[1]), int(parts[2])
+
+    @staticmethod
+    def _tail(f, end: int) -> bytes:
+        """The last TAIL_BYTES (or fewer) of the file before `end`."""
+        n = min(end, TAIL_BYTES)
+        f.seek(end - n)
+        return f.read(n)
+
+    @staticmethod
+    def _skip_rest_of_line(f, already: int) -> int | None:
+        """Moves past the end of a line that is longer than a record may be, in bounded pieces. Returns the line's whole length in bytes, or
+        None if the file ended first."""
+        size = already
+        while True:
+            chunk = f.readline(64 * 1024)
+            if not chunk:
+                return None
+            size += len(chunk)
+            if chunk.endswith(b"\n"):
+                return size
 
     def close(self) -> None:
         pass

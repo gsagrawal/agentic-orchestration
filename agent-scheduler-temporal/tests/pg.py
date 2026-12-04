@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -89,8 +89,13 @@ def with_database(dsn: str, dbname: str) -> str:
 
 
 def with_user(dsn: str, user: str, dbname: str) -> str:
+    """A connection string for a service's own role. Its password, if the server wants one, comes from TEST_PG_PASSWORD_<ROLE> (for example
+    TEST_PG_PASSWORD_AUDIT_WRITER); with none set the connection has no password, which is right for the throwaway trust-authenticated cluster.
+    The administrator's password is never reused: the roles have their own."""
     base = dsn.split("@", 1)[1].split("/", 1)[0]
-    return f"postgresql://{user}@{base}/{dbname}"
+    password = os.environ.get(f"TEST_PG_PASSWORD_{user.upper()}")
+    login = f"{user}:{quote(password, safe='')}" if password else user
+    return f"postgresql://{login}@{base}/{dbname}"
 
 
 @contextmanager
@@ -101,7 +106,7 @@ def migrated_database(admin_dsn: str, alembic_ini: Path):
         conn.execute(f'CREATE DATABASE "{name}"')
     owner = with_database(admin_dsn, name)  # the administrator's own credentials: an external server may need a password
     cfg = Config(str(alembic_ini))
-    cfg.set_main_option("sqlalchemy.url", owner)
+    cfg.set_main_option("sqlalchemy.url", owner.replace("%", "%%"))  # Alembic reads this option as a format string: a literal % is doubled
     command.upgrade(cfg, "head")
     try:
         yield name, owner

@@ -1,0 +1,20 @@
+"""The Postgres test helpers themselves: connection strings for external servers."""
+import pytest
+
+from tests import pg
+
+
+def test_with_database_keeps_the_administrators_credentials_and_options():
+    assert pg.with_database("postgresql://admin:p%40ss@db.example:5432/postgres?sslmode=require", "t_1") == \
+        "postgresql://admin:p%40ss@db.example:5432/t_1?sslmode=require"
+    with pytest.raises(ValueError):
+        pg.with_database("host=localhost dbname=postgres", "t_1")  # not a URL
+
+
+def test_a_service_role_gets_its_own_password_from_the_environment_never_the_administrators(monkeypatch):
+    monkeypatch.delenv("TEST_PG_PASSWORD_AUDIT_WRITER", raising=False)
+    admin = "postgresql://admin:adminpw@db.example:5432/postgres"
+    assert pg.with_user(admin, "audit_writer", "t_1") == "postgresql://audit_writer@db.example:5432/t_1"  # none: the trust-authenticated cluster
+    monkeypatch.setenv("TEST_PG_PASSWORD_AUDIT_WRITER", "w:r/it er")
+    url = pg.with_user(admin, "audit_writer", "t_1")
+    assert url == "postgresql://audit_writer:w%3Ar%2Fit%20er@db.example:5432/t_1" and "adminpw" not in url
