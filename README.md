@@ -102,7 +102,8 @@ TEST_KAFKA_BOOTSTRAP=localhost:9094 make test-kafka    # the tests that need a r
 
 Settings for a real cluster (TLS, SASL, topic name) are `AUDIT_KAFKA_TOPIC` and `AUDIT_KAFKA_PROPS` (`key=value;key=value`, see
 `audit/kafka_config.py`); `python -m audit.kafka_setup --replication 3 --min-insync-replicas 2` makes the topic, since the brokers do
-not auto-create it. The writer logs how far behind the stream it is; that number is the one to alert on. See
+not auto-create it. The writer logs how far behind the stream it is, also while its batches are failing. Alert on that lag, on its error logs, and on the process
+exiting (it exits non-zero when events expired before they were stored): the lag figure alone can miss a stalled writer. See
 [docs/database-design.md](docs/database-design.md), DB-1 and DB-2.
 
 ## What is real and what is faked

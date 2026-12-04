@@ -154,4 +154,4 @@ kafka-start:
 # The tests that need a real broker. Needs `make kafka-start` and `make db-start` (the audit database's Postgres, which the writer test uses). It fails,
 # rather than skips, if either is missing: a green run must mean every one of them ran.
 test-kafka:
-	TESTS_NO_SKIP=1 TEST_KAFKA_BOOTSTRAP=localhost:9094 TEST_POSTGRES_ADMIN_DSN=$(AUDIT_OWNER_DSN) $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py
+	TESTS_NO_SKIP=1 TEST_KAFKA_BOOTSTRAP=localhost:9094 TEST_POSTGRES_ADMIN_DSN='$(AUDIT_OWNER_DSN)' TEST_PG_PASSWORD_AUDIT_WRITER=dev-writer-password TEST_PG_PASSWORD_AUDIT_READER=dev-reader-password $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py

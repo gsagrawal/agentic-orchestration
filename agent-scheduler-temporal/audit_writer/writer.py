@@ -62,5 +62,6 @@ class AuditWriter:
                 raise
             except Exception:
                 log.exception("audit writer: batch failed, retrying in %.1fs", backoff)
+                self._log_lag()  # a stalled writer must not leave the lag figure silent: Kafka keeps accepting events meanwhile
                 stop.wait(backoff)
                 backoff = min(backoff * 2, self._max_backoff_s)

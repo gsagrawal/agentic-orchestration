@@ -175,3 +175,37 @@ def test_the_consumer_is_configured_to_fail_rather_than_skip_forward():
     from audit_writer.kafka_source import consumer_config
 
     assert consumer_config(KafkaSettings("b:9092", TOPIC))["auto.offset.reset"] == "error"
+
+
+def test_extra_consumer_properties_cannot_switch_the_safety_settings_back():
+    from audit_writer.kafka_source import consumer_config
+
+    cfg = consumer_config(KafkaSettings("b:9092", TOPIC, 10, {"auto.offset.reset": "earliest", "enable.auto.commit": "true", "security.protocol": "SASL_SSL"}))
+    assert cfg["auto.offset.reset"] == "error" and cfg["enable.auto.commit"] is False and cfg["security.protocol"] == "SASL_SSL"  # TLS and SASL still pass
+
+
+def test_events_that_expire_before_the_first_checkpoint_are_detected_when_the_first_write_fails():
+    src, consumer = source({0: values(*[event(n) for n in range(5)])})
+    first = src.read(None, 10)  # the writer fails to store this batch, so it has nothing to remember
+    assert first.next_position is not None
+    consumer.low = {0: 5}  # retention removes everything the writer had not stored
+    with pytest.raises(SourceFatal, match="expired"):  # asking again for the same start must find it gone, not quietly start at the oldest now
+        src.read(None, 10)
+
+
+def test_an_empty_partition_is_part_of_the_stored_position_so_a_later_gap_there_is_noticed():
+    src, consumer = source({0: values(event(0)), 1: []})
+    batch = src.read(None, 10)
+    assert decode_position(batch.next_position) == {0: 1, 1: 0}  # partition 1 is empty today, and is still recorded
+    consumer.data[1] = values(*[event(n, "s2") for n in range(3)])  # it gets events while the writer is down...
+    consumer.low = {1: 3}  # ...and they expire
+    fresh, _ = source(consumer.data, low={1: 3})  # a restarted writer, reading from the stored position
+    with pytest.raises(SourceFatal, match="expired"):
+        fresh.read(batch.next_position, 10)
+
+
+def test_a_first_read_of_an_empty_topic_still_stores_the_starting_offsets():
+    src, _ = source({0: [], 1: []})
+    batch = src.read(None, 10)
+    assert len(batch) == 0 and decode_position(batch.next_position) == {0: 0, 1: 0}
+    assert src.read(batch.next_position, 10).next_position is None  # and then it is quiet
