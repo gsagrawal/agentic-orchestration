@@ -31,6 +31,9 @@ class AgentVersion:
     # repeats forever (the "poison" agent). A real definition holds the model name and instructions.
     script: list[dict]
     loop: bool = False
+    # The model's name, which picks its context window and budget (agent_executor/context/context.toml); a name the executor
+    # does not know gets the default limits. FAKED here, like the rest of the model definition.
+    model: str = "default"
     # Timers (defaults are ASSUMPTIONS, chosen so a multi-day human wait works; not tuned):
     # - wait_expiry_s: how long one wait for a human may last before the session expires.
     # - active_limit_s: the active-run limit. The session counts it from its start, waiting included

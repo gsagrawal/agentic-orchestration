@@ -163,7 +163,7 @@ class AgentSession:
                     del self._inbox[:len(batch)]
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
-                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant),
+                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model),
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
                 )

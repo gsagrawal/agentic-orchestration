@@ -8,6 +8,7 @@ agent_executor/session_log/config.py; this file holds the connection strings and
     SESSION_LOG_RETENTION_DSN  Postgres connection string of the retention role (the purge job only)
     SESSION_LOG_KEY            base64 of 32 random bytes (MVP shared encryption key; required when SESSION_LOG_DSN is set)
     SESSION_LOG_CONFIG         path of the session log's TOML file (default: the one next to the code)
+    CONTEXT_CONFIG             path of the context budget's TOML file (default: the one next to the code)
     AUDIT_FAKE_FILE            publish audit events to this JSON-lines file (the file fake); unset: no audit publisher
     AUDIT_REQUIRED             1: a worker without an audit publisher refuses to start (the setting for a real deployment)
     AUDIT_KAFKA_BOOTSTRAP      publish audit events to this Kafka instead (setting both this and AUDIT_FAKE_FILE is refused)
@@ -23,6 +24,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from audit.kafka_config import DEFAULT_TOPIC, KafkaSettings, parse_props
+from agent_executor.context.config import DEFAULT_PATH as DEFAULT_CONTEXT_PATH
 from agent_executor.session_log.config import DEFAULT_PATH
 
 
@@ -33,6 +35,7 @@ class ExecutorSettings(BaseSettings):
     session_log_retention_dsn: str | None = None
     session_log_key: SecretStr | None = None
     session_log_config: Path = DEFAULT_PATH
+    context_config: Path = DEFAULT_CONTEXT_PATH
     audit_fake_file: Path | None = None
     audit_required: bool = False
     audit_kafka_bootstrap: str | None = None

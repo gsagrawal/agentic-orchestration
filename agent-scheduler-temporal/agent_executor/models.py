@@ -28,6 +28,7 @@ class ModelRequest:
     script: list[dict]
     loop: bool
     tenant: str = ""  # the session log's tenant (row-level isolation); the context is read from there, so it is required
+    model: str = "default"  # picks the context budget
 
 
 @dataclass

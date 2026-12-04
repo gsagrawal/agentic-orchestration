@@ -184,12 +184,12 @@ A SIGTERM test checks graceful shutdown: a running tool call finishes (30 s grac
   to look (`agent_executor.session_log.context.build_context` rebuilds what the model was shown).
 - **Sessions that were running when this change was deployed cannot continue**: their conversation is in the old
   workflow history, not in the log. Drain the executor first.
-- **The model is still shown the whole conversation**, read from the log. Nothing shortens it (see "Not built at all").
+- **The model is shown what fits its budget, not always the whole conversation.** See [large-context-proposal.md](large-context-proposal.md): the oldest whole steps are dropped, with a marker; the log keeps everything.
 - **Retention is the log's** (30 days after a session ends, per tenant).
 
 ### Not built at all
 
-- Keeping a long session small for the model. Today the whole conversation is read from the log and passed to the model on every step.
+- Keeping dropped detail visible to the model (stubs it can read back, summaries: phases 2 and 3 of the large-context plan), and measuring the budget on a real model: the token count is an estimate and the numbers in `context.toml` are assumptions (SLOG-3).
   We do not save checkpoints, shorten old history into a summary, or cope with an agent that has a very
   large number of tools.
 - Real versions of: agent-crud-service, login and ingress, sandbox, model, secret-manager, network proxy.

@@ -12,19 +12,21 @@ from datetime import datetime, timezone
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from agent_executor.context.builder import ContextBuilder, ViewRequest
+from agent_executor.context.config import ContextConfig
+from agent_executor.context.window import ContextTooLarge
 from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
+from agent_executor.session_log.memory import InMemorySessionLog
+from agent_executor.session_log.models import (
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
+    check_id,
+)
+from agent_executor.session_log.store import SessionLog
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from agent_executor.session_log.context import build_context
-from agent_executor.session_log.memory import InMemorySessionLog
-from agent_executor.session_log.models import (
-    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
-    check_id, seq_for,
-)
-from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
 
@@ -48,6 +50,7 @@ class Activities:
         model: ScriptedModel | None = None,
         session_log: SessionLog | None = None,
         audit: AuditPublisher | None = None,
+        context: ContextConfig | None = None,
     ):
         self._tools = tool_service
         self._sandbox = sandbox
@@ -55,8 +58,9 @@ class Activities:
         self._model = model or ScriptedModel()
         # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
-        self._session_log = session_log or InMemorySessionLog()
-        self.log = self._session_log
+        self.log = session_log or InMemorySessionLog()
+        self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
+        self._view = ContextBuilder(self._context, self.log)
         self._audit = audit  # None: the executor runs without an audit trail
         # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
         # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
@@ -67,11 +71,14 @@ class Activities:
     async def call_model(self, req: ModelRequest) -> dict:
         self._checked(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
-        stored = await self._session_log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
+        stored = await self.log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
-            entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
-            action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
+            try:
+                view = await self._view.view(ViewRequest(req.tenant, req.session_id, req.step, req.model))
+            except ContextTooLarge as e:  # no retry can make the task and the newest step smaller
+                raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
+            action = self._model.call(dataclasses.replace(req, history=view))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
         return stored.payload.action
@@ -115,7 +122,7 @@ class Activities:
     async def close_session_log(self, end: SessionEnd) -> None:
         if end.tenant:  # a session that never got as far as a tenant has no log to close
             self._require_ids(end.tenant, end.session_id)
-            await self._session_log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
+            await self.log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
     async def ensure_sandbox(self, session_id: str) -> bool:
@@ -192,7 +199,7 @@ class Activities:
 
     async def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        for part in (self._session_log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
+        for part in (self.log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
             try:
                 if part is not None:
                     closing = part.close()
@@ -245,7 +252,7 @@ class Activities:
 
     async def _append(self, entry: Entry) -> Entry:
         try:
-            return await self._session_log.append(entry)
+            return await self.log.append(entry)
         except LogStaleAttempt as e:
             # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
             raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
