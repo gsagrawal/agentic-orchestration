@@ -3,6 +3,7 @@ the next batch and the position after it. The writer stores that position in the
 the events, so a crash can never lose or double-count a batch.
 
 Events it cannot parse are returned as dead letters (kept, with the error), never as a reason to stop."""
+import fcntl
 import os
 import zlib
 from dataclasses import dataclass, field
@@ -101,6 +102,12 @@ class FileSource:
                 raise SourceFatal(f"{self.path} is gone but the writer had read {start} bytes of it")
             return Batch()  # the publisher has not written anything yet
         with f:
+            try:
+                # A shared lock: the publisher holds an exclusive one while it writes, and takes a failed write back (truncates it) before it
+                # lets go, so under this lock the reader never sees an event that is about to be rolled back. A busy writer: try next poll.
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return Batch()
             stat = os.fstat(f.fileno())  # the file we actually have open: a path that is replaced meanwhile cannot mix two files into one batch
             if stored_inode is not None and stored_inode != stat.st_ino:
                 raise SourceFatal(f"{self.path} is a different file from the one the stored position belongs to (rotated or replaced)")

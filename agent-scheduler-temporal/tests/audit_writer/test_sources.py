@@ -299,3 +299,17 @@ def test_the_position_describes_the_bytes_that_were_parsed_even_if_the_file_chan
     assert [e.step for e in first.events] == [0, 1] and first.events[0].user == "u1"  # parsed from the original bytes
     with pytest.raises(SourceFatal, match="not the ones that were read"):  # the checksum is of those bytes, so the changed file is caught next time
         FileSource(path).read(first.next_position, 10)
+
+
+def test_a_reader_waits_while_the_publisher_holds_the_write_lock(path):
+    """The publisher takes back a failed write before it releases its lock, so a reader that respects the lock never sees such an event."""
+    import fcntl
+    FileAuditPublisher(path).publish(event(0))
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # a write in progress
+        busy = FileSource(path).read(None, 10)
+        assert len(busy) == 0 and busy.next_position is None
+    finally:
+        os.close(fd)  # the lock is released
+    assert [e.step for e in FileSource(path).read(None, 10).events] == [0]
