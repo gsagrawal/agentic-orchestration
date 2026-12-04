@@ -14,7 +14,7 @@ from agent_executor.workflow import AgentSession
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
 from agent_executor.session_log.memory import InMemorySessionLog
-from agent_executor.session_log.models import Entry, Kind, ToolRequestPayload
+from agent_executor.session_log.models import Entry, HumanReplyPayload, InputPayload, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload
 from shared.contract import TASK_QUEUE, SessionInput
 from tests.agent_executor.test_workflow import agent, tool
 from tests.helpers import outcome
@@ -42,7 +42,7 @@ def model_request(step=0, script=None):
     return ModelRequest("s1", step, [], script or [tool("lookup", k="a")], False, "acme")
 
 
-async def test_a_whole_session_leaves_three_entries_per_tool_step(env, tmp_path, log):
+async def test_a_whole_session_leaves_its_messages_and_three_entries_per_tool_step(env, tmp_path, log):
     session_id = f"s-{uuid.uuid4().hex[:8]}"
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
     script = [tool("lookup", k="a"), tool("run_code", cmd="ls"), {"do": "finish"}]
@@ -53,7 +53,7 @@ async def test_a_whole_session_leaves_three_entries_per_tool_step(env, tmp_path,
         assert (await outcome(handle)).status == "finished"
     kinds = [(e.step, e.kind) for e in await log.read("acme", session_id)]
     assert kinds == [
-        (0, Kind.MODEL_REPLY), (0, Kind.TOOL_REQUEST), (0, Kind.TOOL_RESULT),
+        (0, Kind.MODEL_REPLY), (0, Kind.TOOL_REQUEST), (0, Kind.TOOL_RESULT), (0, Kind.INPUT),  # the first message, before the first call
         (1, Kind.MODEL_REPLY), (1, Kind.TOOL_REQUEST), (1, Kind.TOOL_RESULT),
         (2, Kind.MODEL_REPLY),  # the step where the agent finishes: a reply and no tool
     ]
@@ -87,6 +87,7 @@ async def test_a_tool_call_writes_its_request_before_the_effect_and_its_result_a
     assert seen_before_effect == [Kind.TOOL_REQUEST]
     stored = await log.get("acme", "s1", 0, Kind.TOOL_RESULT)
     assert {"status": stored.payload.status, "value": stored.payload.value} == result and result["status"] == "ok"
+    assert stored.payload.tool == "set_value"
     assert (await log.get("acme", "s1", 0, Kind.TOOL_REQUEST)).payload.args == {"k": "a", "v": "1"}
 
 
@@ -99,17 +100,24 @@ async def test_the_workflow_gets_the_real_result_and_the_log_the_scrubbed_one(ac
     assert "hunter22hunter" not in str((await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload)
 
 
-async def test_a_log_failure_after_the_effect_does_not_fail_the_call(acts, log):
+async def test_a_log_failure_after_the_effect_fails_the_call_so_that_it_is_retried_and_the_effect_happens_once(acts, log):
+    # The model's next context is read from the result entry, so a result that is not in the log must not be reported as done.
     real = log.append
+    down = [True]
 
     async def flaky(entry):
-        if entry.kind is Kind.TOOL_RESULT:
+        if entry.kind is Kind.TOOL_RESULT and down[0]:
             raise RuntimeError("the session log database dropped the connection")
         return await real(entry)
 
     log.append = flaky
-    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
-    assert result["status"] == "ok"  # the email was sent; the model must not be told it failed
+    call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.run_tool, call)
+    assert e.value.type == "SessionLogDown" and not e.value.non_retryable
+    down[0] = False
+    result = await on_attempt(2).run(acts.run_tool, call)  # the tool service gives the stored result back; only the entry is written
+    assert result["status"] == "ok" and (await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload.status == "ok"
     assert acts._tools.ledger.count("s1:0") == 1
 
 
@@ -161,17 +169,93 @@ async def test_a_replaced_worker_is_stopped_with_a_non_retryable_error(acts, log
     assert e.value.type == "StaleAttempt" and e.value.non_retryable
 
 
-async def test_a_call_with_no_tenant_is_not_logged_instead_of_failing_the_session(acts, log):
-    # An activity scheduled before the log was switched on has no tenant; the session must not die for it.
-    assert (await on_attempt(1).run(acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False)))["do"] == "tool"
-    assert (await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "")))["status"] == "ok"
-    assert await log.read("acme", "s1") == []
+async def test_a_call_with_no_tenant_fails_for_good_because_the_context_cannot_be_read(acts, log):
+    for activity, arg in ((acts.call_model, ModelRequest("s1", 0, [], [tool("lookup")], False)), (acts.run_tool, ToolCall("s1", 0, "lookup", {}, ""))):
+        with pytest.raises(ApplicationError) as e:
+            await on_attempt(1).run(activity, arg)
+        assert e.value.type == "BadId" and e.value.non_retryable
+    assert log.read_any_tenant("s1") == []
 
 
-async def test_without_a_session_log_nothing_changes(tmp_path):
+async def test_without_a_session_log_of_its_own_the_executor_keeps_one_in_memory(tmp_path):
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")))
     assert (await on_attempt(1).run(acts.call_model, model_request()))["do"] == "tool"
-    await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", "acme"))  # a no-op
+    assert [e.kind for e in await acts.log.read("acme", "s1")] == [Kind.MODEL_REPLY]
+    await on_attempt(1).run(acts.close_session_log, SessionEnd("s1", "acme"))
+
+
+# ---- the model's context is read from the log ----
+
+def seen_by_the_model(acts, step):
+    return [r for r in acts._model.seen if r.step == step][-1].history
+
+
+def put(tenant, session, step, kind, payload):
+    return Entry(tenant, session, step, kind, 1, payload)
+
+
+async def test_the_model_is_shown_what_the_log_holds_and_the_workflow_sends_no_history(acts, log):
+    await log.append(put("acme", "s1", 0, Kind.INPUT, InputPayload(messages=[{"content": "hi"}])))
+    await on_attempt(1).run(acts.call_model, model_request(0))
+    assert seen_by_the_model(acts, 0) == [{"role": "user", "content": "hi"}]
+    await log.append(put("acme", "s1", 0, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"v": 1})))
+    await log.append(put("acme", "s1", 1, Kind.INPUT, InputPayload(messages=[{"message_id": "m1", "content": "and this"}])))
+    await on_attempt(1).run(acts.call_model, model_request(1))
+    assert seen_by_the_model(acts, 1) == [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "step": 0, "action": tool("lookup", k="a")},
+        {"role": "tool", "step": 0, "tool": "lookup", "status": "ok", "value": {"v": 1}},
+        {"role": "user", "message_id": "m1", "content": "and this"}]
+
+
+async def test_a_session_never_reads_another_tenants_conversation(acts, log):
+    await log.append(put("globex", "s1", 0, Kind.INPUT, InputPayload(messages=[{"content": "globex secret plan"}])))
+    await on_attempt(1).run(acts.call_model, model_request(0))
+    assert "globex" not in str(seen_by_the_model(acts, 0))
+
+
+async def test_the_model_is_shown_the_scrubbed_result_not_what_the_tool_printed(acts, log):
+    from tool_service.service import ToolResult
+
+    acts._tools.execute = lambda *a, **k: ToolResult("ok", {"out": "api_key=hunter22hunter"})
+    result = await on_attempt(1).run(acts.run_tool, ToolCall("s1", 0, "lookup", {}, "acme"))
+    assert result["value"] == {"out": "api_key=hunter22hunter"}  # the workflow still gets what the tool returned ...
+    await on_attempt(1).run(acts.call_model, model_request(1))
+    assert "hunter22hunter" not in str(seen_by_the_model(acts, 1))  # ... but the model's context comes from the log: credentials never enter it
+
+
+async def test_a_users_own_message_and_a_humans_answer_are_not_scrubbed(acts, log):
+    await log.append(put("acme", "s1", 0, Kind.INPUT, InputPayload(messages=[{"content": "the password is hunter22hunter"}])))
+    await log.append(put("acme", "s1", 1, Kind.HUMAN_REPLY, HumanReplyPayload(content="use api_key=abc12345")))
+    assert "hunter22hunter" in str((await log.get("acme", "s1", 0, Kind.INPUT)).payload)
+    assert "abc12345" in str((await log.get("acme", "s1", 1, Kind.HUMAN_REPLY)).payload)
+
+
+async def test_a_retry_after_the_reply_was_written_is_not_shown_its_own_reply(acts, log):
+    await on_attempt(1).run(acts.call_model, model_request(0))
+    await on_attempt(2).run(acts.call_model, model_request(0))  # reads the stored reply; the model is not called again
+    assert len(acts._model.seen) == 1
+    await log.append(put("acme", "s1", 1, Kind.INPUT, InputPayload(messages=[{"content": "next"}])))
+    await on_attempt(1).run(acts.call_model, model_request(1))
+    await on_attempt(2).run(acts.call_model, model_request(1))
+    assert [m["role"] for m in seen_by_the_model(acts, 1)] == ["assistant", "user"]
+
+
+async def test_the_workflow_writes_what_it_decided_and_a_retry_changes_nothing(acts, log):
+    from agent_executor.models import LogEvent
+
+    ev = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "denied"})
+    first = await on_attempt(1).run(acts.record_event, ev)
+    assert first["status"] == "denied" and first["tool"] == "send_email"
+    again = LogEvent("s1", "acme", 3, Kind.TOOL_RESULT, {"tool": "send_email", "status": "error"})  # a retry never differs; if it did, the first wins
+    assert (await on_attempt(2).run(acts.record_event, again))["status"] == "denied"
+
+
+async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
+    from agent_executor.models import LogEvent
+
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.record_event, LogEvent("s1", "acme", 0, Kind.INPUT, {"messages": "not a list"}))
+    assert e.value.type == "BadPayload" and e.value.non_retryable
 
 
 async def test_a_write_after_the_session_ended_is_refused_for_good(acts, log):
@@ -237,3 +321,44 @@ async def test_when_the_log_is_down_after_the_tool_already_ran_the_error_is_not_
     with pytest.raises(ApplicationError) as e:
         await on_attempt(2).run(acts.run_tool, ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme"))
     assert e.value.type == "SessionLogDown"  # the workflow will say "outcome unknown", not "the call was not made"
+
+
+# ---- through the workflow ----
+
+async def run_to_the_end(env, tmp_path, log, script, **kw):
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    model = ScriptedModel(record=True)
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), model=model, session_log=log)
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script, **kw), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    return session_id, model, result
+
+
+async def test_a_denied_call_is_in_the_log_and_so_in_the_next_context(env, tmp_path, log):
+    sid, model, result = await run_to_the_end(env, tmp_path, log, [tool("send_email", to="x"), {"do": "finish"}], grants=("read",))
+    stored = (await log.get("acme", sid, 0, Kind.TOOL_RESULT)).payload
+    assert (stored.tool, stored.status) == ("send_email", "denied")
+    assert {"role": "tool", "step": 0, "tool": "send_email", "status": "denied"} in model.seen[-1].history
+
+
+async def test_the_model_call_waits_while_the_log_cannot_take_the_messages_and_then_goes_on(env, tmp_path, log):
+    real, failures = log.append, [2]
+
+    async def flaky(entry):
+        if entry.kind is Kind.INPUT and failures[0]:
+            failures[0] -= 1
+            raise RuntimeError("down")
+        return await real(entry)
+
+    log.append = flaky
+    sid, model, result = await run_to_the_end(env, tmp_path, log, [{"do": "finish"}])
+    assert result.status == "finished" and failures[0] == 0
+    assert model.seen[0].history == [{"role": "user", "content": "hi"}]  # never called before the message was in the log
+
+
+async def test_what_crosses_a_continue_as_new_carries_no_conversation():
+    from shared.contract import SessionState
+
+    assert "history" not in {f.name for f in dataclasses.fields(SessionState)}

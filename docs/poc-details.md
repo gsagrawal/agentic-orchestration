@@ -177,24 +177,19 @@ A SIGTERM test checks graceful shutdown: a running tool call finishes (30 s grac
 
 ### History and size
 
-- **The history is carried whole through continue-as-new.** That limits the number of Temporal events,
-  but not the size of the data. A long session with real model output would hit Temporal's payload size
-  limit. A real design keeps the history in the session log (an object store) and carries only a
-  pointer.
-
-  Measured: one fake step adds about 230 bytes of JSON to the history (102 for the model's action, 128
-  for the tool result). Real model output would be much larger. The limit itself was not reached or
-  measured.
-
-  The workflow's result does not contain the history. It is only status, steps and counters (under 2 KB
-  in the test, with about a megabyte of history), so the status endpoint does not read the history. The
-  history is available through a `history` query. That query needs a worker, and the answer must fit in
-  one payload. It is meant for debugging and tests.
-- **Retention and history size limits are not addressed.**
+- **The conversation is in the session log, not in Temporal.** The model activity reads its context from the log by
+  tenant and session; the workflow carries progress only (step, counters, messages not yet logged), through
+  continue-as-new too. So what Temporal records does not grow with the conversation (a test checks that the model
+  activity's input is the same size at step 50 as at step 0). There is no `history` query any more: the log is where
+  to look (`agent_executor.session_log.context.build_context` rebuilds what the model was shown).
+- **Sessions that were running when this change was deployed cannot continue**: their conversation is in the old
+  workflow history, not in the log. Drain the executor first.
+- **The model is still shown the whole conversation**, read from the log. Nothing shortens it (see "Not built at all").
+- **Retention is the log's** (30 days after a session ends, per tenant).
 
 ### Not built at all
 
-- Keeping a long session small. Today the whole conversation history is passed to the model on every step.
+- Keeping a long session small for the model. Today the whole conversation is read from the log and passed to the model on every step.
   We do not save checkpoints, shorten old history into a summary, or cope with an agent that has a very
   large number of tools.
 - Real versions of: agent-crud-service, login and ingress, sandbox, model, secret-manager, network proxy.
