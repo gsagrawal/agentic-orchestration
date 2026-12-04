@@ -165,3 +165,21 @@ def test_settings_come_from_the_environment(monkeypatch):
         KafkaSettings.from_env()
     with pytest.raises(ValueError):
         parse_props("not-a-pair")
+
+
+def test_a_setting_that_hides_delivery_reports_is_refused_and_reports_are_always_requested():
+    with pytest.raises(ValueError, match="delivery.report.only.error"):
+        producer_config(KafkaSettings("b:9092", "t", 5, {"delivery.report.only.error": "true"}))
+    assert producer_config(KafkaSettings("b:9092", "t", 5, {"delivery.report.only.error": "false"}))["delivery.report.only.error"] is False
+    assert producer_config(KafkaSettings("b:9092", "t", 5))["delivery.report.only.error"] is False
+
+
+def test_an_event_the_client_refuses_up_front_for_its_size_is_rejected_for_good():
+    class Refusing(FakeProducer):
+        def produce(self, *a, **k):
+            raise KafkaException(KafkaError(KafkaError.MSG_SIZE_TOO_LARGE))  # raised by produce() itself, before anything is queued
+
+    pub = publisher(Refusing())
+    with pytest.raises(AuditRejected):
+        pub.publish(event())
+    pub.close()

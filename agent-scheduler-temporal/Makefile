@@ -135,14 +135,14 @@ purge-session-log:
 AUDIT_OWNER_DSN := postgresql://postgres:dev@localhost:5434/audit
 AUDIT_WRITER_DEFAULT_DSN := postgresql://audit_writer:dev-writer-password@localhost:5434/audit
 audit-db-migrate:
-	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m alembic -c audit_writer/alembic.ini upgrade head
+	AUDIT_MIGRATE_DSN='$(or $(AUDIT_MIGRATE_DSN),$(AUDIT_OWNER_DSN))' $(PY) -m alembic -c audit_writer/alembic.ini upgrade head
 # Creates the next 14 days' partitions of the audit table; run it daily, as the schema owner.
 audit-partitions:
-	AUDIT_MIGRATE_DSN=$(AUDIT_OWNER_DSN) $(PY) -m audit_writer.partitions
+	AUDIT_MIGRATE_DSN='$(or $(AUDIT_MIGRATE_DSN),$(AUDIT_OWNER_DSN))' $(PY) -m audit_writer.partitions
 # Reads AUDIT_KAFKA_BOOTSTRAP if set, else AUDIT_FAKE_FILE (default .run/audit.jsonl); give the executor the same one. AUDIT_WRITER_DSN
 # overrides the database.
 audit-writer-start:
-	$(call start,audit-writer,env $(if $(AUDIT_KAFKA_BOOTSTRAP),AUDIT_KAFKA_BOOTSTRAP=$(AUDIT_KAFKA_BOOTSTRAP),AUDIT_FAKE_FILE=$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl)) AUDIT_WRITER_DSN=$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN)) $(PY) -m audit_writer.main)
+	$(call start,audit-writer,env $(if $(AUDIT_KAFKA_BOOTSTRAP),AUDIT_KAFKA_BOOTSTRAP='$(AUDIT_KAFKA_BOOTSTRAP)',AUDIT_FAKE_FILE='$(or $(AUDIT_FAKE_FILE),.run/audit.jsonl)') AUDIT_WRITER_DSN='$(or $(AUDIT_WRITER_DSN),$(AUDIT_WRITER_DEFAULT_DSN))' $(PY) -m audit_writer.main)
 audit-writer-stop:
 	$(call stop,audit-writer)
 
@@ -151,6 +151,7 @@ audit-writer-stop:
 kafka-start:
 	docker compose up -d --wait kafka
 	docker compose --profile tools run --rm kafka-init
-# The tests that need a real broker (they are skipped without one). Needs `make kafka-start` and the audit database tests' Postgres.
+# The tests that need a real broker. Needs `make kafka-start` and `make db-start` (the audit database's Postgres, which the writer test uses). It fails,
+# rather than skips, if either is missing: a green run must mean every one of them ran.
 test-kafka:
-	TEST_KAFKA_BOOTSTRAP=localhost:9094 $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py
+	TESTS_NO_SKIP=1 TEST_KAFKA_BOOTSTRAP=localhost:9094 TEST_POSTGRES_ADMIN_DSN='$(AUDIT_OWNER_DSN)' TEST_PG_PASSWORD_AUDIT_WRITER=dev-writer-password TEST_PG_PASSWORD_AUDIT_READER=dev-reader-password $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py

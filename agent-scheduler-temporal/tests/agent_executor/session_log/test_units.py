@@ -69,6 +69,10 @@ def test_scrub_removes_secrets(secret):
 def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
     prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
     assert scrub_text(prose) == prose
+    assert scrub_text("login password=admin api_key=k1 secret: x") == f"login password={REDACTED} api_key={REDACTED} secret: {REDACTED}"  # short is still leaked
+    assert scrub_text("token=abc") == f"token={REDACTED}" and scrub_text("token: 123456789") == f"token: {REDACTED}"
+    assert scrub({"password": 123456, "api_key": 7, "credentials": {"user": "bob", "port": 5432}, "max_tokens": 1024}) == {
+        "password": REDACTED, "api_key": REDACTED, "credentials": {"user": REDACTED, "port": 5432}, "max_tokens": 1024}
     assert scrub_text("max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234") == "max_tokens: 4096 total_tokens=88213 tokenizer=gpt token_count=1234"
     assert scrub({"credentials": {"user": "bob", "pw": "hunter2hunter2", "port": 5432}, "secrets": ["abc123", 7], "tags": ["a"]}) == {
         "credentials": {"user": REDACTED, "pw": REDACTED, "port": 5432}, "secrets": [REDACTED, 7], "tags": ["a"]}

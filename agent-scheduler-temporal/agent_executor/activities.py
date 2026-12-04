@@ -6,6 +6,7 @@ Activities hold no secrets. The model, sandbox and tool service are injected.
 import asyncio
 import dataclasses
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -29,6 +30,11 @@ from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
 from tool_service.service import StaleAttempt, ToolResult, ToolService, UnknownTool
+
+
+# The audit publisher's own threads, and how long an activity waits for one publish (less than the activity's start-to-close timeout).
+AUDIT_PUBLISH_THREADS = 4
+AUDIT_PUBLISH_WAIT_S = 20.0
 
 
 def _consume(future: asyncio.Future) -> None:
@@ -58,6 +64,10 @@ class Activities:
         self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
         self._view = ContextBuilder(self._context, self.log)
         self._audit = audit  # None: the executor runs without an audit trail
+        # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
+        # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
+        self._audit_pool = ThreadPoolExecutor(max_workers=AUDIT_PUBLISH_THREADS, thread_name_prefix="audit-publish")
+        self._audit_busy = 0  # publishes started and not yet finished (including ones whose caller gave up waiting)
 
     @activity.defn
     async def call_model(self, req: ModelRequest) -> dict:
@@ -105,7 +115,7 @@ class Activities:
         except (ValueError, TypeError, RecursionError) as e:  # a malformed id or decision, or arguments that cannot be made into JSON
             raise ApplicationError(f"{type(e).__name__}: {e}", type="BadAuditEvent", non_retryable=True)  # retrying cannot help
         try:
-            await asyncio.to_thread(self._audit.publish, event)  # blocking I/O: off the event loop
+            await self._publish(event)
         except AuditRejected as e:  # the stream will never take this event: not an outage, and a retry cannot help
             raise ApplicationError(str(e), type="BadAuditEvent", non_retryable=True)
         except AuditUnavailable as e:
@@ -142,12 +152,13 @@ class Activities:
         except ApplicationError:
             raise  # stale attempt or ended session
         except Exception as e:
-            # Retried like any infrastructure failure. If the retries run out and the tool service has never seen this
-            # call, the workflow tells the model it was not made (it was not). If an earlier attempt did reach the
-            # tool service (it ran, then the worker died), "not made" would be false, so the error carries another
-            # type and the workflow gives the honest "outcome unknown" answer.
-            seen = await asyncio.to_thread(self._tools.state, key) != "none"
-            raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
+            # Retried like any infrastructure failure. If the retries run out the workflow reads the error type. "Not made" is
+            # only true if no attempt can still run the effect: an earlier attempt may be a thread that is on its way to the
+            # tool service and cannot be interrupted. So the tool service checks that it has never seen this call and raises
+            # the fence in the same transaction; an old attempt that arrives later is then rejected as stale. If an attempt
+            # did reach it, the honest answer is "outcome unknown".
+            not_made = await asyncio.to_thread(self._tools.fence_if_unseen, key, attempt)
+            raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE if not_made else "SessionLogDown") from e
         if call.tool == READ_RESULT:
             # Run here, not by the tool service: it reads an earlier result of this session back from the session log.
             result = await self._read_result(call)
@@ -203,6 +214,7 @@ class Activities:
                         await closing
             except Exception:  # logged, not raised: this runs while the worker shuts down, possibly because of another error
                 logging.getLogger("agent_executor").warning("closing %r failed", part, exc_info=True)
+        self._audit_pool.shutdown(wait=False, cancel_futures=True)  # a stalled publish thread must not hold up shutdown
 
     @property
     def all(self):
@@ -226,6 +238,21 @@ class Activities:
         if stored is None or stored.payload.status != "ok":
             return ToolResult("error", {"error": f"step {args.step} has no result to read"})
         return ToolResult("ok", read_stored(stored.payload.value, args.step, args.offset, args.limit, self._context.stubbing.fetch_chars))
+
+    async def _publish(self, event) -> None:
+        """Publishes on the audit pool, waiting at most AUDIT_PUBLISH_WAIT_S. The event id is the same on every attempt, so if a publish
+        that was given up on still lands later, the retry's duplicate is dropped by the writer."""
+        if self._audit_busy >= AUDIT_PUBLISH_THREADS:  # every audit thread is stuck: say so at once rather than queue behind them
+            raise AuditUnavailable("all the audit publisher's threads are busy (a publish is stalled)")
+        loop = asyncio.get_running_loop()
+        self._audit_busy += 1
+        future = loop.run_in_executor(self._audit_pool, self._audit.publish, event)
+        future.add_done_callback(lambda _f: setattr(self, "_audit_busy", self._audit_busy - 1))
+        try:
+            await asyncio.wait_for(asyncio.shield(future), AUDIT_PUBLISH_WAIT_S)
+        except asyncio.TimeoutError:
+            future.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
+            raise AuditUnavailable(f"the audit publish did not finish within {AUDIT_PUBLISH_WAIT_S:.0f}s") from None
 
     def _checked(self, tenant: str, session_id: str) -> None:
         """The context is read from the log by tenant and session, so a call without a valid tenant cannot be served, and no retry

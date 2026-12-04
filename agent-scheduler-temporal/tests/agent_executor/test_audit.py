@@ -265,3 +265,73 @@ async def test_arguments_that_cannot_be_made_into_json_fail_for_good_not_as_an_o
         with pytest.raises(ApplicationError) as e:
             await ActivityEnvironment().run(acts.audit_tool_call, call(args=args))
         assert e.value.type == "BadAuditEvent" and e.value.non_retryable
+
+
+async def test_the_audit_activity_is_bounded_in_how_long_it_may_wait_for_a_worker(env, tool_service, tmp_path, sink):
+    from datetime import timedelta
+
+    from temporalio.api.enums.v1 import EventType
+
+    _, _, handle = await run(env, tool_service, tmp_path, [tool("lookup"), {"do": "finish"}], sink)
+    found = []
+    async for ev in handle.fetch_history_events():
+        if ev.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+            attrs = ev.activity_task_scheduled_event_attributes
+            if attrs.activity_type.name == "audit_tool_call":
+                found.append(attrs.schedule_to_start_timeout.ToTimedelta())
+    assert found == [timedelta(seconds=60)]  # without it a task nobody picks up would hold the workflow open
+
+
+async def test_stalled_audit_publishes_cannot_exhaust_the_threads_everything_else_shares(tmp_path):
+    import asyncio
+    import threading
+    import time
+
+    from agent_executor.activities import AUDIT_PUBLISH_THREADS
+
+    release = threading.Event()
+
+    class Stalled:
+        def publish(self, event):
+            release.wait(30)  # a disk or a lock that never comes back
+
+        def close(self):
+            pass
+
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=Stalled())
+    env = ActivityEnvironment()
+    stuck = [asyncio.ensure_future(env.run(acts.audit_tool_call, call(step=i))) for i in range(AUDIT_PUBLISH_THREADS)]
+    await asyncio.sleep(0.3)  # every audit thread is now stuck
+    start = time.monotonic()
+    with pytest.raises(ApplicationError) as e:  # one more: refused at once (retryable), it does not queue behind the stuck ones
+        await env.run(acts.audit_tool_call, call(step=99))
+    assert e.value.type == "AuditUnavailable" and "busy" in str(e.value) and time.monotonic() - start < 1
+    # The threads that tool calls, the sandbox and the session log share are untouched.
+    assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 2) == "free"
+    release.set()
+    await asyncio.gather(*stuck)
+    await acts.close()
+
+
+async def test_an_audit_publish_that_takes_too_long_is_unavailable_not_a_hang(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    import agent_executor.activities as module
+
+    monkeypatch.setattr(module, "AUDIT_PUBLISH_WAIT_S", 0.2)
+    release = threading.Event()
+
+    class Slow:
+        def publish(self, event):
+            release.wait(10)
+
+        def close(self):
+            pass
+
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), audit=Slow())
+    with pytest.raises(ApplicationError) as e:
+        await ActivityEnvironment().run(acts.audit_tool_call, call())
+    assert e.value.type == "AuditUnavailable" and "did not finish" in str(e.value)
+    release.set()
+    await acts.close()

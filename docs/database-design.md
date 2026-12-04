@@ -297,7 +297,7 @@ three entries per tool step with idempotent, fenced writes. Not yet done, tracke
 poc-vs-production.md: a real object store and per-tenant keys.
 
 Follow-up (context from the log, SLOG-1): the model activity now reads its context from the log, and the workflow no longer
-holds or carries the conversation. The log gained two kinds (migration 0002): `input` (the messages that reach the agent
+holds or carries the conversation. The log gained two kinds (migration 0003): `input` (the messages that reach the agent
 before a step's model call, the first one included) and `human_reply` (it shares the tool result's place: a step asks a
 human or calls a tool, never both). Denied calls, calls that were not made and a sandbox recreated note are in the log too.
 What a tool did is scrubbed before it is stored, so the model is now shown the scrubbed result; the user's own words, a

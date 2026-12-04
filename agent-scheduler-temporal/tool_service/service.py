@@ -155,7 +155,8 @@ class ToolService:
                 highest, started, result = row
                 if attempt < highest:
                     return "stale", None
-                c.execute("UPDATE calls SET highest_attempt = ? WHERE key = ?", (attempt, key))
+                # started = 1 too: a row that only holds a fence (see fence_if_unseen) becomes a real marker once an attempt runs
+                c.execute("UPDATE calls SET highest_attempt = ?, started = 1 WHERE key = ?", (attempt, key))
                 if result is not None:
                     decision, stored = "done", json.loads(result)
                 elif started and not spec.idempotent:
@@ -182,6 +183,24 @@ class ToolService:
     def attempts_with_pid(self, key: str) -> list[tuple[int, float, int]]:
         with txn(self.path) as c:
             return [tuple(r) for r in c.execute("SELECT attempt, at, pid FROM attempts WHERE key = ? ORDER BY id", (key,))]
+
+    def fence_if_unseen(self, key: str, attempt: int) -> bool:
+        """For a caller that is about to give up on a call without running it (it could not write its record first): in ONE
+        transaction, check that no attempt has reached the tool service for this key, and if so raise the fence to `attempt`.
+        True: the call was not made, and any older attempt still on its way (a thread that cannot be interrupted) will be
+        rejected as stale when it arrives, so it never will be. False: an attempt did reach the tool service, so the effect may
+        have happened and the outcome is unknown. Checking and fencing separately would leave a gap for the old attempt to slip
+        through."""
+        with txn(self.path) as c:
+            row = c.execute("SELECT highest_attempt, started, result FROM calls WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                c.execute("INSERT INTO calls (key, highest_attempt, started) VALUES (?, ?, 0)", (key, attempt))
+                return True
+            highest, started, result = row
+            if started or result is not None:
+                return False
+            c.execute("UPDATE calls SET highest_attempt = ? WHERE key = ?", (max(highest, attempt), key))  # only a fence so far
+            return True
 
     def state(self, key: str) -> str:
         """'none' (no marker), 'started' (marker, no result) or 'done' (result stored)."""
