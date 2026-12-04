@@ -26,6 +26,10 @@ RULES = [
     ("agent_executor", ["agent_executor", "shared", "tool_service", "fakes"], True),
     ("tool_service", ["tool_service", "shared"], False),
     ("fakes", ["fakes", "shared"], False),
+    # The session log is part of the executor, but it is plain storage code: it knows nothing of Temporal or of the workflow.
+    ("agent_executor.session_log", ["agent_executor.session_log", "agent_executor.config"], False),
+    # The executor's settings are read by the session log's factory and by the worker, and import only the session log's own config.
+    ("agent_executor.config", ["agent_executor.session_log.config"], False),
     ("testkit", PACKAGES, True),  # test support may reach everything
 ]
 

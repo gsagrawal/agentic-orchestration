@@ -1,0 +1,153 @@
+"""The session log's building blocks that need no database."""
+import os
+from pathlib import Path
+
+import pytest
+
+from agent_executor.session_log.blobs import LocalBlobStore
+from agent_executor.session_log.config import SessionLogConfig
+from agent_executor.session_log.crypto import Cipher, SharedKeyProvider
+from agent_executor.session_log.models import Entry, Kind, ModelReplyPayload, ToolRequestPayload, ToolResultPayload, check_id, seq_for
+from agent_executor.session_log.scrub import REDACTED, scrub, scrub_text
+
+
+def test_seq_is_deterministic_and_ordered_within_a_step():
+    assert seq_for(0, Kind.MODEL_REPLY) < seq_for(0, Kind.TOOL_REQUEST) < seq_for(0, Kind.TOOL_RESULT) < seq_for(1, Kind.MODEL_REPLY)
+    assert seq_for(3, Kind.TOOL_RESULT) == seq_for(3, Kind.TOOL_RESULT)
+
+
+@pytest.mark.parametrize("bad", ["", "a/b", "..", "a b", "x" * 201, "a\nb"])
+def test_unsafe_ids_are_refused(bad):
+    with pytest.raises(ValueError):
+        check_id("tenant", bad)
+    with pytest.raises(ValueError):
+        Entry(bad, "s", 0, Kind.MODEL_REPLY, 1, REPLY)
+
+
+REPLY = ModelReplyPayload(action={"do": "finish"})
+
+
+def test_entry_needs_a_valid_step_and_attempt():
+    with pytest.raises(ValueError):
+        Entry("t", "s", -1, Kind.MODEL_REPLY, 1, REPLY)
+    with pytest.raises(ValueError):
+        Entry("t", "s", 0, Kind.MODEL_REPLY, 0, REPLY)
+
+
+def test_an_entry_must_carry_the_payload_of_its_kind():
+    request = ToolRequestPayload(tool="lookup", args={"q": "x"}, key="s:0")
+    Entry("t", "s", 0, Kind.TOOL_REQUEST, 1, request)  # fine
+    with pytest.raises(ValueError, match="needs a ToolRequestPayload"):
+        Entry("t", "s", 0, Kind.TOOL_REQUEST, 1, REPLY)
+    with pytest.raises(ValueError):
+        Entry("t", "s", 0, Kind.TOOL_RESULT, 1, {"status": "ok"})  # a bare dict is not a payload
+
+
+def test_payload_models_check_what_is_written_and_read_back():
+    assert ToolResultPayload(status="ok", value={"a": 1}).model_dump(mode="json") == {"status": "ok", "value": {"a": 1}}
+    with pytest.raises(ValueError):
+        ToolRequestPayload(tool="lookup", args="not a dict", key="k")  # wrong type
+    with pytest.raises(ValueError):
+        ModelReplyPayload(action={}, surprise=1)  # unknown field
+    with pytest.raises(ValueError):
+        REPLY.action = {}  # frozen
+
+
+@pytest.mark.parametrize("secret", [
+    "Authorization: Bearer abcdef1234567890", "key AKIAABCDEFGHIJKLMNOP end", "token ghp_abcdefghijklmnopqrstuvwx",
+    "sk-abcdefghijklmnopqrstuvwxyz", "api_key=hunter22hunter", 'password: "swordfish123"',
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==", "bearer eyJhbGciOiJIUzI1NiJ9.abc123", 'password = "my secret pass"', "token: 'two words'",
+])
+def test_scrub_removes_secrets(secret):
+    cleaned = scrub_text(f"output: {secret}")
+    assert REDACTED in cleaned
+    for part in ("abcdef1234567890", "AKIAABCDEFGHIJKLMNOP", "hunter22hunter", "swordfish123", "MIIabc", "dXNlcjpwYXNzd29yZA", "secret pass", "two words"):
+        assert part not in cleaned
+
+
+def test_scrub_does_not_mangle_ordinary_words_and_catches_secret_keys():
+    prose = "Using basic authentication with bearer authentication, the basic configuration is fine"
+    assert scrub_text(prose) == prose
+    assert scrub({"api_key": "abc", "headers": {"Authorization": "x y"}, "count": 3, "note": "ok", "token": "",
+                  "access_token": "zzz", "token_count": 1234, "tokens_used": 5}) == {
+        "api_key": REDACTED, "headers": {"Authorization": REDACTED}, "count": 3, "note": "ok", "token": "",
+        "access_token": REDACTED, "token_count": 1234, "tokens_used": 5}
+
+
+def test_scrub_keeps_the_name_and_leaves_ordinary_text_alone():
+    assert scrub_text("api_key=hunter22hunter") == f"api_key={REDACTED}"
+    assert scrub_text("ls -la /tmp and the weather is fine") == "ls -la /tmp and the weather is fine"
+    assert scrub({"a": ["x api_key=abcd1234", 5, None], "b": {"c": "ok"}}) == {"a": [f"x api_key={REDACTED}", 5, None], "b": {"c": "ok"}}
+
+
+def make_cipher() -> Cipher:
+    return Cipher(SharedKeyProvider(os.urandom(32)))
+
+
+def test_cipher_round_trips_and_binds_the_tenant():
+    cipher = make_cipher()
+    key_id, blob = cipher.encrypt("acme", b"secret text")
+    assert b"secret text" not in blob
+    assert cipher.decrypt("acme", key_id, blob) == b"secret text"
+    with pytest.raises(ValueError):  # the same row under another tenant's id does not decrypt
+        cipher.decrypt("globex", key_id, blob)
+    with pytest.raises(KeyError):
+        cipher.decrypt("acme", "other-key", blob)
+    key_id, placed = cipher.encrypt("acme", b"x", "s1/4")
+    assert cipher.decrypt("acme", key_id, placed, "s1/4") == b"x"
+    with pytest.raises(ValueError):  # the same tenant, but moved to another session or position
+        cipher.decrypt("acme", key_id, placed, "s2/4")
+    with pytest.raises(ValueError):
+        cipher.decrypt("acme", key_id, placed, "s1/8")
+    tampered = blob[:-1] + bytes([blob[-1] ^ 1])
+    with pytest.raises(ValueError):
+        cipher.decrypt("acme", key_id, tampered)
+
+
+def test_two_encryptions_of_the_same_text_differ():
+    cipher = make_cipher()
+    assert cipher.encrypt("t", b"x")[1] != cipher.encrypt("t", b"x")[1]
+
+
+def test_the_shared_key_provider_needs_32_bytes():
+    with pytest.raises(ValueError):
+        SharedKeyProvider(b"short")
+    assert SharedKeyProvider(os.urandom(32)).current("t")[0] == "shared-1"
+
+
+async def test_blob_store_round_trip_delete_and_traversal(tmp_path):
+    store = LocalBlobStore(str(tmp_path / "blobs"))
+    await store.put("acme/s1/4-1", b"one")
+    await store.put("acme/s1/8-1", b"two")
+    await store.put("acme/s2/4-1", b"three")
+    await store.put("acme/s1/4-1abc", b"sibling")
+    assert await store.get("acme/s1/4-1") == b"one"
+    await store.delete("acme/s1/4-1")
+    await store.delete("acme/s1/4-1")  # already gone: not an error
+    assert await store.delete_prefix("acme/s1/") == 2  # a plain string prefix: both remaining blobs of the session
+    assert await store.delete_prefix("acme/s1/") == 0
+    await store.put("acme/s3/5-1-ab", b"x")
+    await store.put("acme/s3/5-1-abcdef", b"y")
+    assert await store.delete_prefix("acme/s3/5-1-ab") == 2 and await store.delete_prefix("acme/s3/5-1-ab") == 0  # true prefix semantics
+    assert await store.get("acme/s2/4-1") == b"three"
+    for bad in ("../escape", "acme/../../escape"):
+        with pytest.raises(ValueError):
+            await store.put(bad, b"x")
+
+
+def test_config_file_is_loaded_and_checked(tmp_path):
+    cfg = SessionLogConfig.load()  # the shipped agent_executor/session_log/session_log.toml
+    assert Path(cfg.blob_dir).is_absolute()  # the same folder wherever a process is started from
+    assert cfg.payload_threshold_bytes == 65536 and cfg.default_retention_days == 30 and cfg.unclosed_grace_days == 14
+    custom = tmp_path / "c.toml"
+    custom.write_text("[payload]\nthreshold_bytes = 100\n[retention]\ndefault_days = 7\n[retention.tenants]\nacme = 90\n")
+    cfg = SessionLogConfig.load(custom)
+    assert cfg.payload_threshold_bytes == 100 and cfg.retention_days("acme") == 90 and cfg.retention_days("other") == 7
+    custom.write_text("[payload]\nthreshold_bytes = 0\n")
+    with pytest.raises(ValueError):
+        SessionLogConfig.load(custom)
+    custom.write_text("[retention.tenants]\nacme = 0\n")
+    with pytest.raises(ValueError):
+        SessionLogConfig.load(custom)
+    assert SessionLogConfig().retention_days("x") == 30

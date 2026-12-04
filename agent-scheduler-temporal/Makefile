@@ -1,4 +1,4 @@
-.PHONY: test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
+.PHONY: db-start db-stop db-migrate purge-session-log test test-integration demo demo-single demo-hitl demo-reject demo-stop demo-messages demo-kill demo-zombie demo-hang demo-waiting demo-active bench \
 	servers-start servers-stop temporal-start temporal-stop executor-start executor-stop manager-start manager-stop
 
 # Python to use: the project's .venv if there is one.
@@ -115,3 +115,17 @@ demo:
 # Throughput and worker-death-to-resume measurements, printed as markdown. Takes several minutes.
 bench:
 	$(PY) -m scripts.bench
+
+# ---- databases (Docker) ------------------------------------------------------------------------------
+# Postgres for the session log on localhost:5433. Run `make db-migrate` once after the first start.
+SESSION_LOG_OWNER_DSN := postgresql://postgres:dev@localhost:5433/session_log
+db-start:
+	docker compose up -d --wait session-log-db
+db-stop:
+	docker compose down
+# To run the executor with the session log on, export SESSION_LOG_DSN and SESSION_LOG_KEY first (see README).
+db-migrate:
+	SESSION_LOG_MIGRATE_DSN=$(SESSION_LOG_OWNER_DSN) $(PY) -m alembic -c agent_executor/session_log/alembic.ini upgrade head
+# Deletes sessions past their retention. Needs SESSION_LOG_RETENTION_DSN (the retention role) in the environment.
+purge-session-log:
+	$(PY) -m agent_executor.session_log.purge

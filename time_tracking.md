@@ -29,6 +29,7 @@ High-level, one row per working session — not per topic or per message.
 | 2026-12-01 | — | — | 30 min | More code reviews, demos and cleanup |
 | 2026-12-01 | — | — | 15 min | Final review of the code and design, and minor edits |
 | 2026-12-01 | — | — | 15 min | Design doc cleanup |
+| 2026-12-01 | — | — | 30 min | Discussion on the database for the session log and the audit log (scale from the design, retention, Kafka and a separate writer, Postgres first with a Parquet archive later, session log kept independent of Temporal) → [database-design.md](database-design.md) → kicked off the agent work to build the session log and the audit pipeline (publisher, Postgres writer, Kafka) as four pull requests |
 
 ## How to use this
 

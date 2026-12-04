@@ -24,6 +24,7 @@ class ModelRequest:
     history: list[dict]
     script: list[dict]
     loop: bool
+    tenant: str = ""  # for the session log (row-level isolation); required when a session log is configured
 
 
 @dataclass
@@ -32,6 +33,13 @@ class ToolCall:
     step: int
     tool: str
     args: dict
+    tenant: str = ""
+
+
+@dataclass
+class SessionEnd:
+    session_id: str
+    tenant: str
 
 
 @dataclass

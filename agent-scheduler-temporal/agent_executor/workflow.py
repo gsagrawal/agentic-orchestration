@@ -17,7 +17,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from agent_executor.activities import Activities
-    from agent_executor.models import HEARTBEAT_TIMEOUT_S, TOOL_MAX_ATTEMPTS, HumanRequest, ModelRequest, ToolCall
+    from agent_executor.models import HEARTBEAT_TIMEOUT_S, TOOL_MAX_ATTEMPTS, HumanRequest, ModelRequest, SessionEnd, ToolCall
     from shared.contract import (
         QUERY_COUNTERS, QUERY_HISTORY, QUERY_OPEN_STEP, SIGNAL_MESSAGE, SIGNAL_STOP, UPDATE_REJECT, UPDATE_REPLY,
         WORKFLOW_NAME, Counters, MessageSignal, RejectUpdate, ReplyUpdate, SessionInput, SessionResult, SessionState,
@@ -28,6 +28,8 @@ RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=time
 # A tool call retries infrastructure errors only, a bounded number of times (see models.TOOL_MAX_ATTEMPTS).
 # A tool error (bad arguments, the tool itself) is not an exception here: the activity returns it as a result.
 TOOL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10), maximum_attempts=TOOL_MAX_ATTEMPTS)
+# Closing the session log is bookkeeping: a few tries, then give up rather than hold a finished session open.
+CLOSE_LOG_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10), maximum_attempts=5)
 MODEL_TIMEOUT = timedelta(seconds=60)
 SHORT_TIMEOUT = timedelta(seconds=30)
 SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps are gone."
@@ -120,6 +122,7 @@ class AgentSession:
         first_step_of_run = step
         status = "finished"
         continuing = False
+        evicted = False
         try:
             while True:
                 history.extend(self._inbox)  # step boundary: messages become visible to the model
@@ -147,7 +150,7 @@ class AgentSession:
                     ))
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
-                    ModelRequest(inp.session_id, step, history, agent.script, agent.loop),
+                    ModelRequest(inp.session_id, step, history, agent.script, agent.loop, inp.tenant),
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
                 )
@@ -191,7 +194,7 @@ class AgentSession:
                     try:
                         result = await workflow.execute_activity_method(
                             Activities.run_tool,
-                            ToolCall(inp.session_id, step, spec.name, action.get("args", {})),
+                            ToolCall(inp.session_id, step, spec.name, action.get("args", {}), inp.tenant),
                             start_to_close_timeout=timedelta(seconds=spec.timeout_s),
                             heartbeat_timeout=timedelta(seconds=HEARTBEAT_TIMEOUT_S),
                             retry_policy=TOOL_RETRY,
@@ -209,12 +212,29 @@ class AgentSession:
                         self._counters.tool_errors += 1
                     history.append({"role": "tool", "step": step, "tool": spec.name, **result})
                 step += 1
+        except GeneratorExit:
+            # The workflow object is being garbage collected, so nothing can be awaited. (When the SDK evicts a workflow it
+            # ignores any command issued meanwhile, so the cleanup below is harmless there.)
+            evicted = True
+            raise
         finally:
-            if sandbox_used and not continuing:
-                await workflow.execute_activity_method(
-                    Activities.stop_sandbox, inp.session_id,
-                    start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
-                )
+            try:
+                if sandbox_used and not continuing and not evicted:
+                    await workflow.execute_activity_method(
+                        Activities.stop_sandbox, inp.session_id,
+                        start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
+                    )
+            finally:  # whatever happened to the sandbox, the log's retention clock must still start
+                if not continuing and not evicted and workflow.patched("close-session-log"):
+                    # A no-op when no session log is configured. `patched`: a session started before this existed
+                    # replays without the extra activity.
+                    try:
+                        await workflow.execute_activity_method(
+                            Activities.close_session_log, SessionEnd(inp.session_id, inp.tenant),
+                            start_to_close_timeout=SHORT_TIMEOUT, retry_policy=CLOSE_LOG_RETRY,
+                        )
+                    except ActivityError:
+                        pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
     @staticmethod

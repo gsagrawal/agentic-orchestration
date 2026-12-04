@@ -1,0 +1,19 @@
+# Session log settings (docs/database-design.md, DB-3). Secrets are not here: see SESSION_LOG_DSN and SESSION_LOG_KEY.
+
+[payload]
+# An entry body larger than this many bytes is stored in the object store; the database row keeps a pointer.
+threshold_bytes = 65536
+
+[retention]
+# Days an entry is kept after its session ends. Per-tenant overrides below.
+default_days = 30
+# A session whose workflow was killed never closes; it is purged this many days after the period above,
+# counted from its start. Keep it longer than the longest session (the active limit, 7 days by default).
+unclosed_session_grace_days = 14
+
+[retention.tenants]
+# acme = 90
+
+[blobs]
+# Folder of the local stand-in for the object store.
+dir = ".run/blobs"
