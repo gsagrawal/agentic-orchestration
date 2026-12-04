@@ -67,9 +67,11 @@ down for five tries the call is **not** made and the model is told "audit unavai
 recorded too.
 
 The stream is behind the `AuditPublisher` interface (`audit/publisher.py`). The only implementation so far is a fake that
-appends one JSON line per event to a file; turn it on with `AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start`.
+appends one JSON line per event to a file; turn it on with `make executor-stop; AUDIT_FAKE_FILE=.run/audit.jsonl make executor-start` (stop an
+executor that `make servers-start` already started first: `executor-start` leaves a running one alone, and it would keep running unaudited).
 Without it the executor runs unaudited and says so in its log; with `AUDIT_REQUIRED=1` (the setting for a real deployment) a worker
-without a publisher refuses to start.
+without a publisher refuses to start. That check only says a publisher is configured: the file fake is a stand-in, not the replicated
+broker the design calls for (DB-1), so a worker using it is not audit-enforcing in the sense the design means. Only a durable broker is.
 A separate service that stores the events in Postgres, and a Kafka publisher, come next
 ([docs/database-design.md](docs/database-design.md), DB-1 and DB-2).
 

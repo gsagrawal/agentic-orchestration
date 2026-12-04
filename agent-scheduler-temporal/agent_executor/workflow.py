@@ -36,6 +36,9 @@ CLOSE_LOG_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_int
 # The audit entry before a tool call: bounded, because past the limit the call is refused ("audit unavailable"), not held forever.
 AUDIT_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=10),
                           maximum_attempts=AUDIT_MAX_ATTEMPTS, non_retryable_error_types=["BadAuditEvent"])
+# How long the audit activity may wait for a worker to start it. The retry limit and the start-to-close timeout bound only the attempts that
+# start; with no worker taking the task (none running, or none that has the activity), this is what makes the call end as "audit unavailable".
+AUDIT_SCHEDULE_TO_START = timedelta(seconds=60)
 AUDIT_UNAVAILABLE = "audit unavailable: the call was not made"
 AUDIT_INVALID = "no valid audit entry can be made for this call: the call was not made"
 MODEL_TIMEOUT = timedelta(seconds=60)
@@ -274,7 +277,7 @@ class AgentSession:
                 Activities.audit_tool_call,
                 AuditCall(inp.session_id, inp.tenant, inp.user, inp.agent.agent_id, inp.agent.version, step, str(tool), args,
                           decision, workflow.now().isoformat(), reason),
-                start_to_close_timeout=SHORT_TIMEOUT, retry_policy=AUDIT_RETRY,
+                start_to_close_timeout=SHORT_TIMEOUT, schedule_to_start_timeout=AUDIT_SCHEDULE_TO_START, retry_policy=AUDIT_RETRY,
             )
             return "ok"
         except ActivityError as e:
