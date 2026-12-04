@@ -49,15 +49,19 @@ class EventSource(Protocol):
 # A record (one line) larger than this is not an event we produce (the arguments are cut far below it): it is set aside as a dead letter, and it is
 # read in bounded pieces, never loaded whole, so a runaway line cannot exhaust the writer's memory.
 MAX_RECORD_BYTES = 256 * 1024
-TAIL_BYTES = 64  # how much of the consumed file, ending at the stored offset, the position remembers a checksum of
+TAIL_BYTES = 64  # past PREFIX_CHECK_BYTES, how much of the consumed file (ending at the stored offset) the position's checksum covers
+# Up to this much consumed file, the position's checksum covers ALL of it, so a rewrite anywhere in the consumed part is noticed, not only at its
+# end. It is read again on every poll (cheap at this size), which is why it has a limit; past it only the last TAIL_BYTES are checked. This file
+# source is a development stand-in: the durable guarantee comes from Kafka, not from checking a file.
+PREFIX_CHECK_BYTES = 16 * 1024 * 1024
 DEAD_LETTER_TEXT = 10_000  # the most of a bad record (or of an error message) that is kept
 
 
 class FileSource:
     """Reads the JSON-lines file that fakes.audit_publisher.FileAuditPublisher writes. The position is `inode:offset:checksum`: where the
-    consumed part of the file ends, and a checksum of the last bytes before that point, so a file that was truncated in place and has grown
-    back past the offset (a newline at the old boundary would satisfy a bare offset check) is noticed. A last line without its newline is a
-    write in progress and is left for the next read."""
+    consumed part of the file ends, and a checksum of that consumed part (all of it up to PREFIX_CHECK_BYTES, else its last bytes), so a file
+    that was truncated in place and rewritten, then grew back past the offset, is noticed. A last line without its newline is a write in
+    progress and is left for the next read."""
 
     def __init__(self, path: str):
         self.path = os.path.abspath(path)
@@ -79,10 +83,9 @@ class FileSource:
                 raise SourceFatal(f"{self.path} is smaller ({stat.st_size}) than the stored position ({start}): it was truncated")
             batch, offset = Batch(), start
             if start:
-                tail = self._tail(f, start)
-                if not tail.endswith(b"\n"):  # a position is always just after a newline
+                if self._last_byte(f, start) != b"\n":  # a position is always just after a newline
                     raise SourceFatal(f"{self.path}: the stored position {start} is not at the start of a line")
-                if stored_crc is not None and zlib.crc32(tail) != stored_crc:
+                if stored_crc is not None and self._checksum(f, start) != stored_crc:
                     raise SourceFatal(f"{self.path}: the bytes before the stored position {start} are not the ones that were read (the file was truncated and rewritten?)")
             f.seek(start)
             while len(batch) < max_events:
@@ -113,7 +116,7 @@ class FileSource:
                 except (ValueError, TypeError, KeyError, RecursionError) as e:  # bad JSON, a missing field, an invalid value, absurd nesting
                     batch.dead_letters.append(DeadLetter(here, text[:DEAD_LETTER_TEXT], f"{type(e).__name__}: {e}"[:DEAD_LETTER_TEXT]))
             if offset != start:
-                batch.next_position = f"{stat.st_ino}:{offset}:{zlib.crc32(self._tail(f, offset))}"
+                batch.next_position = f"{stat.st_ino}:{offset}:{self._checksum(f, offset)}"
             return batch
 
     @staticmethod
@@ -127,11 +130,24 @@ class FileSource:
         return int(parts[0]), int(parts[1]), int(parts[2])
 
     @staticmethod
-    def _tail(f, end: int) -> bytes:
-        """The last TAIL_BYTES (or fewer) of the file before `end`."""
-        n = min(end, TAIL_BYTES)
-        f.seek(end - n)
-        return f.read(n)
+    def _last_byte(f, end: int) -> bytes:
+        f.seek(end - 1)
+        return f.read(1)
+
+    @staticmethod
+    def _checksum(f, end: int) -> int:
+        """CRC-32 of the consumed part of the file, [0, end): all of it if it is small enough, otherwise its last TAIL_BYTES."""
+        if end > PREFIX_CHECK_BYTES:
+            f.seek(end - TAIL_BYTES)
+            return zlib.crc32(f.read(TAIL_BYTES))
+        f.seek(0)
+        crc, left = 0, end
+        while left:
+            chunk = f.read(min(left, 1024 * 1024))
+            if not chunk:
+                break
+            crc, left = zlib.crc32(chunk, crc), left - len(chunk)
+        return crc
 
     @staticmethod
     def _skip_rest_of_line(f, already: int) -> int | None:

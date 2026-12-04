@@ -227,3 +227,33 @@ def test_an_older_position_without_a_checksum_is_still_understood(path):
     src = FileSource(path)
     ino, offset, _ = src.read(None, 10).next_position.split(":")
     assert len(src.read(f"{ino}:{offset}", 10).events) == 0  # at the end already, and accepted without the checksum
+
+
+def test_a_rewrite_of_the_consumed_part_is_noticed_even_when_the_end_of_it_is_unchanged(path):
+    pub = FileAuditPublisher(path)
+    for n in range(2):  # records A and B are consumed
+        pub.publish(event(n))
+    src = FileSource(path)
+    position = src.read(None, 10).next_position
+    old = open(path, "rb").read()
+    first_line, rest = old.split(b"\n", 1)
+    changed_first = first_line.replace(b'"user":"u1"', b'"user":"u2"')  # A is replaced by an equal-length C; B is left exactly as it was
+    assert len(changed_first) == len(first_line)
+    with open(path, "r+b") as f:
+        f.truncate(0)
+    with open(path, "ab") as f:
+        f.write(changed_first + b"\n" + rest + event(2).to_json().encode() + b"\n")  # then a new record D
+    with pytest.raises(SourceFatal, match="not the ones that were read"):  # a checksum of only the last bytes would have passed this
+        src.read(position, 10)
+
+
+def test_normal_appends_keep_the_checksum_valid(path):
+    pub = FileAuditPublisher(path)
+    src = FileSource(path)
+    position, seen = None, []
+    for n in range(5):
+        pub.publish(event(n))
+        batch = src.read(position, 10)
+        seen += [e.step for e in batch.events]
+        position = batch.next_position or position
+    assert seen == [0, 1, 2, 3, 4]
