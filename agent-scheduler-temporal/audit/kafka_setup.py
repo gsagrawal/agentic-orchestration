@@ -5,16 +5,22 @@ For a real cluster use --replication 3 --min-insync-replicas 2: with acks=all th
 "on more than one machine"."""
 import argparse
 
-from confluent_kafka.admin import AdminClient, NewTopic
+from confluent_kafka.admin import AdminClient, ConfigResource, NewTopic
 
 from audit.kafka_config import KafkaSettings
 
 WEEK_MS = 7 * 24 * 3600 * 1000  # the stream only needs to outlive the writer's lag; the archive (later) keeps the long term
 
 
-def ensure_topic(settings: KafkaSettings, partitions: int, replication: int, min_insync: int, retention_ms: int = WEEK_MS) -> bool:
-    """Returns True if it created the topic, False if it already existed."""
-    admin = AdminClient({"bootstrap.servers": settings.bootstrap, **settings.extra})
+class TopicSettingsMismatch(Exception):
+    """The topic exists, but not with the settings that make the audit stream safe. Carries what is wrong."""
+
+
+def ensure_topic(settings: KafkaSettings, partitions: int, replication: int, min_insync: int, retention_ms: int = WEEK_MS, admin=None) -> bool:
+    """Returns True if it created the topic, False if it already existed with settings at least as safe as asked for. Raises
+    TopicSettingsMismatch if it exists with weaker ones (fewer replicas, a lower min.insync.replicas, shorter retention, or compaction, which
+    deletes events): `create` would otherwise report success and leave an acknowledgement meaning less than the deployment thinks."""
+    admin = admin or AdminClient({"bootstrap.servers": settings.bootstrap, **settings.extra})
     topic = NewTopic(settings.topic, num_partitions=partitions, replication_factor=replication,
                      config={"min.insync.replicas": str(min_insync), "retention.ms": str(retention_ms), "cleanup.policy": "delete"})
     (future,) = admin.create_topics([topic], operation_timeout=30).values()
@@ -22,9 +28,33 @@ def ensure_topic(settings: KafkaSettings, partitions: int, replication: int, min
         future.result(timeout=60)
         return True
     except Exception as e:
-        if "TOPIC_ALREADY_EXISTS" in str(e):
-            return False
-        raise
+        if "TOPIC_ALREADY_EXISTS" not in str(e):
+            raise
+    problems = existing_topic_problems(admin, settings.topic, replication, min_insync, retention_ms)
+    if problems:
+        raise TopicSettingsMismatch(f"topic {settings.topic} exists but: " + "; ".join(problems))
+    return False
+
+
+def existing_topic_problems(admin, topic: str, replication: int, min_insync: int, retention_ms: int) -> list[str]:
+    """What is weaker on an existing topic than the settings asked for (empty: nothing)."""
+    problems = []
+    resource = ConfigResource(ConfigResource.Type.TOPIC, topic)
+    (config_future,) = admin.describe_configs([resource]).values()
+    config = {name: entry.value for name, entry in config_future.result(timeout=60).items()}
+    have_isr = int(config.get("min.insync.replicas") or 1)
+    if have_isr < min_insync:
+        problems.append(f"min.insync.replicas is {have_isr}, wanted at least {min_insync}")
+    have_retention = int(config.get("retention.ms") or 0)
+    if 0 <= have_retention < retention_ms:  # -1 is "keep for ever", which is fine
+        problems.append(f"retention.ms is {have_retention}, wanted at least {retention_ms}")
+    if "compact" in (config.get("cleanup.policy") or "delete"):
+        problems.append(f"cleanup.policy is {config.get('cleanup.policy')!r}: compaction deletes events, wanted 'delete'")
+    meta = admin.list_topics(topic=topic, timeout=30).topics[topic]
+    fewest = min((len(p.replicas) for p in meta.partitions.values()), default=0)
+    if fewest < replication:
+        problems.append(f"a partition has {fewest} replica(s), wanted {replication} (the replication factor cannot be changed by configuration)")
+    return problems
 
 
 if __name__ == "__main__":
@@ -36,5 +66,8 @@ if __name__ == "__main__":
     settings = KafkaSettings.from_env()
     if settings is None:
         raise SystemExit("AUDIT_KAFKA_BOOTSTRAP is not set")
-    created = ensure_topic(settings, args.partitions, args.replication, args.min_insync_replicas)
-    print(f"topic {settings.topic}: {'created' if created else 'already exists'}")
+    try:
+        created = ensure_topic(settings, args.partitions, args.replication, args.min_insync_replicas)
+    except TopicSettingsMismatch as e:
+        raise SystemExit(f"{e}")
+    print(f"topic {settings.topic}: {'created' if created else 'already exists, with settings at least as safe as asked for'}")
