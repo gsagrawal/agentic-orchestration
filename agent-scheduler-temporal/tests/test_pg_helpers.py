@@ -18,3 +18,10 @@ def test_a_service_role_gets_its_own_password_from_the_environment_never_the_adm
     monkeypatch.setenv("TEST_PG_PASSWORD_AUDIT_WRITER", "w:r/it er")
     url = pg.with_user(admin, "audit_writer", "t_1")
     assert url == "postgresql://audit_writer:w%3Ar%2Fit%20er@db.example:5432/t_1" and "adminpw" not in url
+
+
+def test_a_service_role_url_keeps_the_connection_options_but_not_the_administrators_login(monkeypatch):
+    monkeypatch.delenv("TEST_PG_PASSWORD_AUDIT_WRITER", raising=False)
+    admin = "postgresql://admin:adminpw@localhost/postgres?port=5434&sslmode=require&password=adminpw&passfile=/home/a/.pgpass"
+    url = pg.with_user(admin, "audit_writer", "t_1")
+    assert url == "postgresql://audit_writer@localhost/t_1?port=5434&sslmode=require"  # the same server, none of the administrator's credentials

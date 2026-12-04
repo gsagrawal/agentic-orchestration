@@ -89,7 +89,8 @@ def test_the_writer_process_exits_non_zero_when_its_source_needs_a_person(audit_
         assert wait_for(lambda: count(owner) == 1)
         open(path, "wb").close()  # truncated while it runs
         assert proc.wait(timeout=20) == 1  # it stopped, loudly, instead of staying up and storing nothing
-        assert "needs a person" in proc.stderr.read() or "audit writer stopped" in proc.stderr.read()
+        err = proc.stderr.read()  # once: a second read() of the same pipe returns nothing
+        assert "needs a person" in err or "audit writer stopped" in err
     finally:
         if proc.poll() is None:
             proc.kill()

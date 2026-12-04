@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -80,6 +80,9 @@ def run_script(admin_dsn: str, path: Path) -> None:
                     pass
 
 
+ADMIN_ONLY_OPTIONS = {"user", "password", "passfile", "service", "sslpassword", "sslkey", "sslcert"}
+
+
 def with_database(dsn: str, dbname: str) -> str:
     """The same connection string (user, password, host, options) pointed at another database. Needs the URL form of a DSN."""
     parts = urlsplit(dsn)
@@ -92,10 +95,14 @@ def with_user(dsn: str, user: str, dbname: str) -> str:
     """A connection string for a service's own role. Its password, if the server wants one, comes from TEST_PG_PASSWORD_<ROLE> (for example
     TEST_PG_PASSWORD_AUDIT_WRITER); with none set the connection has no password, which is right for the throwaway trust-authenticated cluster.
     The administrator's password is never reused: the roles have their own."""
-    base = dsn.split("@", 1)[1].split("/", 1)[0]
+    parts = urlsplit(dsn)
+    host_port = parts.netloc.rsplit("@", 1)[-1]
+    # Connection options stay (port=, sslmode=, connect_timeout=...) so the role reaches the same server; anything that is the administrator's
+    # own credential or login does not.
+    keep = [(k, v) for k, v in parse_qsl(parts.query) if k not in ADMIN_ONLY_OPTIONS]
     password = os.environ.get(f"TEST_PG_PASSWORD_{user.upper()}")
     login = f"{user}:{quote(password, safe='')}" if password else user
-    return f"postgresql://{login}@{base}/{dbname}"
+    return urlunsplit(("postgresql", f"{login}@{host_port}", f"/{dbname}", urlencode(keep), ""))
 
 
 @contextmanager
