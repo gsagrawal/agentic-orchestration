@@ -346,3 +346,90 @@ def test_a_writer_whose_source_needs_a_person_stops_instead_of_retrying_for_ever
     with pytest.raises(SourceFatal):
         writer.run_forever(threading.Event())
     store.close()
+
+
+def test_a_field_too_long_for_an_index_entry_is_set_aside_beforehand(audit_db, store):
+    import os as _os
+
+    huge = dataclasses.replace(event(1), agent_id=_os.urandom(3000).hex())  # 6000 characters that do not compress
+    assert store.write_batch(SRC, [event(0), huge, event(2)], "9", [], positions=["0", "10", "20"]) == 2
+    (letter,) = rows(audit_db[0], "SELECT position || '|' || error FROM audit_dead_letters")
+    assert letter.startswith("10|") and "too long to index" in letter
+    assert store.verify_chain("acme") == []
+
+
+def test_an_index_size_refusal_the_checks_missed_is_still_recovered_event_by_event(audit_db, store, monkeypatch):
+    import audit_writer.store as module
+
+    real = store._store_events
+
+    def refuse_one(conn, good, careful):
+        if not careful:
+            raise psycopg.errors.ProgramLimitExceeded("index row size exceeds the maximum")  # SQLSTATE 54000, an OperationalError to psycopg
+        return real(conn, good, careful)
+
+    monkeypatch.setattr(store, "_store_events", refuse_one)
+    assert store.write_batch(SRC, [event(0), event(1)], "9", []) == 2  # the first attempt failed, the careful one stored both
+    assert issubclass(psycopg.errors.ProgramLimitExceeded, psycopg.OperationalError) and module.REFUSED_BY_THE_DATA
+
+
+def test_a_body_whose_time_is_not_a_time_is_reported_not_a_crash(audit_db, store):
+    store.write_batch(SRC, [event(n) for n in range(3)], "9", [])
+    with psycopg.connect(audit_db[0]) as conn:
+        conn.execute("UPDATE audit_events SET body = replace(body, '2026-01-01T10:00:01+00:00', 'invalid') WHERE event_id = 'acme-s:1:executor.authorize'")
+    problems = store.verify_chain("acme")  # returns its findings instead of raising
+    assert any("not a valid event" in p for p in problems) and any("hash does not match" in p for p in problems)
+
+
+def test_a_body_nested_beyond_the_recursion_limit_is_reported_not_a_crash(audit_db, store):
+    store.write_batch(SRC, [event(n) for n in range(3)], "9", [])
+    with psycopg.connect(audit_db[0]) as conn:
+        conn.execute("UPDATE audit_events SET body = repeat('[', 100000) WHERE event_id = 'acme-s:1:executor.authorize'")
+    problems = store.verify_chain("acme")  # the findings come back, including the hash mismatch
+    assert any("not a valid event" in p for p in problems) and any("hash does not match" in p for p in problems)
+
+
+def test_a_stale_writer_cannot_overwrite_a_newer_checkpoint(audit_db, store):
+    from audit_writer.store import PositionConflict
+
+    assert store.write_batch(SRC, [event(0)], "10", [], expected_position=None) == 1  # the first batch: nothing was stored when it was read
+    assert store.position(SRC) == "10"
+    # Two writers read from "10". The first stores its batch and moves the position on.
+    assert store.write_batch(SRC, [event(1)], "20", [], expected_position="10") == 1
+    # The second, slower one still believes the position is "10": its batch and its checkpoint are refused, and nothing of it is stored.
+    with pytest.raises(PositionConflict):
+        store.write_batch(SRC, [event(2), event(3)], "15", [], expected_position="10")
+    assert store.position(SRC) == "20"  # the newer checkpoint stands
+    assert rows(audit_db[0]) == ["acme-s:0:executor.authorize", "acme-s:1:executor.authorize"]  # the stale batch was rolled back, events too
+    assert store.verify_chain("acme") == []
+
+
+def test_two_writers_that_both_believe_nothing_is_stored_cannot_both_store(audit_db, store):
+    from audit_writer.store import PositionConflict
+
+    assert store.write_batch(SRC, [event(0)], "10", [], expected_position=None) == 1
+    with pytest.raises(PositionConflict):
+        store.write_batch(SRC, [event(1)], "10", [], expected_position=None)  # it also started from "nothing", but something is there now
+
+
+def test_the_writer_stops_when_another_writer_has_moved_the_position(audit_db, tmp_path):
+    from audit_writer.sources import FileSource
+    from audit_writer.store import PositionConflict
+
+    path = str(tmp_path / "audit.jsonl")
+    pub = FileAuditPublisher(path)
+    pub.publish(event(0))
+    store = PostgresAuditStore(audit_db[1])
+    writer = AuditWriter(FileSource(path), store)
+    real_read = writer._source.read
+
+    def read_then_another_writer_stores(position, max_events):
+        batch = real_read(position, max_events)
+        store.write_batch(writer._source.source_id, [], "somewhere-else", [])  # the other writer moves the position meanwhile
+        return batch
+
+    writer._source.read = read_then_another_writer_stores
+    with pytest.raises(PositionConflict):  # run_forever does not retry this for ever: it stops, loudly
+        writer.run_forever(threading.Event())
+    assert rows(audit_db[0]) == []  # and the batch it had read was not stored
+    store.close()

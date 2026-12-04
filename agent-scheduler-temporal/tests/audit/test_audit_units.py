@@ -1,6 +1,7 @@
 """The audit event and the file fake."""
 import json
 import multiprocessing
+import os
 
 import pytest
 
@@ -116,10 +117,15 @@ def test_a_failed_write_is_taken_back(tmp_path, monkeypatch):
     size = (tmp_path / "audit.jsonl").stat().st_size
     import fakes.audit_publisher as module
 
-    monkeypatch.setattr(module.os, "write", lambda fd, data: len(data) - 5)  # a short write
+    real_write = module.os.write
+
+    def short_write(fd, data):  # the disk takes part of the line: the first bytes really are written, then the call falls short
+        return real_write(fd, data[:-5])
+
+    monkeypatch.setattr(module.os, "write", short_write)
     with pytest.raises(AuditUnavailable):
         pub.publish(event(1))
-    assert (tmp_path / "audit.jsonl").stat().st_size == size  # nothing partial is left behind
+    assert (tmp_path / "audit.jsonl").stat().st_size == size  # the partial bytes were taken back: only a rollback can make this true
 
 
 def test_read_all_skips_a_torn_line_instead_of_failing(tmp_path):
@@ -147,3 +153,59 @@ def test_text_no_store_could_keep_is_cleaned_where_the_event_is_made():
     assert "\x00" not in e.to_json() and e.args["cmd"] == "a\ufffdb" and e.args["k\ufffd"] == ["x?y"]
     assert e.tool == "t\ufffd" and e.reason == "r?"
     e.to_json().encode("utf-8")  # valid text throughout
+
+
+def test_a_new_audit_file_also_has_its_directory_synced(tmp_path, monkeypatch):
+    import fakes.audit_publisher as module
+
+    synced = []
+    real_fsync = module.os.fsync
+    monkeypatch.setattr(module.os, "fsync", lambda fd: (synced.append(module.os.fstat(fd).st_mode), real_fsync(fd))[1])
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"))
+    pub.publish(event(0))  # creates the file: the file and its directory
+    import stat
+
+    assert [stat.S_ISREG(m) for m in synced] == [True, False]  # a regular file, then a directory
+    synced.clear()
+    pub.publish(event(1))  # the file exists now: only the file
+    assert [stat.S_ISREG(m) for m in synced] == [True]
+
+
+def test_a_stalled_lock_holder_makes_publish_give_up_instead_of_waiting_for_ever(tmp_path):
+    import fcntl
+    import time
+
+    path = str(tmp_path / "audit.jsonl")
+    pub = FileAuditPublisher(path, lock_timeout_s=0.3)
+    pub.publish(event(0))
+    holder = os.open(path, os.O_RDWR)  # another live process holds the file lock and has stopped
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        start = time.monotonic()
+        with pytest.raises(AuditUnavailable, match="timed out"):
+            pub.publish(event(1))
+        assert 0.25 < time.monotonic() - start < 3
+    finally:
+        os.close(holder)
+    pub.publish(event(2))  # once it lets go, publishing works again, and the thread lock was not left held
+    assert [e.step for e in pub.read_all()] == [0, 2]
+
+
+def test_a_thread_that_holds_the_publish_lock_too_long_makes_another_give_up(tmp_path):
+    import threading
+
+    pub = FileAuditPublisher(str(tmp_path / "audit.jsonl"), lock_timeout_s=0.2)
+    pub._lock.acquire()  # stands in for a thread stuck inside publish
+    result = []
+    t = threading.Thread(target=lambda: result.append(_try(pub)))
+    t.start()
+    t.join(3)
+    pub._lock.release()
+    assert result == ["gave up"]
+
+
+def _try(pub):
+    try:
+        pub.publish(event(0))
+    except AuditUnavailable:
+        return "gave up"
