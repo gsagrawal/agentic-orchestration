@@ -111,12 +111,13 @@ class Activities:
             except ApplicationError:
                 raise  # stale attempt or ended session
             except Exception as e:
-                # Retried like any infrastructure failure. If the retries run out and the tool service has never seen this
-                # call, the workflow tells the model it was not made (it was not). If an earlier attempt did reach the
-                # tool service (it ran, then the worker died), "not made" would be false, so the error carries another
-                # type and the workflow gives the honest "outcome unknown" answer.
-                seen = await asyncio.to_thread(self._tools.state, key) != "none"
-                raise ApplicationError(f"the session log could not be written: {e!r}", type="SessionLogDown" if seen else LOG_UNAVAILABLE) from e
+                # Retried like any infrastructure failure. If the retries run out the workflow reads the error type. "Not made" is
+                # only true if no attempt can still run the effect: an earlier attempt may be a thread that is on its way to the
+                # tool service and cannot be interrupted. So the tool service checks that it has never seen this call and raises
+                # the fence in the same transaction; an old attempt that arrives later is then rejected as stale. If an attempt
+                # did reach it, the honest answer is "outcome unknown".
+                not_made = await asyncio.to_thread(self._tools.fence_if_unseen, key, attempt)
+                raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE if not_made else "SessionLogDown") from e
         try:
             # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
             # heartbeat from the loop while it runs so Temporal can tell this worker is alive.

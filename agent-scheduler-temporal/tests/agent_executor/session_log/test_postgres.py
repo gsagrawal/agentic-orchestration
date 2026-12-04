@@ -276,3 +276,63 @@ async def test_one_tenants_purge_failure_does_not_stop_the_others(parts):
     assert await log.read("good", "s") == []  # ...but the healthy tenant was purged
     blobs.delete_prefix = real
     assert await purger.purge_expired(NOW) == 1  # and the failed one is finished next time
+
+
+async def test_a_session_that_was_written_to_after_it_was_picked_as_quiet_is_not_purged(parts, pg_db):
+    log, purger, blobs, owner = parts
+    await log.append(entry(session="wakes", v="old"))
+    await log.append(entry(session="sleeps", v="old"))
+    with psycopg.connect(owner) as conn:  # both started long ago and have been quiet for longer than the grace period
+        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=100),))
+        conn.execute("UPDATE session_log_entries SET created_at = %s", (NOW - timedelta(days=60),))
+    quiet_since = NOW - timedelta(days=14)
+    picked = ["wakes", "sleeps"]  # what the purge selected a moment ago
+    await log.append(entry(session="wakes", step=1, v="just now"))  # ...and then "wakes" writes: it is alive after all
+    done = await purger._delete_quiet("acme", picked, NOW, quiet_since)
+    assert done == ["sleeps"]  # only the one that is still quiet is purged
+    assert len(await log.read("acme", "wakes")) == 2  # the entry it was acknowledged for is still there
+    await log.append(entry(session="wakes", step=2, v="and it can keep writing"))  # not marked ended
+    with pytest.raises(SessionClosed):
+        await log.append(entry(session="sleeps", step=1, v="late"))  # the purged one is closed to writes
+
+
+async def test_a_failed_blob_cleanup_of_a_never_ended_session_is_retried_by_the_next_run(parts, pg_db):
+    log, purger, blobs, owner = parts
+    await log.append(entry(session="killed", v="k" * 500))
+    with psycopg.connect(owner) as conn:
+        conn.execute("UPDATE session_log_sessions SET started_at = %s", (NOW - timedelta(days=100),))
+        conn.execute("UPDATE session_log_entries SET created_at = %s", (NOW - timedelta(days=100),))
+    real = blobs.delete_prefix
+
+    async def failing(prefix):
+        raise OSError("the object store is down")
+
+    blobs.delete_prefix = failing
+    with pytest.raises(PurgeFailed):
+        await purger.purge_expired(NOW)
+    with psycopg.connect(owner) as conn:  # closed to writers, entries gone, and the cleanup is marked as still owed
+        assert conn.execute("SELECT ended_at IS NOT NULL, blob_cleanup_pending FROM session_log_sessions").fetchone() == (True, True)
+    assert [p for p in (parts[2]._root).rglob("*") if p.is_file()] != []  # the blob is still there
+    blobs.delete_prefix = real
+    await purger.purge_expired(NOW)  # the next run: well inside the retention period, but it finishes the cleanup
+    assert [p for p in (parts[2]._root).rglob("*") if p.is_file()] == []
+    with psycopg.connect(owner) as conn:
+        assert conn.execute("SELECT blob_cleanup_pending FROM session_log_sessions").fetchone() == (False,)
+
+
+def test_the_forward_migration_gives_an_older_database_the_grants_and_the_marker(pg_db):
+    from alembic import command
+    from alembic.config import Config
+
+    from pathlib import Path
+
+    owner, _, retention_dsn = pg_db
+    cfg = Config(str(Path(__file__).resolve().parents[3] / "agent_executor" / "session_log" / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", owner)
+    command.downgrade(cfg, "0001")  # as a database that ran 0001 and has not seen 0002
+    with psycopg.connect(owner) as conn:
+        conn.execute("REVOKE UPDATE (ended_at) ON session_log_sessions FROM session_log_retention")  # the grant the older 0001 never had
+        assert conn.execute("SELECT count(*) FROM information_schema.columns WHERE column_name = 'blob_cleanup_pending'").fetchone() == (0,)
+    command.upgrade(cfg, "head")
+    with psycopg.connect(retention_dsn) as conn:
+        conn.execute("UPDATE session_log_sessions SET ended_at = now(), blob_cleanup_pending = false WHERE false")  # needs both grants
