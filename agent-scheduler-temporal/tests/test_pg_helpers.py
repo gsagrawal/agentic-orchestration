@@ -25,3 +25,10 @@ def test_a_service_role_url_keeps_the_connection_options_but_not_the_administrat
     admin = "postgresql://admin:adminpw@localhost/postgres?port=5434&sslmode=require&password=adminpw&passfile=/home/a/.pgpass"
     url = pg.with_user(admin, "audit_writer", "t_1")
     assert url == "postgresql://audit_writer@localhost/t_1?port=5434&sslmode=require"  # the same server, none of the administrator's credentials
+
+
+def test_retained_options_keep_their_original_encoding(monkeypatch):
+    monkeypatch.delenv("TEST_PG_PASSWORD_AUDIT_WRITER", raising=False)
+    admin = "postgresql://admin:pw@h/postgres?options=-c%20statement_timeout%3D5000&application_name=a+b&pass%66ile=/x"
+    url = pg.with_user(admin, "audit_writer", "t_1")
+    assert url == "postgresql://audit_writer@h/t_1?options=-c%20statement_timeout%3D5000&application_name=a+b"  # %20 stays %20, + stays +, an encoded admin-only name is still dropped

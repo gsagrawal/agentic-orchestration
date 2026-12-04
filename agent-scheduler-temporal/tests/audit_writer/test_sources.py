@@ -257,3 +257,45 @@ def test_normal_appends_keep_the_checksum_valid(path):
         seen += [e.step for e in batch.events]
         position = batch.next_position or position
     assert seen == [0, 1, 2, 3, 4]
+
+
+def test_the_position_describes_the_bytes_that_were_parsed_even_if_the_file_changes_during_the_read(path, monkeypatch):
+    import builtins
+
+    pub = FileAuditPublisher(path)
+    for n in range(2):
+        pub.publish(event(n))
+    original = open(path, "rb").read()
+    real_open = builtins.open
+    state = {"reads": 0}
+
+    class Meddling:
+        """Wraps the file the source opens, and rewrites the first record on disk right after the source has parsed it."""
+
+        def __init__(self, f):
+            self._f = f
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._f.__exit__(*exc)
+
+        def readline(self, *a):
+            line = self._f.readline(*a)
+            state["reads"] += 1
+            if state["reads"] == 1:  # the first record has been read: now the file is changed under the reader (an in-place recovery)
+                with real_open(path, "r+b") as w:
+                    w.write(original.split(b"\n", 1)[0].replace(b'"user":"u1"', b'"user":"u2"'))
+            return line
+
+    monkeypatch.setattr(builtins, "open", lambda p, *a, **k: Meddling(real_open(p, *a, **k)) if str(p) == path and a and "b" in a[0] else real_open(p, *a, **k))
+    first = FileSource(path).read(None, 10)
+    monkeypatch.undo()
+    assert [e.step for e in first.events] == [0, 1] and first.events[0].user == "u1"  # parsed from the original bytes
+    with pytest.raises(SourceFatal, match="not the ones that were read"):  # the checksum is of those bytes, so the changed file is caught next time
+        FileSource(path).read(first.next_position, 10)

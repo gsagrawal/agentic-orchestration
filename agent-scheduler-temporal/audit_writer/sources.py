@@ -57,6 +57,31 @@ PREFIX_CHECK_BYTES = 16 * 1024 * 1024
 DEAD_LETTER_TEXT = 10_000  # the most of a bad record (or of an error message) that is kept
 
 
+class _Consumed:
+    """The checksum of the consumed part of the file, kept up to date from the very bytes the records are parsed from. The position written at
+    the end of a read therefore describes exactly the bytes of that batch, even if the file is changed (an in-place recovery, say) while the
+    batch is being read: re-reading the file afterwards to compute it could describe different bytes than the ones that were parsed."""
+
+    def __init__(self, offset: int, prefix_crc: int | None, tail: bytes):
+        self.offset = offset
+        self._crc = prefix_crc  # of [0, offset) while that is within PREFIX_CHECK_BYTES, else None
+        self._tail = tail  # the last TAIL_BYTES consumed
+
+    def feed(self, data: bytes) -> None:
+        self.offset += len(data)
+        if self._crc is not None:
+            self._crc = zlib.crc32(data, self._crc) if self.offset <= PREFIX_CHECK_BYTES else None
+        self._tail = (self._tail + data)[-TAIL_BYTES:]
+
+    def copy(self) -> "_Consumed":
+        c = _Consumed(self.offset, self._crc, self._tail)
+        return c
+
+    @property
+    def checksum(self) -> int:
+        return self._crc if self._crc is not None else zlib.crc32(self._tail)
+
+
 class FileSource:
     """Reads the JSON-lines file that fakes.audit_publisher.FileAuditPublisher writes. The position is `inode:offset:checksum`: where the
     consumed part of the file ends, and a checksum of that consumed part (all of it up to PREFIX_CHECK_BYTES, else its last bytes), so a file
@@ -81,27 +106,44 @@ class FileSource:
                 raise SourceFatal(f"{self.path} is a different file from the one the stored position belongs to (rotated or replaced)")
             if stat.st_size < start:
                 raise SourceFatal(f"{self.path} is smaller ({stat.st_size}) than the stored position ({start}): it was truncated")
-            batch, offset = Batch(), start
+            batch = Batch()
+            consumed = _Consumed(0, 0, b"")
             if start:
                 if self._last_byte(f, start) != b"\n":  # a position is always just after a newline
                     raise SourceFatal(f"{self.path}: the stored position {start} is not at the start of a line")
-                if stored_crc is not None and self._checksum(f, start) != stored_crc:
+                crc = self._checksum(f, start)
+                if stored_crc is not None and crc != stored_crc:
                     raise SourceFatal(f"{self.path}: the bytes before the stored position {start} are not the ones that were read (the file was truncated and rewritten?)")
+                f.seek(start - min(start, TAIL_BYTES))
+                consumed = _Consumed(start, crc if start <= PREFIX_CHECK_BYTES else None, f.read(min(start, TAIL_BYTES)))
             f.seek(start)
             while len(batch) < max_events:
                 line = f.readline(MAX_RECORD_BYTES + 1)
                 if len(line) > MAX_RECORD_BYTES and not line.endswith(b"\n"):
-                    size = self._skip_rest_of_line(f, len(line))
-                    if size is None:  # the end of the file came first: a huge record still being written; leave it for later
+                    # Read on to the end of the line in bounded pieces, feeding a COPY of the checksum: only if the line is complete is it adopted.
+                    # (A huge record still being written is left for later; none of it is held in memory or counted as consumed.)
+                    here, trial, size = str(consumed.offset), consumed.copy(), len(line)
+                    trial.feed(line)
+                    complete = False
+                    while True:
+                        chunk = f.readline(64 * 1024)
+                        if not chunk:
+                            break
+                        trial.feed(chunk)
+                        size += len(chunk)
+                        if chunk.endswith(b"\n"):
+                            complete = True
+                            break
+                    if not complete:
                         break
-                    batch.dead_letters.append(DeadLetter(str(offset), line[:DEAD_LETTER_TEXT].decode("utf-8", errors="replace"),
+                    consumed = trial
+                    batch.dead_letters.append(DeadLetter(here, line[:DEAD_LETTER_TEXT].decode("utf-8", errors="replace"),
                                                          f"record larger than {MAX_RECORD_BYTES} bytes ({size} bytes)"))
-                    offset += size
                     continue
                 if not line.endswith(b"\n"):  # end of file, or a line still being written
                     break
-                here = str(offset)
-                offset += len(line)
+                here = str(consumed.offset)
+                consumed.feed(line)
                 if not line.strip():
                     continue
                 try:
@@ -115,8 +157,8 @@ class FileSource:
                                                          f"UnicodeDecodeError: {e}"[:DEAD_LETTER_TEXT]))
                 except (ValueError, TypeError, KeyError, RecursionError) as e:  # bad JSON, a missing field, an invalid value, absurd nesting
                     batch.dead_letters.append(DeadLetter(here, text[:DEAD_LETTER_TEXT], f"{type(e).__name__}: {e}"[:DEAD_LETTER_TEXT]))
-            if offset != start:
-                batch.next_position = f"{stat.st_ino}:{offset}:{self._checksum(f, offset)}"
+            if consumed.offset != start:
+                batch.next_position = f"{stat.st_ino}:{consumed.offset}:{consumed.checksum}"
             return batch
 
     @staticmethod
@@ -148,19 +190,6 @@ class FileSource:
                 break
             crc, left = zlib.crc32(chunk, crc), left - len(chunk)
         return crc
-
-    @staticmethod
-    def _skip_rest_of_line(f, already: int) -> int | None:
-        """Moves past the end of a line that is longer than a record may be, in bounded pieces. Returns the line's whole length in bytes, or
-        None if the file ended first."""
-        size = already
-        while True:
-            chunk = f.readline(64 * 1024)
-            if not chunk:
-                return None
-            size += len(chunk)
-            if chunk.endswith(b"\n"):
-                return size
 
     def close(self) -> None:
         pass
