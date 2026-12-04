@@ -151,3 +151,27 @@ def test_lag_is_what_the_writer_has_not_read_yet_and_close_closes_the_client():
 
 def test_positions_round_trip():
     assert decode_position(encode_position({1: 5, 0: 3})) == {0: 3, 1: 5} and decode_position(None) == {}
+
+
+def test_events_that_expired_mid_run_fail_the_read_instead_of_being_skipped():
+    src, consumer = source({0: values(*[event(n) for n in range(5)])})
+    first = src.read(None, 2)
+
+    def expired(num_messages, timeout=None):  # retention removed what the writer had not read; the client reports it (auto.offset.reset=error)
+        return [Msg(0, 0, None, KafkaError(KafkaError._AUTO_OFFSET_RESET))]
+
+    consumer.consume = expired
+    with pytest.raises(SourceFatal, match="expired"):
+        src.read(first.next_position, 10)
+
+
+def test_absurdly_nested_json_in_a_kafka_message_is_a_dead_letter_not_a_stuck_writer():
+    src, _ = source({0: [event(0).to_json().encode(), b"[" * 100_000, event(1).to_json().encode()]})
+    batch = src.read(None, 10)
+    assert [e.step for e in batch.events] == [0, 1] and len(batch.dead_letters) == 1
+
+
+def test_the_consumer_is_configured_to_fail_rather_than_skip_forward():
+    from audit_writer.kafka_source import consumer_config
+
+    assert consumer_config(KafkaSettings("b:9092", TOPIC))["auto.offset.reset"] == "error"

@@ -23,6 +23,14 @@ from alembic.config import Config
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def skip_or_fail(reason: str):
+    """Skip the test, unless TESTS_NO_SKIP is set (as `make test-kafka` does): then a missing prerequisite is a failure, so a green run
+    cannot hide a test that did not run."""
+    if os.environ.get("TESTS_NO_SKIP"):
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -42,7 +50,7 @@ def server():
         return
     bins = sorted(glob.glob("/usr/lib/postgresql/*/bin"))
     if not bins:
-        pytest.skip("no Postgres available (set TEST_POSTGRES_ADMIN_DSN or install it)")
+        skip_or_fail("no Postgres available (set TEST_POSTGRES_ADMIN_DSN or install it)")
     bin_dir, port = bins[-1], _free_port()
     work = Path(tempfile.mkdtemp(prefix="pgtest-"))
     work.chmod(0o755)
@@ -66,7 +74,10 @@ def run_script(admin_dsn: str, path: Path) -> None:
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         for statement in script.split(";"):
             if statement.strip():
-                conn.execute(statement)
+                try:
+                    conn.execute(statement)
+                except psycopg.errors.DuplicateObject:  # the role is there already (a Docker database ran this script when it was created)
+                    pass
 
 
 def with_database(dsn: str, dbname: str) -> str:

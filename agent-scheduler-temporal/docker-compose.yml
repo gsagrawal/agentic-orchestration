@@ -53,9 +53,10 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data  # on the volume; the image default is /tmp/kafka-logs, which a recreated container loses
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     ports:
-      - "9094:9094"
+      - "127.0.0.1:9094:9094"  # loopback only: the broker is plaintext and has no authorization
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:

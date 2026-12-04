@@ -113,3 +113,39 @@ def test_the_verify_command_works_for_the_least_privileged_reader_with_no_head_c
     with psycopg.connect(owner) as conn:
         conn.execute("UPDATE audit_events SET reason = 'edited'")
     assert run("--no-head-check").returncode == 1  # and a tampered chain is reported with a non-zero exit
+
+
+def test_the_lag_is_reported_again_when_the_writer_goes_idle(caplog):
+    import logging
+
+    from audit_writer.sources import Batch
+    from audit_writer.writer import AuditWriter
+
+    class Source:
+        source_id = "s"
+        remaining = 1
+
+        def read(self, position, max_events):
+            return Batch()  # nothing to read: idle
+
+        def lag(self):
+            return self.remaining
+
+        def close(self):
+            pass
+
+    class Store:
+        dead_lettered = 0
+
+        def position(self, source_id):
+            return None
+
+    source = Source()
+    writer = AuditWriter(source, Store())
+    with caplog.at_level(logging.INFO, logger="audit_writer"):
+        writer.run_once()
+        assert "lag: 1 event" in caplog.text
+        source.remaining = 0
+        writer._last_lag_log = 0  # the throttle interval has passed
+        writer.run_once()
+    assert "lag: 0 event" in caplog.text  # reported on an empty read too, so it does not stay at 1

@@ -26,7 +26,9 @@ def consumer_config(settings: KafkaSettings) -> dict:
         "group.id": "audit-writer-unused",  # the client insists on one; nothing is committed to it
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
-        "auto.offset.reset": "earliest",
+        # "error", not "earliest": if retention removes events the writer has not read, a fetch below the oldest kept offset must FAIL, not quietly
+        # jump forward and let the writer store a position past the gap. Partitions with no stored position start from OFFSET_BEGINNING explicitly.
+        "auto.offset.reset": "error",
         "enable.partition.eof": False,
         **settings.extra,
     }
@@ -76,13 +78,15 @@ class KafkaSource:
             batch, nxt = Batch(), dict(self._at)
             for m in messages:
                 if m.error() is not None:
+                    if m.error().code() == KafkaError._AUTO_OFFSET_RESET:  # the position is outside what Kafka still has: events expired unread
+                        raise SourceFatal(f"events expired before they were stored (the fetch position is outside the topic's retained range): {m.error()}")
                     raise SourceError(f"Kafka error: {m.error()}")
                 p, offset = m.partition(), m.offset()
                 nxt[p] = offset + 1
                 try:
                     batch.events.append(AuditEvent.from_json(m.value().decode("utf-8")))
                     batch.positions.append(f"{p}:{offset}")
-                except (ValueError, TypeError, KeyError, AttributeError) as e:  # not JSON, not an event, bad value
+                except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:  # not JSON, not an event, bad value, absurd nesting
                     raw = (m.value() or b"").decode("utf-8", errors="replace")[:10_000]
                     batch.dead_letters.append(DeadLetter(f"{p}:{offset}", raw, f"{type(e).__name__}: {e}"))
         except BaseException:

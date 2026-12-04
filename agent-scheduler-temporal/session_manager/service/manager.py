@@ -53,7 +53,7 @@ class SessionManager:
         check_identifier(tenant, "tenant")
         check_identifier(user, "user")
         agent = self._agents.get(agent_id, version)  # pinned: copied into the input
-        session_id = f"{tenant}-{uuid.uuid4().hex[:10]}"
+        session_id = f"{tenant}-{uuid.uuid4().hex}"  # the whole uuid: ids are never chosen by a client and must not repeat, even past Temporal's retention
         async with self._tenant_locks.setdefault(tenant, asyncio.Lock()):
             running = await self._engine.count_running(tenant)
             if running >= self._quotas.limit(tenant):

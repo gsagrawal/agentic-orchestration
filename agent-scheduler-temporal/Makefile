@@ -151,6 +151,7 @@ audit-writer-stop:
 kafka-start:
 	docker compose up -d --wait kafka
 	docker compose --profile tools run --rm kafka-init
-# The tests that need a real broker (they are skipped without one). Needs `make kafka-start` and the audit database tests' Postgres.
+# The tests that need a real broker. Needs `make kafka-start` and `make db-start` (the audit database's Postgres, which the writer test uses). It fails,
+# rather than skips, if either is missing: a green run must mean every one of them ran.
 test-kafka:
-	TEST_KAFKA_BOOTSTRAP=localhost:9094 $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py
+	TESTS_NO_SKIP=1 TEST_KAFKA_BOOTSTRAP=localhost:9094 TEST_POSTGRES_ADMIN_DSN=$(AUDIT_OWNER_DSN) $(PY) -m pytest -q tests/audit_writer/test_kafka_integration.py

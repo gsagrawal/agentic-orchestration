@@ -26,6 +26,7 @@ class AuditWriter:
         position = self._store.position(self._source.source_id)
         batch = self._source.read(position, self._batch_size)
         if not len(batch) and batch.next_position is None:
+            self._log_lag()  # also when idle, so that the figure comes back down to zero once the writer has caught up
             return 0
         set_aside = self._store.dead_lettered
         self.stored += self._store.write_batch(self._source.source_id, batch.events, batch.next_position, batch.dead_letters, batch.positions)

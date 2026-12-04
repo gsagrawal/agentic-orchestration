@@ -95,6 +95,7 @@ tenant and session so one session stays in order. The writer reads the topic and
 ```
 make kafka-start                           # Kafka (KRaft) in Docker on :9094, and the audit-events topic
 export AUDIT_KAFKA_BOOTSTRAP=localhost:9094   # and do NOT set AUDIT_FAKE_FILE: setting both is refused
+make executor-stop audit-writer-stop       # a running executor or writer keeps the settings it started with (and stays on the file or unaudited)
 make executor-start && make audit-writer-start
 TEST_KAFKA_BOOTSTRAP=localhost:9094 make test-kafka    # the tests that need a real broker
 ```
