@@ -310,9 +310,10 @@ def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them
         with psycopg.connect(owner, autocommit=True) as conn:
             conn.execute("INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, payload_size)"
                          " VALUES ('acme', 's1', 3, 0, 'input', 1, 'k', '\\x00', 1)")
+            before = conn.execute("SELECT version_num FROM session_log_alembic_version").fetchone()
             with pytest.raises(sqlalchemy.exc.IntegrityError, match="session_log_entries_kind_check_old"):
                 command.downgrade(cfg, "0002")  # an input row cannot be turned into an old kind: refused, not quietly lost
-            assert conn.execute("SELECT version_num FROM session_log_alembic_version").fetchone() == ("0003",)  # still at 0003
+            assert conn.execute("SELECT version_num FROM session_log_alembic_version").fetchone() == before  # nothing was undone
             conn.execute("DELETE FROM session_log_entries")
         command.downgrade(cfg, "0002")
         command.upgrade(cfg, "head")
