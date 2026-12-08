@@ -202,6 +202,16 @@ class ToolService:
             c.execute("UPDATE calls SET highest_attempt = ? WHERE key = ?", (max(highest, attempt), key))  # only a fence so far
             return True
 
+    def stored_result(self, key: str) -> ToolResult | None:
+        """The result a call stored (the tool ran), or None. For a caller that could not get it to the session log and must not
+        report a different outcome than the one the tool service holds."""
+        with txn(self.path) as c:
+            row = c.execute("SELECT result FROM calls WHERE key = ?", (key,)).fetchone()
+        if row is None or row[0] is None:
+            return None
+        stored = json.loads(row[0])
+        return ToolResult(stored["status"], stored["value"])
+
     def state(self, key: str) -> str:
         """'none' (no marker), 'started' (marker, no result) or 'done' (result stored)."""
         with txn(self.path) as c:
