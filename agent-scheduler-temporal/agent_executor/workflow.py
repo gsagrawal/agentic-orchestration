@@ -66,6 +66,7 @@ class AgentSession:
         self._rejections: dict[int, str] = {}  # step -> the reason, if a human rejected it first
         self._open_step: int | None = None  # the step currently waiting for a human
         self._stop_requested = False
+        self._deadline: datetime | None = None  # the active-run limit, set when the loop starts; a log write gives up at it
         self._counters = inp.carry.counters if inp.carry else Counters()
 
     # ---- reply and reject are updates, so the caller learns at once whether they were taken ----
@@ -125,7 +126,7 @@ class AgentSession:
         # The active-run limit, enforced here so that the cleanup in `finally` runs. Temporal's execution
         # timeout (set by the engine, longer than this) is only the hard backstop.
         started_at = carry.started_at or workflow.now()
-        deadline = started_at + timedelta(seconds=agent.active_limit_s)
+        deadline = self._deadline = started_at + timedelta(seconds=agent.active_limit_s)
         sandbox_used = carry.sandbox_used
         sandbox_created_before = carry.sandbox_created_before
         step = carry.step
@@ -160,7 +161,10 @@ class AgentSession:
                     # Step boundary: the messages that arrived are written to the log, and so become part of what the model
                     # is shown. Only those already queued are taken: one that arrives while the write is retried waits for the next step.
                     batch = list(self._inbox)
-                    await self._record(inp, step, Kind.INPUT, InputPayload(messages=[{k: v for k, v in asdict(m).items() if v is not None} for m in batch]))
+                    written = await self._record(inp, step, Kind.INPUT, InputPayload(
+                        messages=[{k: v for k, v in asdict(m).items() if v is not None} for m in batch]))
+                    if written is None:  # a stop or the deadline came while the log was down: the checks above end the session
+                        continue
                     del self._inbox[:len(batch)]
                 action = await workflow.execute_activity_method(
                     Activities.call_model,
@@ -241,7 +245,8 @@ class AgentSession:
                         # The activity could not write it. What is stored wins: it is the tool service's own result if it holds one,
                         # and what the model is shown and the counters below must agree with it.
                         stored = await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=spec.name, **result))
-                        result = {"status": stored["status"], "value": stored["value"]}
+                        if stored is not None:  # (None: a stop or the deadline came while the log was down; the session is ending)
+                            result = {"status": stored["status"], "value": stored["value"]}
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
@@ -275,14 +280,28 @@ class AgentSession:
                         pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
-    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: Payload) -> dict:
-        """Writes what the workflow decided to the session log. Retried without limit: with the log down the session waits, because
-        the model could not be shown what happened (the log is where its context comes from). Returns what is stored for that place,
-        which is not always what was asked for: the first write wins."""
-        return await workflow.execute_activity_method(
+    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: Payload) -> dict | None:
+        """Writes what the workflow decided to the session log. Retried without limit while the log is down, because the model could
+        not be shown what happened (the log is where its context comes from), but only until a stop is requested or the active-run
+        limit is reached: then the write is given up (None) so that the session can end and clean up its sandbox. Otherwise returns
+        what is stored for that place, which is not always what was asked for: the first write wins."""
+        write = asyncio.ensure_future(workflow.execute_activity_method(
             Activities.record_event, LogEvent(inp.session_id, inp.tenant, step, kind, payload.model_dump(mode="json")),
             start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
-        )
+        ))
+        remaining_s = max(0.0, (self._deadline - workflow.now()).total_seconds())
+        try:
+            await workflow.wait_condition(lambda: write.done() or self._stop_requested, timeout=timedelta(seconds=remaining_s))
+        except asyncio.TimeoutError:
+            pass
+        if write.done():
+            return write.result()
+        write.cancel()
+        try:
+            await write
+        except (asyncio.CancelledError, ActivityError):
+            pass
+        return None
 
     async def _audit_call(self, inp: SessionInput, step: int, tool: str, args: dict, decision: str, reason: str) -> str:
         """"ok" once the audit entry for this call is durable; "unavailable" if the stream could not take it after the bounded
