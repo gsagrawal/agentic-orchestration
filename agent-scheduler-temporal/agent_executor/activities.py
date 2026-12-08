@@ -55,8 +55,7 @@ class Activities:
         self._model = model or ScriptedModel()
         # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
-        self._session_log = session_log or InMemorySessionLog()
-        self.log = self._session_log
+        self.log = session_log or InMemorySessionLog()
         self._audit = audit  # None: the executor runs without an audit trail
         # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
         # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
@@ -67,10 +66,10 @@ class Activities:
     async def call_model(self, req: ModelRequest) -> dict:
         self._checked(req.tenant, req.session_id)
         # A retry (after a crash) finds the reply the first attempt stored and does not call the model again.
-        stored = await self._session_log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
+        stored = await self.log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
-            entries = await self._session_log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
+            entries = await self.log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
             action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
@@ -86,6 +85,15 @@ class Activities:
             payload = PAYLOAD_MODELS[kind].model_validate(ev.payload)
         except ValueError as e:  # a payload the log would not accept: retrying cannot help
             raise ApplicationError(f"bad {kind.value} payload: {e}", type="BadPayload", non_retryable=True)
+        existing = await self.log.get(ev.tenant, ev.session_id, ev.step, kind)
+        if existing is not None:  # this place is written already (a retry, or the activity that ran the tool): first write wins
+            return existing.payload.model_dump(mode="json")
+        if kind is Kind.TOOL_RESULT and payload.status != "denied":
+            # The workflow gave up waiting for run_tool, which could not write its result to the log. If the tool service holds
+            # the result, that is the truth: it, not the workflow's guess, goes in the log and to the model.
+            held = await asyncio.to_thread(self._tools.stored_result, f"{ev.session_id}:{ev.step}")
+            if held is not None:
+                payload = ToolResultPayload(status=held.status, value=held.value, tool=payload.tool)
         stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
         return stored.payload.model_dump(mode="json")
 
@@ -115,7 +123,7 @@ class Activities:
     async def close_session_log(self, end: SessionEnd) -> None:
         if end.tenant:  # a session that never got as far as a tenant has no log to close
             self._require_ids(end.tenant, end.session_id)
-            await self._session_log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
+            await self.log.close_session(end.tenant, end.session_id, datetime.now(timezone.utc))
 
     @activity.defn
     async def ensure_sandbox(self, session_id: str) -> bool:
@@ -192,7 +200,7 @@ class Activities:
 
     async def close(self) -> None:
         """Releases the session log's connections and the audit publisher (called when the worker shuts down)."""
-        for part in (self._session_log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
+        for part in (self.log, self._audit):  # each is closed even if an earlier one fails (an audit producer must flush)
             try:
                 if part is not None:
                     closing = part.close()
@@ -245,7 +253,7 @@ class Activities:
 
     async def _append(self, entry: Entry) -> Entry:
         try:
-            return await self._session_log.append(entry)
+            return await self.log.append(entry)
         except LogStaleAttempt as e:
             # A newer attempt owns this entry: this worker was replaced, and retrying can never help.
             raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)

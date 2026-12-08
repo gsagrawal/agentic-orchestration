@@ -72,6 +72,8 @@ async def open_log_or_local_fake(settings: ExecutorSettings, root: Path):
     log = await open_session_log(settings)
     if log is not None:
         return log
+    if settings.session_log_required:  # the strict mode for a real deployment: workers that do not share one log must not run sessions
+        raise RuntimeError("SESSION_LOG_REQUIRED=1 but SESSION_LOG_DSN is not set")
     logging.getLogger("agent_executor").warning("SESSION_LOG_DSN is not set: the conversation is kept in a local SQLite fake, not a real session log")
     return SqliteSessionLog(str(root / "session_log.db"))
 

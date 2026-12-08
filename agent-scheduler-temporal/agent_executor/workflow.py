@@ -236,7 +236,10 @@ class AgentSession:
                             result = {"status": "error", "value": {"error": "session log unavailable: the call was not made"}}
                         else:
                             result = self._gave_up(spec)  # the retries ran out
-                        await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=spec.name, **result))  # the activity could not write it
+                        # The activity could not write it. What is stored wins: it is the tool service's own result if it holds one,
+                        # and what the model is shown and the counters below must agree with it.
+                        stored = await self._record(inp, step, Kind.TOOL_RESULT, ToolResultPayload(tool=spec.name, **result))
+                        result = {"status": stored["status"], "value": stored["value"]}
                     self._counters.tool_calls += 1
                     by_tool = self._counters.tool_calls_by_tool
                     by_tool[spec.name] = by_tool.get(spec.name, 0) + 1
@@ -270,10 +273,11 @@ class AgentSession:
                         pass  # a log outage must not hold the session open; the purge job sweeps sessions that never closed
         return SessionResult(status=status, steps=step, continued=carry.continued, counters=self._counters)
 
-    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: Payload) -> None:
+    async def _record(self, inp: SessionInput, step: int, kind: Kind, payload: Payload) -> dict:
         """Writes what the workflow decided to the session log. Retried without limit: with the log down the session waits, because
-        the model could not be shown what happened (the log is where its context comes from)."""
-        await workflow.execute_activity_method(
+        the model could not be shown what happened (the log is where its context comes from). Returns what is stored for that place,
+        which is not always what was asked for: the first write wins."""
+        return await workflow.execute_activity_method(
             Activities.record_event, LogEvent(inp.session_id, inp.tenant, step, kind, payload.model_dump(mode="json")),
             start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
         )
