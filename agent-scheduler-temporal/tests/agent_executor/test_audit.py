@@ -3,6 +3,7 @@ import dataclasses
 import uuid
 
 import pytest
+from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 from temporalio.worker import Replayer, Worker
@@ -146,17 +147,18 @@ async def test_the_user_who_started_the_session_through_the_api_is_in_the_event(
     assert {e.agent_id for e in events} == {"setter"}
 
 
-async def test_a_session_with_no_tenant_is_told_the_entry_is_invalid_not_that_the_stream_is_down(env, tool_service, tmp_path, sink):
+async def test_a_session_with_no_tenant_fails_at_its_first_step_and_no_call_is_made_or_audited(env, tool_service, tmp_path, sink):
+    # The model's context is read from the session log by tenant, so a session without one cannot run at all.
     session_id = f"s-{uuid.uuid4().hex[:8]}"
     acts = Activities(tool_service, FakeSandboxController(str(tmp_path / "s.db")), audit=sink)
     async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
         handle = await env.client.start_workflow(
             AgentSession.run, SessionInput(session_id, "", agent([tool("lookup"), {"do": "finish"}]), "hi"), id=session_id,
             task_queue=TASK_QUEUE + session_id)
-        result = await outcome(handle)
-    [reply] = [h for h in result.history if h["role"] == "tool"]
-    assert reply["status"] == "error" and "no valid audit entry" in reply["value"]["error"]
-    assert result.counters.audit_unavailable == 0 and result.counters.tool_calls == 0 and sink.read_all() == []
+        with pytest.raises(WorkflowFailureError) as e:
+            await handle.result()
+    assert "no tenant" in str(e.value.cause.cause)
+    assert sink.read_all() == [] and tool_service.ledger.counts() == {}
 
 
 async def test_closing_closes_every_part_even_if_one_fails(tmp_path):
@@ -197,6 +199,18 @@ def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monke
     monkeypatch.setenv("AUDIT_REQUIRED", "1")
     with pytest.raises(RuntimeError, match="AUDIT_REQUIRED"):
         audit_from_env()
+
+
+async def test_with_session_log_required_a_worker_without_a_log_refuses_to_start(monkeypatch, tmp_path):
+    from agent_executor.config import ExecutorSettings
+    from agent_executor.worker import open_log_or_local_fake
+
+    monkeypatch.delenv("SESSION_LOG_DSN", raising=False)
+    monkeypatch.setenv("SESSION_LOG_REQUIRED", "1")
+    with pytest.raises(RuntimeError, match="SESSION_LOG_REQUIRED"):
+        await open_log_or_local_fake(ExecutorSettings(), tmp_path)
+    monkeypatch.delenv("SESSION_LOG_REQUIRED")
+    await (await open_log_or_local_fake(ExecutorSettings(), tmp_path)).close()  # without the strict mode: the local fake
 
 
 def test_the_executor_picks_kafka_the_file_fake_or_neither_from_the_environment(monkeypatch, tmp_path):

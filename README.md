@@ -43,10 +43,12 @@ To start the servers yourself, use `make servers-start` (pid and logs are in `.r
 | `make demo-waiting` | 500 sessions waiting for a human cost nothing; one is answered |
 | `make demo-active` | 500 sessions making tool calls at once; all must finish (~1 min) |
 
-### Session log (optional, needs Postgres)
+### Session log (Postgres, or a local fake)
 
-The executor can record each step's model reply, tool request and tool result in a Postgres session log
-(design: [docs/database-design.md](docs/database-design.md), DB-3). It is off unless `SESSION_LOG_DSN` is set.
+The conversation lives in the session log: the messages the user sent, each model reply, tool call and result, a human's
+answer (design: [docs/database-design.md](docs/database-design.md), DB-3). The model activity reads its context from the log;
+the workflow keeps progress only. With `SESSION_LOG_DSN` set the log is Postgres; without it a worker keeps it in a SQLite
+file under its data directory (a laptop, not production), and says so in its log.
 
 ```
 make db-start && make db-migrate    # Postgres in Docker on :5433, then the Alembic migrations
@@ -141,7 +143,7 @@ exiting (it exits non-zero when events expired before they were stored): the lag
 - The quota is counted from visibility, so several manager processes could let a few extra sessions in.
 - `POST /sessions` has no idempotency key, so a blind retry could start a second session.
 - `GET /sessions` has no paging (newest 1000 only).
-- The whole history is carried through continue-as-new and passed to the model on every step.
+- The model is shown the whole conversation on every step (read from the session log). Nothing shortens it yet, so a session with a very large number of messages will outgrow the model's context window.
 - No real sandbox, model, auth, metrics, tracing or audit store, and nothing cleans up old sessions.
 
 ## Where I stopped and time spent

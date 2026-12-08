@@ -18,6 +18,7 @@ from temporalio.worker import Worker
 from agent_executor.activities import Activities
 from agent_executor.config import ExecutorSettings
 from agent_executor.session_log.factory import open_session_log
+from agent_executor.session_log.sqlite import SqliteSessionLog
 from shared.contract import TASK_QUEUE
 from fakes.audit_publisher import FileAuditPublisher
 from fakes.notifier import FakeNotifier
@@ -65,6 +66,18 @@ def audit_from_env(settings: ExecutorSettings | None = None):
     return FileAuditPublisher(str(settings.audit_fake_file))
 
 
+async def open_log_or_local_fake(settings: ExecutorSettings, root: Path):
+    """The session log is where the model's context comes from, so a worker always has one. SESSION_LOG_DSN: Postgres. Without it, a
+    SQLite file under the data directory that every worker process on that directory shares (a laptop and the tests, not production)."""
+    log = await open_session_log(settings)
+    if log is not None:
+        return log
+    if settings.session_log_required:  # the strict mode for a real deployment: workers that do not share one log must not run sessions
+        raise RuntimeError("SESSION_LOG_REQUIRED=1 but SESSION_LOG_DSN is not set")
+    logging.getLogger("agent_executor").warning("SESSION_LOG_DSN is not set: the conversation is kept in a local SQLite fake, not a real session log")
+    return SqliteSessionLog(str(root / "session_log.db"))
+
+
 async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: ExecutorSettings | None = None) -> Activities:
     settings = settings or ExecutorSettings()
     root = Path(data_dir)
@@ -75,7 +88,7 @@ async def build_activities(data_dir: str, tool_delay_s: float = 0.0, settings: E
             ToolService(str(root / "tools.db"), tools=FakeTools(delay_s=tool_delay_s)),
             FakeSandboxController(str(root / "sandbox.db")),
             FakeNotifier(str(root / "notifier.db")),
-            session_log=await open_session_log(settings),  # None unless SESSION_LOG_DSN is set
+            session_log=await open_log_or_local_fake(settings, root),
             audit=audit,  # None unless an audit publisher is configured
         )
     except BaseException:

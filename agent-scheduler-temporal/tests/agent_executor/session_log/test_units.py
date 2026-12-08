@@ -44,7 +44,7 @@ def test_an_entry_must_carry_the_payload_of_its_kind():
 
 
 def test_payload_models_check_what_is_written_and_read_back():
-    assert ToolResultPayload(status="ok", value={"a": 1}).model_dump(mode="json") == {"status": "ok", "value": {"a": 1}}
+    assert ToolResultPayload(status="ok", value={"a": 1}).model_dump(mode="json") == {"status": "ok", "value": {"a": 1}, "tool": None}
     with pytest.raises(ValueError):
         ToolRequestPayload(tool="lookup", args="not a dict", key="k")  # wrong type
     with pytest.raises(ValueError):
@@ -158,3 +158,48 @@ def test_config_file_is_loaded_and_checked(tmp_path):
     with pytest.raises(ValueError):
         SessionLogConfig.load(custom)
     assert SessionLogConfig().retention_days("x") == 30
+
+
+# ---- the context rebuilt from the log (session_log/context.py) ----
+
+def _e(step, kind, **payload):
+    from agent_executor.session_log.models import PAYLOAD_MODELS
+
+    return Entry("acme", "s1", step, kind, 1, PAYLOAD_MODELS[kind].model_validate(payload))
+
+
+def test_the_context_is_in_step_order_whatever_order_the_entries_come_in():
+    from agent_executor.session_log.context import SANDBOX_RECREATED, build_context
+
+    entries = [
+        _e(1, Kind.INPUT, messages=[{"message_id": "m1", "content": "also"}]),
+        _e(0, Kind.TOOL_RESULT, tool="run_code", status="ok", value={"out": "x"}),
+        _e(0, Kind.TOOL_REQUEST, tool="run_code", args={}, key="s1:0", sandbox_recreated=True),
+        _e(0, Kind.MODEL_REPLY, action={"do": "tool", "tool": "run_code"}),
+        _e(0, Kind.INPUT, messages=[{"content": "go"}]),
+        _e(1, Kind.MODEL_REPLY, action={"do": "ask_human", "question": "ok?"}),
+        _e(1, Kind.HUMAN_REPLY, content="no", rejected=True),
+    ]
+    assert build_context(entries) == [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "step": 0, "action": {"do": "tool", "tool": "run_code"}},
+        {"role": "system", "step": 0, "content": SANDBOX_RECREATED},  # before the result, as it was when the history was in the workflow
+        {"role": "tool", "step": 0, "tool": "run_code", "status": "ok", "value": {"out": "x"}},
+        {"role": "user", "message_id": "m1", "content": "also"},
+        {"role": "assistant", "step": 1, "action": {"do": "ask_human", "question": "ok?"}},
+        {"role": "human", "step": 1, "rejected": True, "content": "no"},
+    ]
+
+
+def test_the_context_for_a_step_stops_before_that_steps_own_reply_request_and_result():
+    from agent_executor.session_log.context import build_context
+
+    entries = [_e(0, Kind.INPUT, messages=[{"content": "go"}]), _e(0, Kind.MODEL_REPLY, action={"do": "finish"}),
+               _e(1, Kind.INPUT, messages=[{"content": "more"}]), _e(1, Kind.MODEL_REPLY, action={"do": "finish"}),
+               _e(2, Kind.INPUT, messages=[{"content": "later"}])]
+    assert [m.get("content") or m["role"] for m in build_context(entries, for_step=1)] == ["go", "assistant", "more"]
+
+
+def test_a_human_reply_and_a_tool_result_cannot_both_take_the_same_step():
+    assert seq_for(2, Kind.HUMAN_REPLY) == seq_for(2, Kind.TOOL_RESULT)  # a step asks a human or calls a tool, never both
+    assert len({seq_for(2, k) for k in (Kind.MODEL_REPLY, Kind.TOOL_REQUEST, Kind.TOOL_RESULT, Kind.INPUT)}) == 4

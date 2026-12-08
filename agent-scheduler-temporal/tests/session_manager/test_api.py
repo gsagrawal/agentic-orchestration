@@ -123,6 +123,7 @@ async def test_reply_for_the_open_step_wakes_the_session(env, tmp_path):
     async with System(env, tmp_path, "q-s5-a") as s:
         sid = await s.start("asker")
         await wait_until(lambda: s._is(sid, 0))
+        await wait_until(lambda: s.notifier.sent())  # the step opens just before the notification goes out
         assert s.notifier.sent() == [f"{sid}:0"]  # notified once, and no activity is holding a worker
         r = await s.post(sid, "replies", {"step": 0, "text": "yes"})
         assert r.status_code == 202
@@ -499,16 +500,19 @@ async def test_the_hard_backstop_ends_a_session_that_nothing_is_running(env):
 
 # ---------------------------------------------------------------- status of a session with a large history
 
-async def test_status_of_a_session_with_a_large_history_does_not_read_the_history(env, tmp_path):
+async def test_a_large_conversation_stays_in_the_log_and_out_of_temporal_and_the_status(env, tmp_path):
     import json
 
+    from temporalio.api.enums.v1 import EventType
     from temporalio.converter import DataConverter
+
+    from tests.helpers import conversation
 
     from session_manager.repo.agent_repo import DEFAULT_PATH
 
     agents = tmp_path / "agents.json"
     data = json.loads(DEFAULT_PATH.read_text())
-    blob = "x" * 10_000  # each step puts this in the history twice (the action and the tool result)
+    blob = "x" * 500  # each step puts this in the conversation (in the model's action)
     data["bulky"] = {"1": {"tools": ["lookup"], "grants": ["read"], "step_cap": 100,
                            "script": [{"do": "tool", "tool": "lookup", "args": {"blob": blob}}] * 50 + [{"do": "finish"}]}}
     agents.write_text(json.dumps(data))
@@ -517,8 +521,15 @@ async def test_status_of_a_session_with_a_large_history_does_not_read_the_histor
         sid = await s.start("bulky")
         await wait_until(lambda: has_ended(s, sid), timeout=60)
 
-        history = await s.handle(sid).query(AgentSession.history)
-        assert len(json.dumps(history)) > 900_000  # about a megabyte of history ...
+        assert len(json.dumps(conversation(sid))) > 20_000  # a conversation of tens of kilobytes, in the session log ...
+
+        # ... and none of it travels through Temporal: the model activity is given the same small input at the last step as at the
+        # first (it reads its context from the log itself), where passing the history on would have made each call bigger than the last.
+        sizes = []
+        async for event in s.handle(sid).fetch_history_events():
+            if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED and event.activity_task_scheduled_event_attributes.activity_type.name == "call_model":
+                sizes.append(sum(len(p.data) for p in event.activity_task_scheduled_event_attributes.input.payloads))
+        assert len(sizes) == 51 and max(sizes) - min(sizes) < 10
 
         result = await s.handle(sid).result()
         [payload] = await DataConverter.default.encode([result])

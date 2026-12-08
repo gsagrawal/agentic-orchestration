@@ -4,12 +4,13 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
+import sqlalchemy.exc
 
 from agent_executor.session_log.blobs import LocalBlobStore
 from agent_executor.session_log.config import SessionLogConfig
 from agent_executor.session_log.crypto import Cipher, SharedKeyProvider
 from agent_executor.session_log.models import (
-    Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt, ToolRequestPayload, ToolResultPayload,
+    Entry, HumanReplyPayload, InputPayload, Kind, ModelReplyPayload, SessionClosed, StaleAttempt, ToolRequestPayload, ToolResultPayload,
 )
 from agent_executor.session_log.postgres import PostgresSessionLog, PurgeFailed, SessionLogPurger
 
@@ -33,13 +34,16 @@ def entry(tenant="acme", session="s1", step=0, kind=Kind.MODEL_REPLY, attempt=1,
     content = content or {"x": 1}
     payload = {Kind.MODEL_REPLY: lambda: ModelReplyPayload(action=content),
                Kind.TOOL_REQUEST: lambda: ToolRequestPayload(tool="t", args=content, key="k"),
-               Kind.TOOL_RESULT: lambda: ToolResultPayload(status="ok", value=content)}[kind]()
+               Kind.TOOL_RESULT: lambda: ToolResultPayload(status="ok", value=content),
+               Kind.INPUT: lambda: InputPayload(messages=[content]),
+               Kind.HUMAN_REPLY: lambda: HumanReplyPayload(content=str(content.get("text", "")))}[kind]()
     return Entry(tenant, session, step, kind, attempt, payload)
 
 
 def content(e: Entry):
     return {Kind.MODEL_REPLY: lambda: e.payload.action, Kind.TOOL_REQUEST: lambda: e.payload.args,
-            Kind.TOOL_RESULT: lambda: e.payload.value}[e.kind]()
+            Kind.TOOL_RESULT: lambda: e.payload.value, Kind.INPUT: lambda: e.payload.messages[0],
+            Kind.HUMAN_REPLY: lambda: {"text": e.payload.content}}[e.kind]()
 
 
 async def test_append_then_get_and_read_in_order(parts):
@@ -276,6 +280,43 @@ async def test_one_tenants_purge_failure_does_not_stop_the_others(parts):
     assert await log.read("good", "s") == []  # ...but the healthy tenant was purged
     blobs.delete_prefix = real
     assert await purger.purge_expired(NOW) == 1  # and the failed one is finished next time
+
+
+async def test_the_kinds_the_context_needs_are_stored_and_the_replayed_ones_are_not_scrubbed(parts):
+    log, *_ = parts
+    said = await log.append(entry(kind=Kind.INPUT, step=2, content="the password is hunter22hunter"))
+    answer = await log.append(entry(kind=Kind.HUMAN_REPLY, step=3, text="use api_key=abc12345"))
+    assert (await log.get("acme", "s1", 2, Kind.INPUT)).payload == said.payload and "hunter22hunter" in str(said.payload)
+    assert (await log.get("acme", "s1", 3, Kind.HUMAN_REPLY)).payload == answer.payload == HumanReplyPayload(content="use api_key=abc12345")
+
+
+async def test_a_human_reply_and_a_tool_result_share_a_place_so_a_step_has_only_one(parts):
+    log, *_ = parts
+    await log.append(entry(kind=Kind.HUMAN_REPLY, step=1, text="yes"))
+    assert await log.get("acme", "s1", 1, Kind.TOOL_RESULT) is None  # same place, but not the same kind: not handed back as a tool result
+    assert (await log.append(entry(kind=Kind.TOOL_RESULT, step=1, status="ok"))).kind is Kind.HUMAN_REPLY  # the first one written stays
+
+
+def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them_are_stored(pg_admin_dsn, pg_roles):
+    from alembic import command
+    from alembic.config import Config
+
+    from tests import pg
+    from tests.agent_executor.session_log.conftest import ALEMBIC_INI
+
+    with pg.migrated_database(pg_admin_dsn, ALEMBIC_INI) as (_, owner):
+        cfg = Config(str(ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", owner)
+        with psycopg.connect(owner, autocommit=True) as conn:
+            conn.execute("INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, payload_size)"
+                         " VALUES ('acme', 's1', 3, 0, 'input', 1, 'k', '\\x00', 1)")
+            before = conn.execute("SELECT version_num FROM session_log_alembic_version").fetchone()
+            with pytest.raises(sqlalchemy.exc.IntegrityError, match="session_log_entries_kind_check_old"):
+                command.downgrade(cfg, "0002")  # an input row cannot be turned into an old kind: refused, not quietly lost
+            assert conn.execute("SELECT version_num FROM session_log_alembic_version").fetchone() == before  # nothing was undone
+            conn.execute("DELETE FROM session_log_entries")
+        command.downgrade(cfg, "0002")
+        command.upgrade(cfg, "head")
 
 
 async def test_a_session_that_was_written_to_after_it_was_picked_as_quiet_is_not_purged(parts, pg_db):

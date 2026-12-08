@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS effects (              -- the ledger; append-only
 );
 """
 
+# The attempt number `settle` fences a key to: above any real attempt, so every attempt that is still on its way is stale.
+FENCE_ATTEMPT = 2**31 - 1
 OK = "ok"
 OUTCOME_UNKNOWN = "outcome_unknown"
 ERROR = "error"  # the tool refused or failed; the value says why. A definite answer, stored like a result.
@@ -201,6 +203,23 @@ class ToolService:
                 return False
             c.execute("UPDATE calls SET highest_attempt = ? WHERE key = ?", (max(highest, attempt), key))  # only a fence so far
             return True
+
+    def settle(self, key: str) -> ToolResult | None:
+        """For a caller that is giving up on a call and must record an outcome for it: in ONE transaction, return the result the
+        call stored if it has one, and if not, fence the key so that no attempt still on its way (a thread that cannot be
+        interrupted) can store one afterwards. So whatever the caller records next is final: a result that arrives after this call
+        is rejected as stale, never a success the log has already denied. None means no result exists now and none ever will."""
+        with txn(self.path) as c:
+            row = c.execute("SELECT highest_attempt, result FROM calls WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                c.execute("INSERT INTO calls (key, highest_attempt, started) VALUES (?, ?, 0)", (key, FENCE_ATTEMPT))
+                return None
+            highest, result = row
+            if result is not None:
+                stored = json.loads(result)
+                return ToolResult(stored["status"], stored["value"])
+            c.execute("UPDATE calls SET highest_attempt = ? WHERE key = ?", (max(highest + 1, FENCE_ATTEMPT), key))
+            return None
 
     def state(self, key: str) -> str:
         """'none' (no marker), 'started' (marker, no result) or 'done' (result stored)."""

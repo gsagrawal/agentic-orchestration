@@ -9,8 +9,9 @@ import signal
 import time
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 
-from temporalio.client import Client, WorkflowUpdateFailedError
+from temporalio.client import Client, RPCTimeoutOrCancelledError, WorkflowUpdateFailedError
 from temporalio.service import RPCError
 
 from testkit.harness import WorkerProcesses
@@ -19,6 +20,9 @@ from testkit.invariants import SessionOutcome
 from shared.contract import ReplyUpdate, SessionInput
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
+from agent_executor.session_log.context import build_context
+from agent_executor.config import ExecutorSettings
+from agent_executor.worker import open_log_or_local_fake
 from tool_service.service import ToolService
 from agent_executor.workflow import AgentSession
 from shared.tool_catalog import TOOL_CATALOG
@@ -70,8 +74,8 @@ async def _answer_when_asked(client: Client, sid: str, step: int) -> None:
             return
         except WorkflowUpdateFailedError:
             pass  # not waiting at that step yet
-        except RPCError:
-            pass  # no worker answered in time
+        except (RPCError, RPCTimeoutOrCancelledError):
+            pass  # no worker answered in time (a timeout is not an RPCError in the SDK)
         await asyncio.sleep(0.3)
 
 
@@ -114,11 +118,15 @@ async def run_chaos(
             kills += 1
             if time.monotonic() - start > timeout_s:
                 raise TimeoutError(f"{n_sessions} sessions did not finish in {timeout_s} s")
-        # The workflow's result is small; the history is read by query, which needs a live worker, so do
-        # it now, before the workers are stopped.
-        results = {}
-        for (sid, handle), result in zip(handles.items(), all_done.result()):
-            results[sid] = SessionOutcome(result.status, result.steps, await handle.query(AgentSession.history))
+        # The workflow's result is small; the conversation is in the session log, which is opened the way the workers opened it
+        # (Postgres if SESSION_LOG_DSN is in the environment they inherited, else the SQLite file they share).
+        log = await open_log_or_local_fake(ExecutorSettings(), Path(data_dir))
+        try:
+            results = {}
+            for (sid, handle), result in zip(handles.items(), all_done.result()):
+                results[sid] = SessionOutcome(result.status, result.steps, build_context(await log.read("tenant-1", sid)))
+        finally:
+            await log.close()
     finally:
         for t in answerers:
             t.cancel()

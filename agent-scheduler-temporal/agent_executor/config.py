@@ -4,7 +4,8 @@ The executor is a service of its own: it reads its own variables here and shares
 (the session manager, the tool service). The session log's tunables (retention, threshold) are in its own TOML file, see
 agent_executor/session_log/config.py; this file holds the connection strings and secrets, which never go in a file.
 
-    SESSION_LOG_DSN            Postgres connection string of the session log's app role (unset: the executor runs without a session log)
+    SESSION_LOG_DSN            Postgres connection string of the session log's app role (unset: a local SQLite file stands in, for a laptop and the tests)
+    SESSION_LOG_REQUIRED       1: a worker without SESSION_LOG_DSN refuses to start (the setting for a real deployment)
     SESSION_LOG_RETENTION_DSN  Postgres connection string of the retention role (the purge job only)
     SESSION_LOG_KEY            base64 of 32 random bytes (MVP shared encryption key; required when SESSION_LOG_DSN is set)
     SESSION_LOG_CONFIG         path of the session log's TOML file (default: the one next to the code)
@@ -30,6 +31,7 @@ class ExecutorSettings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", frozen=True)  # other services' variables in the same environment are not ours
 
     session_log_dsn: str | None = None
+    session_log_required: bool = False
     session_log_retention_dsn: str | None = None
     session_log_key: SecretStr | None = None
     session_log_config: Path = DEFAULT_PATH
