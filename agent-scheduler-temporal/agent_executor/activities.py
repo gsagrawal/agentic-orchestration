@@ -100,9 +100,10 @@ class Activities:
         if existing is not None:  # this place is written already (a retry, or the activity that ran the tool): first write wins
             return existing.payload.model_dump(mode="json")
         if kind is Kind.TOOL_RESULT and payload.status != "denied":
-            # The workflow gave up waiting for run_tool, which could not write its result to the log. If the tool service holds
-            # the result, that is the truth: it, not the workflow's guess, goes in the log and to the model.
-            held = await asyncio.to_thread(self._tools.stored_result, f"{ev.session_id}:{ev.step}")
+            # The workflow gave up waiting for run_tool, which could not write its result to the log. Settle the call at the tool
+            # service: if it holds the result, that is the truth and goes in the log and to the model, instead of the workflow's
+            # guess; if not, the call is fenced, so no attempt still running can store a success after this guess is final.
+            held = await asyncio.to_thread(self._tools.settle, f"{ev.session_id}:{ev.step}")
             if held is not None:
                 payload = ToolResultPayload(status=held.status, value=held.value, tool=payload.tool)
         stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
