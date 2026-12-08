@@ -93,6 +93,15 @@ class Activities:
             payload = PAYLOAD_MODELS[kind].model_validate(ev.payload)
         except ValueError as e:  # a payload the log would not accept: retrying cannot help
             raise ApplicationError(f"bad {kind.value} payload: {e}", type="BadPayload", non_retryable=True)
+        existing = await self.log.get(ev.tenant, ev.session_id, ev.step, kind)
+        if existing is not None:  # this place is written already (a retry, or the activity that ran the tool): first write wins
+            return existing.payload.model_dump(mode="json")
+        if kind is Kind.TOOL_RESULT and payload.status != "denied":
+            # The workflow gave up waiting for run_tool, which could not write its result to the log. If the tool service holds
+            # the result, that is the truth: it, not the workflow's guess, goes in the log and to the model.
+            held = await asyncio.to_thread(self._tools.stored_result, f"{ev.session_id}:{ev.step}")
+            if held is not None:
+                payload = ToolResultPayload(status=held.status, value=held.value, tool=payload.tool)
         stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
         return stored.payload.model_dump(mode="json")
 

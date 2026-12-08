@@ -250,6 +250,32 @@ async def test_the_workflow_writes_what_it_decided_and_a_retry_changes_nothing(a
     assert (await on_attempt(2).run(acts.record_event, again))["status"] == "denied"
 
 
+async def test_a_result_the_tool_activity_wrote_wins_over_the_workflows_fallback_even_from_a_later_attempt(acts, log):
+    from agent_executor.models import LogEvent
+
+    await on_attempt(5).run(acts.run_tool, ToolCall("s1", 0, "lookup", {"k": "a"}, "acme"))  # ran, and wrote its result at attempt 5
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
+    stored = await on_attempt(1).run(acts.record_event, guess)  # the workflow gave up and records its guess: not a stale-attempt failure
+    assert stored["status"] == "ok"
+
+
+async def test_a_result_only_the_tool_service_holds_is_what_the_fallback_records(acts, log):
+    from agent_executor.models import LogEvent
+
+    acts._tools.execute("s1:0", 1, "lookup", {"k": "a"})  # the tool ran and stored its result, but the log write never happened
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
+    stored = await on_attempt(1).run(acts.record_event, guess)
+    assert stored["status"] == "ok" and stored["value"] == acts._tools.stored_result("s1:0").value
+    assert (await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload.status == "ok"
+
+
+async def test_a_fallback_for_a_call_the_tool_service_never_saw_is_recorded_as_given(acts, log):
+    from agent_executor.models import LogEvent
+
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
+    assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "error"
+
+
 async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
     from agent_executor.models import LogEvent
 
