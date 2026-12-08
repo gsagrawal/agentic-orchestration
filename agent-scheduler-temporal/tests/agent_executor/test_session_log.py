@@ -154,6 +154,35 @@ async def test_when_the_log_stays_down_the_model_is_told_the_call_was_not_made_n
     assert tools.ledger.counts() == {}
 
 
+async def _session_with_the_log_down(env, tmp_path, log, **agent_settings):
+    async def down(entry):
+        raise RuntimeError("the session log is down")
+
+    log.append = down
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
+    worker = Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all)
+    version = dataclasses.replace(agent([{"do": "finish"}]), **agent_settings)
+    start = env.client.start_workflow(
+        AgentSession.run, SessionInput(session_id, "acme", version, "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+    return worker, start
+
+
+async def test_a_stop_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
+    worker, start = await _session_with_the_log_down(env, tmp_path, log)
+    async with worker:
+        handle = await start
+        await handle.signal(AgentSession.stop)  # the write of the first message is being retried; stop must not wait for the log
+        assert (await handle.result()).status == "stopped"
+
+
+async def test_the_active_run_limit_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
+    worker, start = await _session_with_the_log_down(env, tmp_path, log, wait_expiry_s=10, active_limit_s=30)
+    async with worker:
+        handle = await start
+        assert (await handle.result()).status == "timed_out"
+
+
 async def test_a_retry_after_a_finished_tool_call_returns_the_same_result_without_a_second_effect(acts, log):
     call = ToolCall("s1", 0, "set_value", {"k": "a", "v": "1"}, "acme")
     first = await on_attempt(1).run(acts.run_tool, call)
@@ -262,11 +291,24 @@ async def test_a_result_the_tool_activity_wrote_wins_over_the_workflows_fallback
 async def test_a_result_only_the_tool_service_holds_is_what_the_fallback_records(acts, log):
     from agent_executor.models import LogEvent
 
-    acts._tools.execute("s1:0", 1, "lookup", {"k": "a"})  # the tool ran and stored its result, but the log write never happened
+    held = acts._tools.execute("s1:0", 1, "lookup", {"k": "a"})  # the tool ran and stored its result, but the log write never happened
     guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
     stored = await on_attempt(1).run(acts.record_event, guess)
-    assert stored["status"] == "ok" and stored["value"] == acts._tools.stored_result("s1:0").value
+    assert stored["status"] == "ok" and stored["value"] == held.value
     assert (await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload.status == "ok"
+
+
+async def test_a_tool_thread_that_finishes_after_the_fallback_cannot_store_a_success_the_log_has_denied(acts, log):
+    from agent_executor.models import LogEvent
+    from tool_service.service import StaleAttempt
+
+    started = acts._tools._begin("s1:0", 3, acts._tools._specs["set_value"])  # an attempt got as far as the effect and is still running
+    assert started[0] == "run"
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "set_value", "status": "error", "value": {"error": "not run"}})
+    assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "error"  # nothing stored yet: the guess becomes final
+    with pytest.raises(StaleAttempt):  # ...so the late attempt is turned away when it tries to store its result
+        acts._tools.execute("s1:0", 3, "set_value", {"k": "a", "v": "1"})
+    assert acts._tools.state("s1:0") == "started" and (await log.get("acme", "s1", 0, Kind.TOOL_RESULT)).payload.status == "error"
 
 
 async def test_a_fallback_for_a_call_the_tool_service_never_saw_is_recorded_as_given(acts, log):
