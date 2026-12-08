@@ -5,6 +5,7 @@ context has grown near the budget, and, as the last resort, dropping the oldest 
 decides the view only, and the same log always gives the same view, so a retried step is shown what the first attempt was.
 
 The builder reads and writes the session log (it stores the summaries it makes) but owns no activity or workflow logic."""
+import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -77,7 +78,8 @@ class ContextBuilder:
         writer = cfg.model or req.model
         # What goes to the summarising model has to fit its own window too; the oldest part is dropped if not.
         messages = fit(messages, self._config.limits_for(writer).budget(), counter_for(writer)).messages
-        text = self._summarise(SummaryRequest(req.session_id, writer, messages, INSTRUCTION.format(tokens=cfg.max_summary_tokens), cfg.max_summary_tokens))
+        request = SummaryRequest(req.session_id, writer, messages, INSTRUCTION.format(tokens=cfg.max_summary_tokens), cfg.max_summary_tokens)
+        text = await asyncio.to_thread(self._summarise, request)  # a model call: blocking I/O, kept off the event loop
         return await self._log.append(Entry(
             req.tenant, req.session_id, cutoff, Kind.SUMMARY, attempt,
             SummaryPayload(through_step=cutoff, from_step=from_step, text=text, model=writer)))
