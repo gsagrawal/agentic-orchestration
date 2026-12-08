@@ -201,6 +201,18 @@ def test_with_audit_required_a_worker_without_a_publisher_refuses_to_start(monke
         audit_from_env()
 
 
+async def test_with_session_log_required_a_worker_without_a_log_refuses_to_start(monkeypatch, tmp_path):
+    from agent_executor.config import ExecutorSettings
+    from agent_executor.worker import open_log_or_local_fake
+
+    monkeypatch.delenv("SESSION_LOG_DSN", raising=False)
+    monkeypatch.setenv("SESSION_LOG_REQUIRED", "1")
+    with pytest.raises(RuntimeError, match="SESSION_LOG_REQUIRED"):
+        await open_log_or_local_fake(ExecutorSettings(), tmp_path)
+    monkeypatch.delenv("SESSION_LOG_REQUIRED")
+    await (await open_log_or_local_fake(ExecutorSettings(), tmp_path)).close()  # without the strict mode: the local fake
+
+
 def test_the_executor_picks_kafka_the_file_fake_or_neither_from_the_environment(monkeypatch, tmp_path):
     from agent_executor.worker import audit_from_env
     from audit.kafka_publisher import KafkaAuditPublisher
