@@ -103,7 +103,15 @@ class Activities:
             held = await asyncio.to_thread(self._tools.settle, f"{ev.session_id}:{ev.step}")
             if held is not None:
                 payload = ToolResultPayload(status=held.status, value=held.value, tool=payload.tool)
-        stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
+        try:
+            stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
+        except ApplicationError as e:
+            # Lost the race to an attempt of the activity that ran the tool, which wrote this place between the read above and the
+            # append: what it wrote is the answer, not a failure.
+            existing = await self.log.get(ev.tenant, ev.session_id, ev.step, kind) if e.type == "StaleAttempt" else None
+            if existing is None:
+                raise
+            stored = existing
         return stored.payload.model_dump(mode="json")
 
     @activity.defn

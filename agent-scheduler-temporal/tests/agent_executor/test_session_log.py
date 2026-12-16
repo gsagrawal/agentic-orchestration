@@ -154,30 +154,52 @@ async def test_when_the_log_stays_down_the_model_is_told_the_call_was_not_made_n
     assert tools.ledger.counts() == {}
 
 
-async def _session_with_the_log_down(env, tmp_path, log, **agent_settings):
-    async def down(entry):
+async def _session_with_the_log_down(env, tmp_path, log, down="append", **agent_settings):
+    """A session whose log fails every write (down="append") or every read (down="read"). Returns the worker, the start call and the
+    list the failures are counted in."""
+    failures = []
+
+    async def fail(*args, **kwargs):
+        failures.append(1)
         raise RuntimeError("the session log is down")
 
-    log.append = down
+    setattr(log, down, fail)
     session_id = f"s-{uuid.uuid4().hex[:8]}"
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
     worker = Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all)
-    version = dataclasses.replace(agent([{"do": "finish"}]), **agent_settings)
+    version = dataclasses.replace(agent([{"do": "finish"}]), wait_expiry_s=10, **agent_settings)
     start = env.client.start_workflow(
         AgentSession.run, SessionInput(session_id, "acme", version, "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
-    return worker, start
+    return worker, start, failures
 
 
-async def test_a_stop_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
-    worker, start = await _session_with_the_log_down(env, tmp_path, log)
+async def _stop_once_the_log_has_failed(handle, failures, limit_s):
+    """Sends stop only after the activity has failed at least once, so stop arrives while the retries are what the session waits
+    for, and checks that the session ended long before its active-run limit would have ended it."""
+    from tests.helpers import wait_until
+
+    await wait_until(lambda: len(failures) >= 1)
+    await handle.signal(AgentSession.stop)
+    assert (await handle.result()).status == "stopped"
+    described = await handle.describe()
+    assert (described.close_time - described.start_time).total_seconds() < limit_s / 2
+
+
+async def test_a_stop_ends_a_session_that_is_waiting_to_write_to_a_log_that_is_down(env, tmp_path, log):
+    worker, start, failures = await _session_with_the_log_down(env, tmp_path, log, active_limit_s=3000)
     async with worker:
-        handle = await start
-        await handle.signal(AgentSession.stop)  # the write of the first message is being retried; stop must not wait for the log
-        assert (await handle.result()).status == "stopped"
+        await _stop_once_the_log_has_failed(await start, failures, 3000)
+
+
+async def test_a_stop_ends_a_session_whose_model_call_cannot_read_its_context_from_a_log_that_is_down(env, tmp_path, log):
+    await log.append(Entry("acme", "s1", 0, Kind.INPUT, 1, InputPayload(messages=[{"content": "hi"}])))  # (so the first write is not what waits)
+    worker, start, failures = await _session_with_the_log_down(env, tmp_path, log, down="read", active_limit_s=3000)
+    async with worker:
+        await _stop_once_the_log_has_failed(await start, failures, 3000)
 
 
 async def test_the_active_run_limit_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
-    worker, start = await _session_with_the_log_down(env, tmp_path, log, wait_expiry_s=10, active_limit_s=30)
+    worker, start, _ = await _session_with_the_log_down(env, tmp_path, log, active_limit_s=30)
     async with worker:
         handle = await start
         assert (await handle.result()).status == "timed_out"
@@ -316,6 +338,23 @@ async def test_a_fallback_for_a_call_the_tool_service_never_saw_is_recorded_as_g
 
     guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
     assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "error"
+
+
+async def test_losing_the_append_to_the_tool_activity_returns_what_it_wrote_not_a_failure(acts, log):
+    from agent_executor.models import LogEvent
+
+    real_get, calls = log.get, []
+
+    async def get_then_lose_the_race(tenant, session, step, kind):
+        found = await real_get(tenant, session, step, kind)
+        if not calls:  # the first read finds nothing; before the append, the tool activity (attempt 5) writes the result
+            calls.append(1)
+            await log.append(Entry("acme", "s1", 0, Kind.TOOL_RESULT, 5, ToolResultPayload(status="ok", value={"r": 1}, tool="lookup")))
+        return found
+
+    log.get = get_then_lose_the_race
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
+    assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "ok"
 
 
 async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
