@@ -203,3 +203,14 @@ def test_the_context_for_a_step_stops_before_that_steps_own_reply_request_and_re
 def test_a_human_reply_and_a_tool_result_cannot_both_take_the_same_step():
     assert seq_for(2, Kind.HUMAN_REPLY) == seq_for(2, Kind.TOOL_RESULT)  # a step asks a human or calls a tool, never both
     assert len({seq_for(2, k) for k in (Kind.MODEL_REPLY, Kind.TOOL_REQUEST, Kind.TOOL_RESULT, Kind.INPUT)}) == 4
+
+
+def test_workers_that_start_together_on_a_fresh_directory_can_all_open_the_sqlite_log(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_executor.session_log.sqlite import SqliteSessionLog
+
+    path = str(tmp_path / "session_log.db")
+    with ThreadPoolExecutor(8) as pool:
+        opened = list(pool.map(lambda _: SqliteSessionLog(path), range(8)))  # none of them fails on the switch to WAL
+    assert len(opened) == 8

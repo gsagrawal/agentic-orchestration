@@ -19,6 +19,9 @@ class WorkerProcesses:
     def spawn(self, tool_delay: float = 0.0, fault: str | None = None, graceful_shutdown: float | None = None) -> subprocess.Popen:
         """fault="<point>:<kill|stop>" arms tool_service.fault in that process only."""
         env = dict(os.environ)
+        # The test workers share the SQLite session log in their data directory, whatever the environment says: the tests that read the
+        # conversation back (tests/helpers.py, testkit/chaos.py) read that file.
+        env.pop("SESSION_LOG_DSN", None)
         if fault:
             env["AGENT_FAULT"] = fault
             env["AGENT_FAULT_FILE"] = os.path.join(self.data_dir, f"fault-{uuid.uuid4().hex[:6]}")
