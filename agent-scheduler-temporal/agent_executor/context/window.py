@@ -35,11 +35,14 @@ class Fitted:
 
 def _units(messages: list[Message]) -> list[list[Message]]:
     """Messages grouped so that none that belong together are split: everything of one step (the model's action, a system note,
-    the tool result or human answer) is one unit; a message from the user is a unit of its own."""
+    the tool result or human answer) is one unit, and so are the messages from the user that were delivered together (they sit
+    side by side, with no model reply between them): a batch is shown whole or omitted whole, never in part."""
     units: list[list[Message]] = []
     for m in messages:
-        step = m.get("step")
-        if m["role"] != "user" and units and units[-1][0]["role"] != "user" and units[-1][0].get("step") == step:
+        last = units[-1][0] if units else None
+        same_step = last is not None and last["role"] != "user" and m["role"] != "user" and last.get("step") == m.get("step")
+        both_user = last is not None and last["role"] == "user" and m["role"] == "user"
+        if same_step or both_user:
             units[-1].append(m)
         else:
             units.append([m])
@@ -59,8 +62,9 @@ def _total(messages: list[Message], counter: TokenCounter) -> int:
 def fit(messages: list[Message], budget: int, counter: TokenCounter) -> Fitted:
     if _total(messages, counter) <= budget:
         return Fitted(messages)
-    units = _units(messages)
-    first, rest = (units[0], units[1:]) if units and units[0][0]["role"] == "user" else ([], units)
+    first = messages[:1] if messages and messages[0]["role"] == "user" else []  # the task: always kept, and on its own
+    units = _units(messages[len(first):])
+    rest = units
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 

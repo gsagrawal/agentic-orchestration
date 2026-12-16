@@ -121,3 +121,12 @@ def test_a_human_answer_that_says_result_too_large_can_still_be_replaced():
                 {"role": "human", "step": 0, "content": "result too large " + "x" * 20_000}]
     fitted = fit(messages, 600, ApproxTokenCounter())
     assert fitted.replaced == 1 and fitted.messages[-1]["content"].startswith("result too large to show here")
+
+
+def test_messages_delivered_together_are_shown_whole_or_omitted_whole():
+    batch = [user("first of the batch " + "x" * 400, message_id="m1"), user("second of the batch", message_id="m2")]
+    msgs = [user("the task")] + step(0) + step(1) + batch
+    fitted = fit(msgs, tokens([user("the task")]) + tokens(batch) + 60, C)
+    shown = [m for m in fitted.messages if m.get("message_id")]
+    assert shown in ([], batch)  # never only the second one
+    assert shown == batch  # the newest unit is always kept
