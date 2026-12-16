@@ -223,3 +223,10 @@ def test_a_page_read_back_with_read_result_is_not_changed_by_scrubbing_it_again(
     assert scrub(page) == page
     assert scrub('{"password": "[REDACTED]"}') == '{"password": "[REDACTED]"}'
     assert scrub("password=hunter2") == "password=[REDACTED]"  # a real secret is still redacted
+
+
+def test_only_a_complete_redaction_marker_is_left_alone_text_after_it_is_redacted():
+    from shared.scrub import scrub
+    assert scrub("password=[REDACTED]s3cr3t") == "password=[REDACTED]"
+    assert scrub("token=[REDACTED]s3cr3t") == "token=[REDACTED]"
+    assert scrub('{"password": "[REDACTED]"}') == '{"password": "[REDACTED]"}'

@@ -61,3 +61,10 @@ def test_a_failed_result_too_big_to_fit_gets_the_notice_because_read_result_cann
             result(0, 20_000, status="error")]
     fitted = fit(msgs, 700, C, shrink=lambda m, tokens: make_stub(m, tokens, 20))
     assert fitted.messages[-1]["value"]["error"].startswith("result too large")
+
+
+def test_when_even_the_stub_does_not_fit_the_shorter_notice_is_tried_before_giving_up():
+    msgs = [{"role": "user", "content": "task"}, {"role": "assistant", "step": 0, "action": {"do": "tool"}}, result(0, 20_000)]
+    big = lambda m, tokens: make_stub(m, tokens, 5_000)  # a stub that is itself too large
+    fitted = fit(msgs, 700, C, shrink=big)
+    assert fitted.messages[-1]["value"]["error"].startswith("result too large")
