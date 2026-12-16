@@ -54,3 +54,10 @@ def test_a_result_too_big_to_fit_alone_becomes_a_stub_when_the_agent_can_read_it
     assert fitted.replaced == 1 and fitted.messages[-1]["value"]["stub"] is True
     without = fit(msgs, 700, C)  # no read_result: only a notice, with no way back
     assert without.messages[-1]["value"]["error"].startswith("result too large")
+
+
+def test_a_failed_result_too_big_to_fit_gets_the_notice_because_read_result_cannot_read_it():
+    msgs = [{"role": "user", "content": "task"}, {"role": "assistant", "step": 0, "action": {"do": "tool"}},
+            result(0, 20_000, status="error")]
+    fitted = fit(msgs, 700, C, shrink=lambda m, tokens: make_stub(m, tokens, 20))
+    assert fitted.messages[-1]["value"]["error"].startswith("result too large")

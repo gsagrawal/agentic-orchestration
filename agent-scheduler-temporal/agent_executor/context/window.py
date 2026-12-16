@@ -90,7 +90,7 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
         if not candidates:
             raise ContextTooLarge(f"the task and the newest step need more than the budget of {budget} tokens")
         tokens, i = max(candidates)
-        if shrink is not None and view[i]["role"] == "tool":
+        if shrink is not None and view[i]["role"] == "tool" and view[i].get("status") == "ok":  # only an ok result can be read back
             view[i] = shrink(view[i], tokens)
         else:
             notice = TOO_LARGE.format(tokens=tokens)
