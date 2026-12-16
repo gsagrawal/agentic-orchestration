@@ -57,6 +57,12 @@ def _can_shrink(m: Message) -> bool:
     return m["role"] in _SHRINKABLE and not is_stub(m) and m.get("value", m.get("content")) is not None
 
 
+def _notice(m: Message, tokens: int) -> Message:
+    """The message with its result replaced by a notice that says how large it was (and no way back to it)."""
+    notice = TOO_LARGE.format(tokens=tokens)
+    return {**m, "value": {"error": notice}} if m["role"] == "tool" else {**m, "content": notice}
+
+
 def _total(messages: list[Message], counter: TokenCounter) -> int:
     return sum(counter.count(m) for m in messages)
 
@@ -84,18 +90,24 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
     omitted = sum(len(u) for u in dropped)
 
     view = [m for unit in kept for m in unit]
-    replaced: set[int] = set()  # positions in `view` already replaced by a notice in this call
+    replaced: set[int] = set()  # positions in `view` already replaced in this call (by a stub or a notice)
+    stubbed: set[int] = set()  # of those, the ones replaced by a stub, which can still be cut down to the shorter notice
     while _total(first, counter) + (marker_cost if omitted else 0) + _total(view, counter) > budget:
         candidates = [(counter.count(m), i) for i, m in enumerate(view) if i not in replaced and _can_shrink(m)]
-        if not candidates:
-            raise ContextTooLarge(f"the task and the newest step need more than the budget of {budget} tokens")
-        tokens, i = max(candidates)
-        if shrink is not None and view[i]["role"] == "tool" and view[i].get("status") == "ok":  # only an ok result can be read back
-            view[i] = shrink(view[i], tokens)
+        if candidates:
+            tokens, i = max(candidates)
+            if shrink is not None and view[i]["role"] == "tool" and view[i].get("status") == "ok":  # only an ok result can be read back
+                view[i] = shrink(view[i], tokens)
+                stubbed.add(i)
+            else:
+                view[i] = _notice(view[i], tokens)
+            replaced.add(i)
+        elif stubbed:  # last resort: the stub is still too big, so say only that the result was too large
+            i = max(stubbed, key=lambda j: counter.count(view[j]))
+            view[i] = _notice(view[i], view[i]["value"]["about_tokens"])
+            stubbed.discard(i)
         else:
-            notice = TOO_LARGE.format(tokens=tokens)
-            view[i] = {**view[i], "value": {"error": notice}} if view[i]["role"] == "tool" else {**view[i], "content": notice}
-        replaced.add(i)
+            raise ContextTooLarge(f"the task and the newest step need more than the budget of {budget} tokens")
 
     marker = [{"role": "system", "content": OMITTED.format(n=omitted)}] if omitted else []
     return Fitted(first + marker + view, omitted, len(replaced))
