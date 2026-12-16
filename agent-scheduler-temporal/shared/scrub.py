@@ -17,9 +17,9 @@ _PATTERNS = [
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), REDACTED),
     # name = value / name: value for names that are always secrets: a quoted value (spaces allowed) or one word, of ANY length
     # ("password=admin" is a leaked password however short it is)
-    (re.compile(r"(?i)((?:api[_-]?key|secret|passw(?:or)?d)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]+)"), r"\g<1>" + REDACTED),
+    (re.compile(r"(?i)((?:api[_-]?key|secret|passw(?:or)?d)[\"']?\s*[:=]\s*)(?!\"\[REDACTED\]\"|'\[REDACTED\]'|\[REDACTED\](?![^\s\"',;]))(?:\"[^\"]*\"|'[^']*'|[^\s\"',;]+)"), r"\g<1>" + REDACTED),
     # "token" is also a count in "max_tokens: 4096", so a bare number that short is left alone; anything with a letter, or long, is not
-    (re.compile(r"(?i)(token[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|(?=[^\s\"',;]*[A-Za-z])[^\s\"',;]+|[^\s\"',;]{6,})"), r"\g<1>" + REDACTED),
+    (re.compile(r"(?i)(token[\"']?\s*[:=]\s*)(?!\"\[REDACTED\]\"|'\[REDACTED\]'|\[REDACTED\](?![^\s\"',;]))(?:\"[^\"]*\"|'[^']*'|(?=[^\s\"',;]*[A-Za-z])[^\s\"',;]+|[^\s\"',;]{6,})"), r"\g<1>" + REDACTED),
 ]
 # A dict key that names a secret: its value is redacted whatever it looks like.
 # It must END with the word, so "access_token" and "client_secret" match and "token_count" does not.

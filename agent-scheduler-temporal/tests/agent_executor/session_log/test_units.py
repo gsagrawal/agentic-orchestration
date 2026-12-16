@@ -214,3 +214,19 @@ def test_workers_that_start_together_on_a_fresh_directory_can_all_open_the_sqlit
     with ThreadPoolExecutor(8) as pool:
         opened = list(pool.map(lambda _: SqliteSessionLog(path), range(8)))  # none of them fails on the switch to WAL
     assert len(opened) == 8
+
+
+def test_a_page_read_back_with_read_result_is_not_changed_by_scrubbing_it_again():
+    from agent_executor.context.stub import read_stored
+    from shared.scrub import scrub
+    page = read_stored(scrub({"password": "hunter2", "token": "abcdef123456"}), 3, 0, None, 1_000)
+    assert scrub(page) == page
+    assert scrub('{"password": "[REDACTED]"}') == '{"password": "[REDACTED]"}'
+    assert scrub("password=hunter2") == "password=[REDACTED]"  # a real secret is still redacted
+
+
+def test_only_a_complete_redaction_marker_is_left_alone_text_after_it_is_redacted():
+    from shared.scrub import scrub
+    assert scrub("password=[REDACTED]s3cr3t") == "password=[REDACTED]"
+    assert scrub("token=[REDACTED]s3cr3t") == "token=[REDACTED]"
+    assert scrub('{"password": "[REDACTED]"}') == '{"password": "[REDACTED]"}'

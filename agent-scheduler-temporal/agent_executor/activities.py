@@ -9,17 +9,19 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from agent_executor.context.builder import ContextBuilder, ViewRequest
 from agent_executor.context.config import ContextConfig
+from agent_executor.context.stub import READ_RESULT, ReadResultArgs, read_stored
 from agent_executor.context.window import ContextTooLarge
 from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
 from agent_executor.session_log.memory import InMemorySessionLog
 from agent_executor.session_log.models import (
-    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
-    check_id,
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload,
+    ToolResultPayload, check_id,
 )
 from agent_executor.session_log.store import SessionLog
 from audit.models import LOG_POINT_AUTHORIZE, make_event
@@ -27,7 +29,7 @@ from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from tool_service.service import StaleAttempt, ToolService, UnknownTool
+from tool_service.service import StaleAttempt, ToolResult, ToolService, UnknownTool
 
 
 # The audit publisher's own threads, and how long an activity waits for one publish (less than the activity's start-to-close timeout).
@@ -75,7 +77,8 @@ class Activities:
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
             try:
-                view = await self._view.view(ViewRequest(req.tenant, req.session_id, req.step, req.model))
+                view = await self._view.view(
+                    ViewRequest(req.tenant, req.session_id, req.step, req.model, req.can_fetch))
             except ContextTooLarge as e:  # no retry can make the task and the newest step smaller
                 raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
             action = self._model.call(dataclasses.replace(req, history=view))
@@ -174,10 +177,13 @@ class Activities:
             # did reach it, the honest answer is "outcome unknown".
             not_made = await asyncio.to_thread(self._tools.fence_if_unseen, key, attempt)
             raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE if not_made else "SessionLogDown") from e
-        try:
-            # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
-            # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
+        # The tool service is blocking (SQLite, sleep): keep it off the event loop. Both branches heartbeat from the loop while
+        # they run so Temporal can tell this worker is alive.
+        if call.tool == READ_RESULT:  # run here, not by the tool service: it reads an earlier result of this session from the log
+            running = asyncio.ensure_future(self._read_result(call))
+        else:
             running = asyncio.ensure_future(asyncio.to_thread(self._tools.execute, key, attempt, call.tool, call.args))
+        try:
             while True:
                 done, _ = await asyncio.wait({running}, timeout=HEARTBEAT_INTERVAL_S)
                 if done:
@@ -190,7 +196,10 @@ class Activities:
         except UnknownTool as e:
             raise ApplicationError(f"no metadata for tool {e}", type="UnknownTool", non_retryable=True)
         except asyncio.CancelledError:
-            running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
+            if call.tool == READ_RESULT:
+                running.cancel()  # a read only: nothing to finish
+            else:
+                running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
             raise
         outcome = {"status": result.status, "value": result.value}
         try:
@@ -235,6 +244,20 @@ class Activities:
         ]
 
     # ---- private helpers, after the activities that call them ----
+
+    async def _read_result(self, call: ToolCall) -> ToolResult:
+        """read_result {"step": n, "offset": 0}: a part of what the tool of step n returned, as the log holds it (the scrubbed copy).
+        It only reads, so a retry is safe, and it reads only this session's own log, whatever the arguments say."""
+        try:
+            args = ReadResultArgs.model_validate(call.args)
+        except ValidationError:
+            return ToolResult("error", {"error": 'read_result needs {"step": <a step number>} and, to read on, an "offset"'})
+        if args.step >= call.step:
+            return ToolResult("error", {"error": f"step {args.step} has not happened yet"})
+        stored = await self.log.get(call.tenant, call.session_id, args.step, Kind.TOOL_RESULT)
+        if stored is None or stored.payload.status != "ok":
+            return ToolResult("error", {"error": f"step {args.step} has no result to read"})
+        return ToolResult("ok", read_stored(stored.payload.value, args.step, args.offset, args.limit, self._context.stubbing.fetch_chars))
 
     async def _publish(self, event) -> None:
         """Publishes on the audit pool, waiting at most AUDIT_PUBLISH_WAIT_S. The event id is the same on every attempt, so if a publish

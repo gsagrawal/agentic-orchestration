@@ -1,6 +1,6 @@
 # Large context: how the model's context is kept within its window
 
-Status: agreed order (drop, stub, summarise), one pull request each. Built so far: phase 1 (budget, drop the oldest); the rest is the plan, marked "not built yet". The code is `agent_executor/context/`; the settings are `agent_executor/context/context.toml`. Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Open work is tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: agreed order (drop, stub, summarise), one pull request each. Built so far: phases 1 and 2 (budget, stubs); the rest is the plan, marked "not built yet". The code is `agent_executor/context/`; the settings are `agent_executor/context/context.toml`. Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Open work is tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
@@ -23,8 +23,8 @@ Most of the size is usually tool output (file contents, command output), not the
 
 1. Read the conversation from the log: every entry before this step, and the messages that arrived just before it.
 2. (Phase 3, not built yet.) If the conversation has reached 80% of the budget, make a summary of the early steps (or find the one a first attempt stored) and use it in their place.
-3. (Phase 2, not built yet.) For an agent that holds `read_result`, replace each large, old tool result with a stub.
-4. Fit what is left to the budget: drop the oldest whole steps, with a visible marker. If one result alone is too large, show a notice.
+3. For an agent that holds `read_result`, replace each large, old tool result with a stub.
+4. Fit what is left to the budget: drop the oldest whole steps, with a visible marker. If one result alone is too large, show a stub (or a notice, for an agent without `read_result`).
 5. If the task and the newest step still do not fit, the step fails for good (`ContextTooLarge`). No retry can make them smaller.
 6. Call the model with that view. Its reply and any tool result are written to the log in full, as before.
 
@@ -35,6 +35,7 @@ Most of the size is usually tool output (file contents, command output), not the
 | Budget and settings | `context/config.py`, `context/context.toml` |
 | Token counting | `context/tokens.py` |
 | Dropping, notices | `context/window.py` (`fit`) |
+| Stubs and `read_result` | `context/stub.py` |
 
 ## 4. The three phases
 
@@ -46,7 +47,7 @@ Most of the size is usually tool output (file contents, command output), not the
 - A single result larger than the whole budget is replaced by a notice (never cut). If the task and the newest step cannot fit, the step fails with `ContextTooLarge`.
 - Cost: dropped detail is gone from the model's view (it stays in the log). The start of the view moves as the conversation grows, so a provider's prompt cache helps little once dropping starts.
 
-### Phase 2: stubs, with a way to read the original back (not built yet)
+### Phase 2: stubs, with a way to read the original back
 
 - Opt-in per agent: only an agent that holds the `read_result` tool is shown stubs (otherwise a stub would promise a way back the agent does not have).
 - A successful tool result larger than `stub_over_tokens` is stubbed once it is older than `keep_full_steps` steps. The newest results are shown whole however large. A failed or denied result is small and the model needs it, so it is never stubbed.

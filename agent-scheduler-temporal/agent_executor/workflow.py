@@ -23,6 +23,7 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from agent_executor.activities import Activities
+    from agent_executor.context.stub import READ_RESULT
     from agent_executor.models import (
         AUDIT_MAX_ATTEMPTS, HEARTBEAT_TIMEOUT_S, LOG_UNAVAILABLE, TOOL_MAX_ATTEMPTS, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall,
     )
@@ -169,7 +170,8 @@ class AgentSession:
                 # a stop or the active-run limit gives the wait up (the checks at the top of the loop then end the session).
                 action = await self._until_stop_or_deadline(workflow.execute_activity_method(
                     Activities.call_model,
-                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model),
+                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model,
+                                 can_fetch=READ_RESULT in specs and specs[READ_RESULT].grant in agent.grants),
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
                 ))
