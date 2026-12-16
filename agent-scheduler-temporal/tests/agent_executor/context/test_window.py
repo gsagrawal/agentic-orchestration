@@ -114,3 +114,10 @@ def test_a_model_only_names_what_differs_from_the_default(tmp_path):
 
 def test_the_shipped_file_loads():
     assert ContextConfig.load().default.budget() > 0
+
+
+def test_a_human_answer_that_says_result_too_large_can_still_be_replaced():
+    messages = [{"role": "user", "content": "task"}, {"role": "assistant", "step": 0, "action": {"do": "ask_human"}},
+                {"role": "human", "step": 0, "content": "result too large " + "x" * 20_000}]
+    fitted = fit(messages, 600, ApproxTokenCounter())
+    assert fitted.replaced == 1 and fitted.messages[-1]["content"].startswith("result too large to show here")

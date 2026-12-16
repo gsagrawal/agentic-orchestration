@@ -306,7 +306,7 @@ def test_the_migration_that_adds_the_kinds_can_be_undone_only_while_none_of_them
 
     with pg.migrated_database(pg_admin_dsn, ALEMBIC_INI) as (_, owner):
         cfg = Config(str(ALEMBIC_INI))
-        cfg.set_main_option("sqlalchemy.url", owner)
+        cfg.set_main_option("sqlalchemy.url", owner.replace("%", "%%"))
         with psycopg.connect(owner, autocommit=True) as conn:
             conn.execute("INSERT INTO session_log_entries (tenant_id, session_id, seq, step, kind, attempt, key_id, payload, payload_size)"
                          " VALUES ('acme', 's1', 3, 0, 'input', 1, 'k', '\\x00', 1)")
