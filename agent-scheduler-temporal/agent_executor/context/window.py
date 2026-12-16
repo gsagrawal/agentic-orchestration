@@ -37,11 +37,14 @@ class Fitted:
 
 def _units(messages: list[Message]) -> list[list[Message]]:
     """Messages grouped so that none that belong together are split: everything of one step (the model's action, a system note,
-    the tool result or human answer) is one unit; a message from the user is a unit of its own."""
+    the tool result or human answer) is one unit, and so are the messages from the user that were delivered together (they sit
+    side by side, with no model reply between them): a batch is shown whole or omitted whole, never in part."""
     units: list[list[Message]] = []
     for m in messages:
-        step = m.get("step")
-        if m["role"] != "user" and units and units[-1][0]["role"] != "user" and units[-1][0].get("step") == step:
+        last = units[-1][0] if units else None
+        same_step = last is not None and last["role"] != "user" and m["role"] != "user" and last.get("step") == m.get("step")
+        both_user = last is not None and last["role"] == "user" and m["role"] == "user"
+        if same_step or both_user:
             units[-1].append(m)
         else:
             units.append([m])
@@ -63,13 +66,12 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
     from); without it the replacement is a notice with no way back."""
     if _total(messages, counter) <= budget:
         return Fitted(messages)
-    units = _units(messages)
-    # Pinned: the task, and the summary that stands in for the steps after it (it is the only record of them).
-    pinned = 1 if units and units[0][0]["role"] == "user" else 0
-    if pinned and len(units) > 1 and units[1][0].get("summary"):
+    # Pinned: the task, on its own, and the summary that stands in for the steps after it (it is the only record of them).
+    pinned = 1 if messages and messages[0]["role"] == "user" else 0
+    if pinned and len(messages) > 1 and messages[1].get("summary"):
         pinned = 2
-    first = [m for unit in units[:pinned] for m in unit]
-    rest = units[pinned:]
+    first = messages[:pinned]
+    rest = _units(messages[pinned:])
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 

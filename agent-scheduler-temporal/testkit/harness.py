@@ -22,6 +22,7 @@ class WorkerProcesses:
         # The test workers share the SQLite session log in their data directory, whatever the environment says: the tests that read the
         # conversation back (tests/helpers.py, testkit/chaos.py) read that file.
         env.pop("SESSION_LOG_DSN", None)
+        env["SESSION_LOG_REQUIRED"] = "0"  # (strict mode would refuse to start without the DSN just removed)
         if fault:
             env["AGENT_FAULT"] = fault
             env["AGENT_FAULT_FILE"] = os.path.join(self.data_dir, f"fault-{uuid.uuid4().hex[:6]}")
