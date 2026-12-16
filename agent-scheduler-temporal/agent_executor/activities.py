@@ -177,28 +177,30 @@ class Activities:
             # did reach it, the honest answer is "outcome unknown".
             not_made = await asyncio.to_thread(self._tools.fence_if_unseen, key, attempt)
             raise ApplicationError(f"the session log could not be written: {e!r}", type=LOG_UNAVAILABLE if not_made else "SessionLogDown") from e
-        if call.tool == READ_RESULT:
-            # Run here, not by the tool service: it reads an earlier result of this session back from the session log.
-            result = await self._read_result(call)
+        # The tool service is blocking (SQLite, sleep): keep it off the event loop. Both branches heartbeat from the loop while
+        # they run so Temporal can tell this worker is alive.
+        if call.tool == READ_RESULT:  # run here, not by the tool service: it reads an earlier result of this session from the log
+            running = asyncio.ensure_future(self._read_result(call))
         else:
-            try:
-                # The tool service is blocking (SQLite, sleep): keep it off the event loop, and
-                # heartbeat from the loop while it runs so Temporal can tell this worker is alive.
-                running = asyncio.ensure_future(asyncio.to_thread(self._tools.execute, key, attempt, call.tool, call.args))
-                while True:
-                    done, _ = await asyncio.wait({running}, timeout=HEARTBEAT_INTERVAL_S)
-                    if done:
-                        result = running.result()
-                        break
-                    activity.heartbeat()
-            except StaleAttempt as e:
-                # A newer attempt owns this key. Retrying this one can never help.
-                raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
-            except UnknownTool as e:
-                raise ApplicationError(f"no metadata for tool {e}", type="UnknownTool", non_retryable=True)
-            except asyncio.CancelledError:
+            running = asyncio.ensure_future(asyncio.to_thread(self._tools.execute, key, attempt, call.tool, call.args))
+        try:
+            while True:
+                done, _ = await asyncio.wait({running}, timeout=HEARTBEAT_INTERVAL_S)
+                if done:
+                    result = running.result()
+                    break
+                activity.heartbeat()
+        except StaleAttempt as e:
+            # A newer attempt owns this key. Retrying this one can never help.
+            raise ApplicationError(str(e), type="StaleAttempt", non_retryable=True)
+        except UnknownTool as e:
+            raise ApplicationError(f"no metadata for tool {e}", type="UnknownTool", non_retryable=True)
+        except asyncio.CancelledError:
+            if call.tool == READ_RESULT:
+                running.cancel()  # a read only: nothing to finish
+            else:
                 running.add_done_callback(_consume)  # the thread cannot be interrupted; let it finish quietly
-                raise
+            raise
         outcome = {"status": result.status, "value": result.value}
         try:
             # The model's next context is read from this entry, so it has to be there: the log keeps the scrubbed copy, and the
