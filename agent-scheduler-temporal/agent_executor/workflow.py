@@ -304,6 +304,9 @@ class AgentSession:
             await workflow.wait_condition(lambda: task.done() or self._stop_requested, timeout=timedelta(seconds=remaining_s))
         except asyncio.TimeoutError:
             pass
+        except BaseException:  # the workflow itself is being cancelled: the activity is ours, so it is cancelled with it
+            task.cancel()
+            raise
         if task.done():
             return task.result()
         task.cancel()
