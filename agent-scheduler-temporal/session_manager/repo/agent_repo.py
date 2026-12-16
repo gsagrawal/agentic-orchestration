@@ -37,6 +37,7 @@ class AgentRepo:
             grants=data["grants"],
             step_cap=data["step_cap"],
             script=data["script"],
+            model=data.get("model", "default"),
             loop=data.get("loop", False),
             **timers,
         )

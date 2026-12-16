@@ -5,6 +5,7 @@ A laptop and the tests, not production."""
 import asyncio
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS entries (
     attempt INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (tenant, session_id, seq));
 CREATE TABLE IF NOT EXISTS ended (tenant TEXT NOT NULL, session_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tenant, session_id));
 """
+WAL_SWITCH_WAIT_S = 10.0
 COLUMNS = "tenant, session_id, step, kind, attempt, payload"
 
 
@@ -45,10 +47,24 @@ def _entry(row) -> Entry:
 class SqliteSessionLog:
     def __init__(self, path: str):
         self._path = path
-        conn = sqlite3.connect(path)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(path, timeout=30)
+        self._switch_to_wal(conn)
         conn.executescript(SCHEMA)
         conn.close()
+
+    @staticmethod
+    def _switch_to_wal(conn: sqlite3.Connection) -> None:
+        """Workers that start together on a fresh data directory all try this switch, and SQLite does not apply the busy timeout to
+        it: the loser fails at once with "database is locked". Retried for a bounded time (the winner is done in milliseconds)."""
+        give_up_at = time.monotonic() + WAL_SWITCH_WAIT_S
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError:
+                if time.monotonic() > give_up_at:
+                    raise
+                time.sleep(0.05)
 
     async def append(self, entry: Entry) -> Entry:
         return await asyncio.to_thread(self._append, entry)  # blocking I/O: off the event loop

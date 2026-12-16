@@ -154,30 +154,52 @@ async def test_when_the_log_stays_down_the_model_is_told_the_call_was_not_made_n
     assert tools.ledger.counts() == {}
 
 
-async def _session_with_the_log_down(env, tmp_path, log, **agent_settings):
-    async def down(entry):
+async def _session_with_the_log_down(env, tmp_path, log, down="append", **agent_settings):
+    """A session whose log fails every write (down="append") or every read (down="read"). Returns the worker, the start call and the
+    list the failures are counted in."""
+    failures = []
+
+    async def fail(*args, **kwargs):
+        failures.append(1)
         raise RuntimeError("the session log is down")
 
-    log.append = down
+    setattr(log, down, fail)
     session_id = f"s-{uuid.uuid4().hex[:8]}"
     acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), session_log=log)
     worker = Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all)
-    version = dataclasses.replace(agent([{"do": "finish"}]), **agent_settings)
+    version = dataclasses.replace(agent([{"do": "finish"}]), wait_expiry_s=10, **agent_settings)
     start = env.client.start_workflow(
         AgentSession.run, SessionInput(session_id, "acme", version, "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
-    return worker, start
+    return worker, start, failures
 
 
-async def test_a_stop_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
-    worker, start = await _session_with_the_log_down(env, tmp_path, log)
+async def _stop_once_the_log_has_failed(handle, failures, limit_s):
+    """Sends stop only after the activity has failed at least once, so stop arrives while the retries are what the session waits
+    for, and checks that the session ended long before its active-run limit would have ended it."""
+    from tests.helpers import wait_until
+
+    await wait_until(lambda: len(failures) >= 1)
+    await handle.signal(AgentSession.stop)
+    assert (await handle.result()).status == "stopped"
+    described = await handle.describe()
+    assert (described.close_time - described.start_time).total_seconds() < limit_s / 2
+
+
+async def test_a_stop_ends_a_session_that_is_waiting_to_write_to_a_log_that_is_down(env, tmp_path, log):
+    worker, start, failures = await _session_with_the_log_down(env, tmp_path, log, active_limit_s=3000)
     async with worker:
-        handle = await start
-        await handle.signal(AgentSession.stop)  # the write of the first message is being retried; stop must not wait for the log
-        assert (await handle.result()).status == "stopped"
+        await _stop_once_the_log_has_failed(await start, failures, 3000)
+
+
+async def test_a_stop_ends_a_session_whose_model_call_cannot_read_its_context_from_a_log_that_is_down(env, tmp_path, log):
+    await log.append(Entry("acme", "s1", 0, Kind.INPUT, 1, InputPayload(messages=[{"content": "hi"}])))  # (so the first write is not what waits)
+    worker, start, failures = await _session_with_the_log_down(env, tmp_path, log, down="read", active_limit_s=3000)
+    async with worker:
+        await _stop_once_the_log_has_failed(await start, failures, 3000)
 
 
 async def test_the_active_run_limit_ends_a_session_that_is_waiting_for_a_log_that_is_down(env, tmp_path, log):
-    worker, start = await _session_with_the_log_down(env, tmp_path, log, wait_expiry_s=10, active_limit_s=30)
+    worker, start, _ = await _session_with_the_log_down(env, tmp_path, log, active_limit_s=30)
     async with worker:
         handle = await start
         assert (await handle.result()).status == "timed_out"
@@ -318,6 +340,23 @@ async def test_a_fallback_for_a_call_the_tool_service_never_saw_is_recorded_as_g
     assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "error"
 
 
+async def test_losing_the_append_to_the_tool_activity_returns_what_it_wrote_not_a_failure(acts, log):
+    from agent_executor.models import LogEvent
+
+    real_get, calls = log.get, []
+
+    async def get_then_lose_the_race(tenant, session, step, kind):
+        found = await real_get(tenant, session, step, kind)
+        if not calls:  # the first read finds nothing; before the append, the tool activity (attempt 5) writes the result
+            calls.append(1)
+            await log.append(Entry("acme", "s1", 0, Kind.TOOL_RESULT, 5, ToolResultPayload(status="ok", value={"r": 1}, tool="lookup")))
+        return found
+
+    log.get = get_then_lose_the_race
+    guess = LogEvent("s1", "acme", 0, Kind.TOOL_RESULT, {"tool": "lookup", "status": "error", "value": {"error": "not run"}})
+    assert (await on_attempt(1).run(acts.record_event, guess))["status"] == "ok"
+
+
 async def test_a_payload_the_log_would_not_take_fails_for_good(acts):
     from agent_executor.models import LogEvent
 
@@ -430,3 +469,89 @@ async def test_what_crosses_a_continue_as_new_carries_no_conversation():
     from shared.contract import SessionState
 
     assert "history" not in {f.name for f in dataclasses.fields(SessionState)}
+
+
+# ---- the context budget, through the activity ----
+
+def use_context(acts, config):
+    """Gives the activities another context configuration (the builder holds its own copy)."""
+    from agent_executor.context.builder import ContextBuilder
+
+    acts._context = config
+    acts._view = ContextBuilder(config, acts.log)
+
+
+def small_window(acts, window):
+    from agent_executor.context.config import ContextConfig, ModelLimits
+
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=window, reserve_tokens=0, safety_margin=0)))
+
+
+async def fill(log, steps, size=200):
+    await log.append(put("acme", "s1", 0, Kind.INPUT, InputPayload(messages=[{"content": "the task"}])))
+    for n in range(steps):
+        await log.append(put("acme", "s1", n, Kind.MODEL_REPLY, ModelReplyPayload(action=tool("lookup", q="x" * size))))
+        await log.append(put("acme", "s1", n, Kind.TOOL_RESULT, ToolResultPayload(tool="lookup", status="ok", value={"out": "y" * size})))
+
+
+async def test_a_long_conversation_is_fitted_for_the_model_and_the_log_keeps_all_of_it(acts, log):
+    await fill(log, 30)
+    small_window(acts, 1500)
+    await on_attempt(1).run(acts.call_model, model_request(30))
+    seen = seen_by_the_model(acts, 30)
+    assert seen[0] == {"role": "user", "content": "the task"} and "not shown here" in seen[1]["content"]
+    assert len(seen) < 30 * 2
+    assert len(await log.read("acme", "s1")) == 1 + 30 * 2 + 1  # nothing was removed from the log (and the new reply is in it)
+
+
+async def test_a_retry_gets_the_stored_reply_and_the_same_log_gives_the_same_view(acts, log):
+    await fill(log, 30)
+    small_window(acts, 1500)
+    first = await on_attempt(1).run(acts.call_model, model_request(30))
+    assert await on_attempt(2).run(acts.call_model, model_request(30)) == first  # the stored reply: the model is not called again
+    assert len(acts._model.seen) == 1
+    from agent_executor.context.tokens import ApproxTokenCounter
+    from agent_executor.context.window import fit
+    from agent_executor.session_log.context import build_context
+    entries = await log.read("acme", "s1", 30 * 4 + 3)
+    view = lambda: fit(build_context(entries, 30), acts._context.default.budget(), ApproxTokenCounter()).messages  # noqa: E731
+    assert view() == view() == acts._model.seen[0].history  # the same log gives the same view, so a re-run could not differ
+
+
+async def test_a_task_that_cannot_fit_fails_the_step_for_good(acts, log):
+    await log.append(put("acme", "s1", 0, Kind.INPUT, InputPayload(messages=[{"content": "x" * 5000}])))
+    small_window(acts, 100)
+    with pytest.raises(ApplicationError) as e:
+        await on_attempt(1).run(acts.call_model, model_request(0))
+    assert e.value.type == "ContextTooLarge" and e.value.non_retryable
+
+
+async def test_the_model_name_picks_the_budget(acts, log):
+    from agent_executor.context.config import ContextConfig, ModelLimits
+
+    await fill(log, 30)
+    use_context(acts, ContextConfig(default=ModelLimits(window_tokens=1_000_000, reserve_tokens=0, safety_margin=0),
+                                    models={"small": ModelLimits(window_tokens=1500, reserve_tokens=0, safety_margin=0)}))
+    await on_attempt(1).run(acts.call_model, ModelRequest("s1", 30, [], [tool("lookup")], False, "acme", "small"))
+    assert "not shown here" in str(seen_by_the_model(acts, 30))
+    await on_attempt(1).run(acts.call_model, ModelRequest("s1", 31, [], [tool("lookup")], False, "acme", "big"))
+    assert "not shown here" not in str(seen_by_the_model(acts, 31))
+
+
+async def test_a_session_much_longer_than_the_window_runs_to_the_end_and_the_model_never_sees_more_than_its_budget(env, tmp_path, log):
+    from agent_executor.context.tokens import ApproxTokenCounter
+
+    session_id = f"s-{uuid.uuid4().hex[:8]}"
+    model = ScriptedModel(record=True)
+    acts = Activities(ToolService(str(tmp_path / "t.db")), FakeSandboxController(str(tmp_path / "s.db")), model=model, session_log=log)
+    small_window(acts, 2000)
+    script = [tool("lookup", k="x" * 100)] * 40 + [{"do": "finish"}]
+    async with Worker(env.client, task_queue=TASK_QUEUE + session_id, workflows=[AgentSession], activities=acts.all):
+        handle = await env.client.start_workflow(
+            AgentSession.run, SessionInput(session_id, "acme", agent(script, step_cap=100), "hi"), id=session_id, task_queue=TASK_QUEUE + session_id)
+        result = await outcome(handle)
+    assert result.status == "finished" and result.steps == 40
+    counter = ApproxTokenCounter()
+    assert max(sum(counter.count(m) for m in r.history) for r in model.seen) <= 2000
+    assert any("not shown here" in str(r.history) for r in model.seen)  # and it was long enough to need it
+    assert len(result.history) > 80  # the whole conversation is still in the log

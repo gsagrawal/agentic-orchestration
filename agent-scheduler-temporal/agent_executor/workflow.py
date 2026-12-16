@@ -165,12 +165,16 @@ class AgentSession:
                     if written is None:  # a stop or the deadline came while the log was down: the checks above end the session
                         continue
                     del self._inbox[:len(batch)]
-                action = await workflow.execute_activity_method(
+                # The model activity reads its context from the session log, so with the log down it is retried without limit:
+                # a stop or the active-run limit gives the wait up (the checks at the top of the loop then end the session).
+                action = await self._until_stop_or_deadline(workflow.execute_activity_method(
                     Activities.call_model,
-                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant),
+                    ModelRequest(inp.session_id, step, [], agent.script, agent.loop, inp.tenant, agent.model),
                     start_to_close_timeout=MODEL_TIMEOUT,
                     retry_policy=RETRY,
-                )
+                ))
+                if action is None:
+                    continue
                 self._counters.model_calls += 1
                 if action["do"] == "finish":
                     break
@@ -283,20 +287,29 @@ class AgentSession:
         not be shown what happened (the log is where its context comes from), but only until a stop is requested or the active-run
         limit is reached: then the write is given up (None) so that the session can end and clean up its sandbox. Otherwise returns
         what is stored for that place, which is not always what was asked for: the first write wins."""
-        write = asyncio.ensure_future(workflow.execute_activity_method(
+        return await self._until_stop_or_deadline(workflow.execute_activity_method(
             Activities.record_event, LogEvent(inp.session_id, inp.tenant, step, kind, payload.model_dump(mode="json")),
             start_to_close_timeout=SHORT_TIMEOUT, retry_policy=RETRY,
         ))
+
+    async def _until_stop_or_deadline(self, call):
+        """Awaits an activity that is retried without limit, but only until a stop is requested or the active-run limit is reached:
+        then it is cancelled and None is returned, so the session can end and clean up its sandbox even while what the activity
+        waits for (the session log) is down. Otherwise returns the activity's result (or raises its failure)."""
+        task = asyncio.ensure_future(call)
         remaining_s = max(0.0, (self._deadline - workflow.now()).total_seconds())
         try:
-            await workflow.wait_condition(lambda: write.done() or self._stop_requested, timeout=timedelta(seconds=remaining_s))
+            await workflow.wait_condition(lambda: task.done() or self._stop_requested, timeout=timedelta(seconds=remaining_s))
         except asyncio.TimeoutError:
             pass
-        if write.done():
-            return write.result()
-        write.cancel()
+        except BaseException:  # the workflow itself is being cancelled: the activity is ours, so it is cancelled with it
+            task.cancel()
+            raise
+        if task.done():
+            return task.result()
+        task.cancel()
         try:
-            await write
+            await task
         except (asyncio.CancelledError, ActivityError):
             pass
         return None

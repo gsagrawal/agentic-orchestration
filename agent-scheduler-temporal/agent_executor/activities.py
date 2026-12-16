@@ -12,19 +12,21 @@ from datetime import datetime, timezone
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from agent_executor.context.builder import ContextBuilder, ViewRequest
+from agent_executor.context.config import ContextConfig
+from agent_executor.context.window import ContextTooLarge
 from agent_executor.models import HEARTBEAT_INTERVAL_S, LOG_UNAVAILABLE, AuditCall, HumanRequest, LogEvent, ModelRequest, SessionEnd, ToolCall
+from agent_executor.session_log.memory import InMemorySessionLog
+from agent_executor.session_log.models import (
+    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
+    check_id,
+)
+from agent_executor.session_log.store import SessionLog
 from audit.models import LOG_POINT_AUTHORIZE, make_event
 from audit.publisher import AuditPublisher, AuditRejected, AuditUnavailable
 from fakes.notifier import FakeNotifier
 from fakes.sandbox import FakeSandboxController
 from fakes.scripted_model import ScriptedModel
-from agent_executor.session_log.context import build_context
-from agent_executor.session_log.memory import InMemorySessionLog
-from agent_executor.session_log.models import (
-    PAYLOAD_MODELS, Entry, Kind, ModelReplyPayload, SessionClosed, StaleAttempt as LogStaleAttempt, ToolRequestPayload, ToolResultPayload,
-    check_id, seq_for,
-)
-from agent_executor.session_log.store import SessionLog
 from tool_service.service import StaleAttempt, ToolService, UnknownTool
 
 
@@ -48,6 +50,7 @@ class Activities:
         model: ScriptedModel | None = None,
         session_log: SessionLog | None = None,
         audit: AuditPublisher | None = None,
+        context: ContextConfig | None = None,
     ):
         self._tools = tool_service
         self._sandbox = sandbox
@@ -56,6 +59,8 @@ class Activities:
         # The conversation lives in the log and the model's context is read from it, so there is always one. Without a real
         # one (a test, a laptop) it is in memory: fine for one process, lost on a restart.
         self.log = session_log or InMemorySessionLog()
+        self._context = context or ContextConfig.load()  # how much of a model's window a conversation may use
+        self._view = ContextBuilder(self._context, self.log)
         self._audit = audit  # None: the executor runs without an audit trail
         # Publishing is blocking I/O that can stall (a locked file, a slow disk) and a thread cannot be interrupted, so it gets a small pool
         # of its own: stalled publishes can then never take the threads that tool calls, the sandbox and the session log share.
@@ -69,8 +74,11 @@ class Activities:
         stored = await self.log.get(req.tenant, req.session_id, req.step, Kind.MODEL_REPLY)
         if stored is None:
             # The context is read from the log: everything before this step, and the messages that arrived just before it.
-            entries = await self.log.read(req.tenant, req.session_id, seq_for(req.step, Kind.INPUT))
-            action = self._model.call(dataclasses.replace(req, history=build_context(entries, req.step)))
+            try:
+                view = await self._view.view(ViewRequest(req.tenant, req.session_id, req.step, req.model))
+            except ContextTooLarge as e:  # no retry can make the task and the newest step smaller
+                raise ApplicationError(str(e), type="ContextTooLarge", non_retryable=True)
+            action = self._model.call(dataclasses.replace(req, history=view))
             stored = await self._append(Entry(
                 req.tenant, req.session_id, req.step, Kind.MODEL_REPLY, activity.info().attempt, ModelReplyPayload(action=action)))
         return stored.payload.action
@@ -95,7 +103,15 @@ class Activities:
             held = await asyncio.to_thread(self._tools.settle, f"{ev.session_id}:{ev.step}")
             if held is not None:
                 payload = ToolResultPayload(status=held.status, value=held.value, tool=payload.tool)
-        stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
+        try:
+            stored = await self._append(Entry(ev.tenant, ev.session_id, ev.step, kind, activity.info().attempt, payload))
+        except ApplicationError as e:
+            # Lost the race to an attempt of the activity that ran the tool, which wrote this place between the read above and the
+            # append: what it wrote is the answer, not a failure.
+            existing = await self.log.get(ev.tenant, ev.session_id, ev.step, kind) if e.type == "StaleAttempt" else None
+            if existing is None:
+                raise
+            stored = existing
         return stored.payload.model_dump(mode="json")
 
     @activity.defn
