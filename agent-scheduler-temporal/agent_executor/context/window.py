@@ -73,8 +73,9 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
     if _total(messages, counter) <= budget:
         return Fitted(messages)
     # Pinned: the task, on its own, and the summary that stands in for the steps after it (it is the only record of them).
-    pinned = 1 if messages and messages[0]["role"] == "user" else 0
-    if pinned and len(messages) > 1 and messages[1].get("summary"):
+    # (A summary can also lead, when there is no task: the input of the model that writes a summary.)
+    pinned = 1 if messages and (messages[0]["role"] == "user" or messages[0].get("summary")) else 0
+    if pinned and messages[0]["role"] == "user" and len(messages) > 1 and messages[1].get("summary"):
         pinned = 2
     first = messages[:pinned]
     rest = _units(messages[pinned:])

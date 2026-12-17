@@ -77,9 +77,18 @@ class ContextBuilder:
         messages, from_step = material(entries, req.step, cutoff)
         writer = cfg.model or req.model
         # What goes to the summarising model has to fit its own window too; the oldest part is dropped if not.
-        messages = fit(messages, self._config.limits_for(writer).budget(), counter_for(writer)).messages
+        try:
+            messages = fit(messages, self._config.limits_for(writer).budget(), counter_for(writer)).messages
+        except ContextTooLarge:  # the summarising model's window cannot hold even one step: no summary now, the agent's own fit still applies
+            log.warning("summary for %s not made: its input does not fit the window of %s", req.session_id, writer)
+            return None
         request = SummaryRequest(req.session_id, writer, messages, INSTRUCTION.format(tokens=cfg.max_summary_tokens), cfg.max_summary_tokens)
         text = await asyncio.to_thread(self._summarise, request)  # a model call: blocking I/O, kept off the event loop
-        return await self._log.append(Entry(
-            req.tenant, req.session_id, cutoff, Kind.SUMMARY, attempt,
-            SummaryPayload(through_step=cutoff, from_step=from_step, text=text, model=writer)))
+        entry = Entry(req.tenant, req.session_id, cutoff, Kind.SUMMARY, attempt,
+                      SummaryPayload(through_step=cutoff, from_step=from_step, text=text, model=writer))
+        try:  # a summary that makes the context not fit would turn a call that fits without it into a failure: do not keep it
+            fit(view_of(build_context([*entries, entry], req.step)), budget, counter)
+        except ContextTooLarge:
+            log.warning("summary for %s through step %s not kept: with it the context does not fit %s tokens", req.session_id, cutoff, budget)
+            return None
+        return await self._log.append(entry)

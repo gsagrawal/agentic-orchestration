@@ -125,3 +125,43 @@ def test_the_settings_refuse_a_summary_that_would_not_make_room(tmp_path):
     with pytest.raises(ValueError):
         ContextConfig.load(p)
     assert ContextConfig.load().summaries.enabled  # the shipped file turns them on
+
+
+# ---- the builder: a summary must never turn a call that fits into one that fails ----
+
+async def _view(config, steps, size, summarise=lambda req: "short summary"):
+    from agent_executor.context.builder import ContextBuilder, ViewRequest
+    from agent_executor.session_log.memory import InMemorySessionLog
+
+    log = InMemorySessionLog()
+    for e in session(steps, size):
+        await log.append(e)
+    view = await ContextBuilder(config, log, summarise).view(ViewRequest("acme", "s1", steps, "agent", False), attempt=1)
+    return view, log
+
+
+async def test_a_summary_writer_with_too_small_a_window_does_not_fail_the_agent_call():
+    from agent_executor.context.config import ModelLimits
+
+    agent = ModelLimits(window_tokens=20_000, reserve_tokens=0, safety_margin=0)
+    writer = ModelLimits(window_tokens=100, reserve_tokens=0, safety_margin=0)  # cannot hold even one step
+    config = ContextConfig(default=agent, models={"writer": writer}, summaries=Summaries(model="writer"))
+    view, log = await _view(config, steps=30, size=2_000)
+    assert view[0]["content"] == "the task"
+    assert await log.get("acme", "s1", -1, Kind.SUMMARY) is None  # nothing stored
+
+
+async def test_a_summary_that_would_make_the_context_not_fit_is_not_kept():
+    from agent_executor.context.config import ModelLimits
+
+    config = ContextConfig(default=ModelLimits(window_tokens=900, reserve_tokens=0, safety_margin=0), summaries=Summaries())
+    view, log = await _view(config, steps=12, size=60, summarise=lambda req: "z" * 20_000)  # a summary larger than the window
+    assert sum(C.count(m) for m in view) <= 900
+    assert [e for e in await log.read("acme", "s1", 0) if e.kind == Kind.SUMMARY] == []
+
+
+def test_a_summary_that_leads_the_summary_writers_input_is_pinned_like_the_task():
+    msgs = [{"role": "system", "content": "earlier", "summary": True}] + [m for n in range(8) for m in (
+        {"role": "assistant", "step": n, "action": {"do": "tool"}}, {"role": "tool", "step": n, "tool": "t", "status": "ok", "value": {"o": "y" * 100}})]
+    fitted = fit(msgs, sum(C.count(m) for m in msgs) // 2, C)
+    assert fitted.messages[0].get("summary") is True and fitted.omitted > 0
