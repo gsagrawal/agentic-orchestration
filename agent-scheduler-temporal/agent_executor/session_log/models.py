@@ -16,6 +16,7 @@ class Kind(str, Enum):
     TOOL_RESULT = "tool_result"  # written after the tool returns; also what the workflow writes for a call that was denied or never made
     HUMAN_REPLY = "human_reply"  # the answer (or the rejection) of a human the agent asked; takes the place of a tool result
     INPUT = "input"  # the messages that reach the agent before this step's model call (the first one, or later ones the user sent)
+    SUMMARY = "summary"  # a summary of the conversation up to a step, written once, when the context outgrew its budget
 
 
 # A step has a model reply and then either a tool call (request, result) or a question to a human (reply), so a human
@@ -28,7 +29,12 @@ REPLAYED_AS_IS = frozenset({Kind.MODEL_REPLY, Kind.INPUT, Kind.HUMAN_REPLY})
 
 
 def seq_for(step: int, kind: Kind) -> int:
-    """The entry's position in the session: deterministic, so a retry writes the same key."""
+    """The entry's position in the session: deterministic, so a retry writes the same key.
+
+    A summary is not part of a step: it stands for all the steps up to `step`. It takes a negative number, -(step + 1), so it
+    cannot collide with any step's entries and needs no renumbering of what is stored. One summary per last step covered."""
+    if kind is Kind.SUMMARY:
+        return -(step + 1)
     return step * SEQ_SLOTS_PER_STEP + _KIND_ORDER[kind]
 
 
@@ -72,7 +78,17 @@ class HumanReplyPayload(_Payload):
     rejected: bool = False
 
 
-Payload = ModelReplyPayload | ToolRequestPayload | ToolResultPayload | InputPayload | HumanReplyPayload
+class SummaryPayload(_Payload):
+    """The conversation from `from_step` to `through_step`, in the model's own words, together with everything before it that an
+    earlier summary already covered: each summary stands in for all the steps up to its own, and the newest one is used."""
+
+    through_step: int  # the last step this summary covers (the entry's step as well)
+    from_step: int  # the first step that was summarised afresh (the ones before it were already in the previous summary)
+    text: str
+    model: str  # the model that wrote it
+
+
+Payload = ModelReplyPayload | ToolRequestPayload | ToolResultPayload | InputPayload | HumanReplyPayload | SummaryPayload
 
 PAYLOAD_MODELS: dict[Kind, type[_Payload]] = {
     Kind.MODEL_REPLY: ModelReplyPayload,
@@ -80,6 +96,7 @@ PAYLOAD_MODELS: dict[Kind, type[_Payload]] = {
     Kind.TOOL_RESULT: ToolResultPayload,
     Kind.HUMAN_REPLY: HumanReplyPayload,
     Kind.INPUT: InputPayload,
+    Kind.SUMMARY: SummaryPayload,
 }
 
 

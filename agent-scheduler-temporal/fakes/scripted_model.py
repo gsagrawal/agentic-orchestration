@@ -20,6 +20,17 @@ class ScriptedModel:
     def __init__(self, record: bool = False):
         self._record = record
         self.seen: list = []  # the requests it was shown (any object with step, history, script and loop)
+        self.summaries: list = []  # the summary requests it was shown
+
+    def summarize(self, req) -> str:
+        """FAKED summary: says what was there, deterministically, so a test can see that the summary was made from the right
+        messages. A real model reads `req.messages` and follows `req.instruction`."""
+        if self._record:
+            self.summaries.append(req)
+        steps = sorted({m["step"] for m in req.messages if "step" in m and not m.get("summary")})
+        earlier = [m["content"] for m in req.messages if m.get("summary")]
+        span = f"steps {steps[0]}-{steps[-1]}" if steps else "no steps"
+        return (earlier[0].split(": ", 1)[-1] + " | " if earlier else "") + f"[{span}, {len(req.messages)} messages]"
 
     def call(self, req) -> dict:
         """`req` is whatever the caller passes: an object with `step`, `history`, `script` and `loop`. It is not

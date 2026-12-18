@@ -18,3 +18,13 @@ stub_over_tokens = 1500
 keep_full_steps = 2
 preview_chars = 300
 fetch_chars = 8000
+
+# Phase 3: when the context reaches trigger_fraction of the budget, everything older than the newest keep_recent_fraction of the
+# budget is summarised once, by `model` (empty: the agent's own model), and the summary is stored in the session log. From then on the
+# model is shown the task, the summary and what came after it. The log keeps every original message.
+[summaries]
+enabled = true
+trigger_fraction = 0.8
+keep_recent_fraction = 0.4
+model = ""
+max_summary_tokens = 1000

@@ -41,7 +41,7 @@ LOGS: list = []
 def conversation(session_id: str, for_step: int | None = None) -> list[dict]:
     """The messages the model was shown for this session (for one step's call, or the whole session), rebuilt from the session log."""
     entries = [e for log in LOGS for e in log.read_any_tenant(session_id)]
-    return build_context(sorted(entries, key=lambda e: e.seq), for_step)
+    return build_context(sorted(entries, key=lambda e: e.seq), for_step, use_summary=for_step is not None)  # the whole session: every message
 
 
 async def outcome(handle) -> Outcome:

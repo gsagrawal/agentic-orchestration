@@ -143,7 +143,7 @@ exiting (it exits non-zero when events expired before they were stored): the lag
 - The quota is counted from visibility, so several manager processes could let a few extra sessions in.
 - `POST /sessions` has no idempotency key, so a blind retry could start a second session.
 - `GET /sessions` has no paging (newest 1000 only).
-- The model is shown what fits its context budget (`agent_executor/context/`): the oldest whole steps are dropped, with a marker, and the log keeps everything. An agent with the `read_result` tool is shown large old results as stubs it can read back in parts. The token count is an estimate, and the windows are config, not read from a provider.
+- The model is shown what fits its context budget (`agent_executor/context/`): the oldest whole steps are dropped, with a marker, and the log keeps everything. An agent with the `read_result` tool is shown large old results as stubs it can read back in parts. When the context nears the budget the early conversation is summarised once and the summary is stored in the log (written by a FAKED model here). The token count is an estimate, and the windows are config, not read from a provider.
 - No real sandbox, model, auth, metrics, tracing or audit store, and nothing cleans up old sessions.
 
 ## Where I stopped and time spent

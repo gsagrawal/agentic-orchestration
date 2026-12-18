@@ -1,6 +1,6 @@
 # Large context: how the model's context is kept within its window
 
-Status: agreed order (drop, stub, summarise), one pull request each. Built so far: phases 1 and 2 (budget, stubs); the rest is the plan, marked "not built yet". The code is `agent_executor/context/`; the settings are `agent_executor/context/context.toml`. Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Open work is tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
+Status: built, in three pull requests, in the order we agreed (drop, stub, summarise). The code is `agent_executor/context/`; the settings are `agent_executor/context/context.toml`. Follows [PR #29](https://github.com/gsagrawal/agentic-orchestration/pull/29) (the model's context is read from the session log). Open work is tracked as SLOG-3 in [poc-vs-production.md](poc-vs-production.md).
 
 ## 1. The problem
 
@@ -22,7 +22,7 @@ Most of the size is usually tool output (file contents, command output), not the
 ## 3. Flow of one model call
 
 1. Read the conversation from the log: every entry before this step, and the messages that arrived just before it.
-2. (Phase 3, not built yet.) If the conversation has reached 80% of the budget, make a summary of the early steps (or find the one a first attempt stored) and use it in their place.
+2. If summaries are on and the conversation has reached 80% of the budget, make a summary of the early steps (or find the one a first attempt stored) and use it in their place.
 3. For an agent that holds `read_result`, replace each large, old tool result with a stub.
 4. Fit what is left to the budget: drop the oldest whole steps, with a visible marker. If one result alone is too large, show a stub (or a notice, for an agent without `read_result`).
 5. If the task and the newest step still do not fit, the step fails for good (`ContextTooLarge`). No retry can make them smaller.
@@ -30,12 +30,13 @@ Most of the size is usually tool output (file contents, command output), not the
 
 | Step of the code | Where |
 |---|---|
-| Reads the log and runs the steps | `context/builder.py` (`ContextBuilder`, called from `Activities.call_model`) |
+| Reads the log and runs steps 2 to 5 | `context/builder.py` (`ContextBuilder`, called from `Activities.call_model`) |
 | Messages from log entries | `session_log/context.py` (`build_context`; `Message` is the message type) |
 | Budget and settings | `context/config.py`, `context/context.toml` |
 | Token counting | `context/tokens.py` |
 | Dropping, notices | `context/window.py` (`fit`) |
 | Stubs and `read_result` | `context/stub.py` |
+| When to summarise, and from what | `context/summary.py` |
 
 ## 4. The three phases
 
@@ -56,9 +57,9 @@ Most of the size is usually tool output (file contents, command output), not the
 - Cost: the model must notice it needs the result and spend a step asking for it. Tools that can return something huge should also paginate; that is a per-tool improvement.
 - Similar ideas elsewhere: Anthropic's context editing, OpenHands observation masking, Manus "restorable compression".
 
-### Phase 3: summaries (not built yet)
+### Phase 3: summaries
 
-- Planned: a summary is a log entry of its own (kind `summary`), written once and used from then on.
+- A summary is a log entry of its own (kind `summary`, migration 0004), written once and used from then on.
 - When what the model would be shown reaches `trigger_fraction` (80%) of the budget, every step older than the newest `keep_recent_fraction` (40%) is summarised in one go, so the next summary is many steps away. A summary stands in for all the steps up to its own (it is made from the previous summary plus the steps since), so the context holds at most one. The task and the newest finished step are never summarised.
 - **Retry-safe.** The last step a summary covers is worked out from the log alone, and the summary is stored under a position derived from it (`-(step+1)`), so a retried step finds it and does not pay for a second summary. If the summarising model fails, nothing is stored and the step is retried like any failed model call.
 - **Which model writes it** is a setting (`[summaries] model`; empty means the agent's own). The summariser's own input is fitted to that model's window.
@@ -84,7 +85,7 @@ Most of the size is usually tool output (file contents, command output), not the
 
 ## 6. Still open
 
-1. **Nothing here has been measured on a real model.** The token count is an estimate, and the numbers in `context.toml` are assumptions. Real sessions should set the thresholds, and show whether a summary keeps what the work needs.
+1. **Nothing here has been measured on a real model.** The token count is an estimate, the summaries come from a FAKED model (the model gateway has no `summarize` yet), and the numbers in `context.toml` are assumptions. Real sessions should set the thresholds, and show whether a summary keeps what the work needs.
 2. Which models come first: it tells us how rough the estimate may be, and where a provider's own count is worth adding.
 3. Stub by size and age is global; a per-tool limit is not built.
 4. A summary is not audited (the audit trail records tool calls); decide whether it must be.

@@ -72,8 +72,13 @@ def fit(messages: list[Message], budget: int, counter: TokenCounter, shrink: Cal
     from); without it the replacement is a notice with no way back."""
     if _total(messages, counter) <= budget:
         return Fitted(messages)
-    first = messages[:1] if messages and messages[0]["role"] == "user" else []  # the task: always kept, and on its own
-    rest = _units(messages[len(first):])
+    # Pinned: the task, on its own, and the summary that stands in for the steps after it (it is the only record of them).
+    # (A summary can also lead, when there is no task: the input of the model that writes a summary.)
+    pinned = 1 if messages and (messages[0]["role"] == "user" or messages[0].get("summary")) else 0
+    if pinned and messages[0]["role"] == "user" and len(messages) > 1 and messages[1].get("summary"):
+        pinned = 2
+    first = messages[:pinned]
+    rest = _units(messages[pinned:])
     marker_cost = counter.count({"role": "system", "content": OMITTED.format(n=len(messages))})
     room = budget - _total(first, counter) - marker_cost
 

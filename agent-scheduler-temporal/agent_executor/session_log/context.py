@@ -29,13 +29,31 @@ SANDBOX_RECREATED = "The sandbox was recreated. Files created in earlier steps a
 _ORDER = {Kind.INPUT: 0, Kind.MODEL_REPLY: 1, Kind.TOOL_REQUEST: 2, Kind.TOOL_RESULT: 3, Kind.HUMAN_REPLY: 3}
 
 
-def build_context(entries: list[Entry], for_step: int | None = None) -> list[dict]:
+SUMMARY_PREFIX = "Summary of the conversation so far (steps up to {through}; written earlier, so exact details may be missing): "
+
+
+def latest_summary(entries: list[Entry], for_step: int | None = None) -> Entry | None:
+    """The newest summary that is usable for the model call of `for_step`: one that covers steps before it."""
+    found = [e for e in entries if e.kind is Kind.SUMMARY and (for_step is None or e.step < for_step)]
+    return max(found, key=lambda e: e.step) if found else None
+
+
+def build_context(entries: list[Entry], for_step: int | None = None, use_summary: bool = True) -> list[Message]:
     """The messages for the model call of `for_step`: everything before it, plus the messages that arrived just before it.
     Its own reply (written already when the call is a retry), request and result are left out. None: the whole session
-    (for tests and debugging)."""
-    messages: list[dict] = []
-    for e in sorted(entries, key=lambda e: (e.step, _ORDER[e.kind])):
+    (for tests and debugging).
+
+    With a summary, the steps it covers are replaced by it, except the first message of the session (the task), which is
+    always shown as it was written. `use_summary=False` gives the conversation in full, which is what a summary is made from."""
+    summary = latest_summary(entries, for_step) if use_summary else None
+    messages: list[Message] = []
+    for e in sorted((e for e in entries if e.kind is not Kind.SUMMARY), key=lambda e: (e.step, _ORDER[e.kind])):
         if for_step is not None and (e.step > for_step or (e.step == for_step and e.kind is not Kind.INPUT)):
+            continue
+        if summary is not None and e.step <= summary.payload.through_step:
+            if e.step == 0 and e.kind is Kind.INPUT:  # the task stays word for word; later messages of that step are in the summary
+                messages.append({"role": "user", **e.payload.messages[0]})
+                messages.append(summary_message(summary))
             continue
         p = e.payload
         if e.kind is Kind.INPUT:
@@ -51,3 +69,9 @@ def build_context(entries: list[Entry], for_step: int | None = None) -> list[dic
         elif e.kind is Kind.HUMAN_REPLY:
             messages.append({"role": "human", "step": e.step, **({"rejected": True} if p.rejected else {}), "content": p.content})
     return messages
+
+
+def summary_message(summary: Entry) -> Message:
+    """The summary as the model sees it. `summary: True` lets the budget logic keep it (it is the only record of those steps)."""
+    p = summary.payload
+    return {"role": "system", "step": p.through_step, "summary": True, "content": SUMMARY_PREFIX.format(through=p.through_step) + p.text}

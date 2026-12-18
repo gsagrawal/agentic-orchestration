@@ -34,11 +34,30 @@ class Stubbing(BaseModel):
     fetch_chars: int = Field(default=8_000, ge=1)  # most characters one read_result call returns (it can be asked for the next part)
 
 
+class Summaries(BaseModel):
+    """When the early conversation is summarised, and by which model. The summary is a model call, so it is made rarely: when the
+    context reaches `trigger_fraction` of the budget, everything older than the newest `keep_recent_fraction` of the budget is
+    summarised in one go, which brings the context well below the trigger and leaves room to grow for many steps."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = True
+    trigger_fraction: float = Field(default=0.8, gt=0, le=1)
+    keep_recent_fraction: float = Field(default=0.4, gt=0, lt=1)
+    model: str = ""  # the model that writes summaries (often a cheaper one); empty: the agent's own model
+    max_summary_tokens: int = Field(default=1_000, ge=1)  # asked of the summarising model
+
+    def model_post_init(self, _) -> None:
+        if self.keep_recent_fraction >= self.trigger_fraction:
+            raise ValueError("keep_recent_fraction must be less than trigger_fraction, or a summary would not make room")
+
+
 class ContextConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     default: ModelLimits = ModelLimits()
     stubbing: Stubbing = Stubbing()
+    summaries: Summaries = Summaries()
     models: dict[str, ModelLimits] = Field(default_factory=dict)
 
     def limits_for(self, model: str) -> ModelLimits:
@@ -50,7 +69,8 @@ class ContextConfig(BaseModel):
         default = ModelLimits(**data.get("default", {}))
         # A model's table only has to name what differs from the default.
         models = {name: ModelLimits(**{**default.model_dump(), **table}) for name, table in data.get("models", {}).items()}
-        config = cls(default=default, models=models, stubbing=Stubbing(**data.get("stubbing", {})))
+        config = cls(default=default, models=models, stubbing=Stubbing(**data.get("stubbing", {})),
+                     summaries=Summaries(**data.get("summaries", {})))
         for limits in (config.default, *config.models.values()):
             limits.budget()  # refuses a window the reserve swallows
         return config
