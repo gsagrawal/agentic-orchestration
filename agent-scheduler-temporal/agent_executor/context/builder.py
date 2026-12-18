@@ -15,6 +15,7 @@ from agent_executor.context.stub import make_stub, stub_old_results
 from agent_executor.context.summary import INSTRUCTION, SummaryRequest, choose_cutoff, material
 from agent_executor.context.tokens import TokenCounter, counter_for
 from agent_executor.context.window import ContextTooLarge, fit
+from shared.scrub import scrub_text
 from agent_executor.session_log.context import Message, build_context
 from agent_executor.session_log.models import Entry, Kind, SummaryPayload, seq_for
 from agent_executor.session_log.store import SessionLog
@@ -83,7 +84,9 @@ class ContextBuilder:
             log.warning("summary for %s not made: its input does not fit the window of %s", req.session_id, writer)
             return None
         request = SummaryRequest(req.session_id, writer, messages, INSTRUCTION.format(tokens=cfg.max_summary_tokens), cfg.max_summary_tokens)
-        text = await asyncio.to_thread(self._summarise, request)  # a model call: blocking I/O, kept off the event loop
+        # A model call: blocking I/O, kept off the event loop. Scrubbed here, as the log does when it stores it, so that what is
+        # checked against the budget below is the text that would be stored.
+        text = scrub_text(await asyncio.to_thread(self._summarise, request))
         entry = Entry(req.tenant, req.session_id, cutoff, Kind.SUMMARY, attempt,
                       SummaryPayload(through_step=cutoff, from_step=from_step, text=text, model=writer))
         try:  # a summary that makes the context not fit would turn a call that fits without it into a failure: do not keep it

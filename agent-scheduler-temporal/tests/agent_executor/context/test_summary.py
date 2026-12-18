@@ -148,7 +148,7 @@ async def test_a_summary_writer_with_too_small_a_window_does_not_fail_the_agent_
     config = ContextConfig(default=agent, models={"writer": writer}, summaries=Summaries(model="writer"))
     view, log = await _view(config, steps=30, size=2_000)
     assert view[0]["content"] == "the task"
-    assert await log.get("acme", "s1", -1, Kind.SUMMARY) is None  # nothing stored
+    assert [e for e in await log.read("acme", "s1", 0) if e.kind == Kind.SUMMARY] == []  # nothing stored
 
 
 async def test_a_summary_that_would_make_the_context_not_fit_is_not_kept():
@@ -165,3 +165,12 @@ def test_a_summary_that_leads_the_summary_writers_input_is_pinned_like_the_task(
         {"role": "assistant", "step": n, "action": {"do": "tool"}}, {"role": "tool", "step": n, "tool": "t", "status": "ok", "value": {"o": "y" * 100}})]
     fitted = fit(msgs, sum(C.count(m) for m in msgs) // 2, C)
     assert fitted.messages[0].get("summary") is True and fitted.omitted > 0
+
+
+async def test_the_summary_is_checked_as_the_log_will_store_it_scrubbing_can_make_it_larger():
+    from agent_executor.context.config import ModelLimits
+
+    config = ContextConfig(default=ModelLimits(window_tokens=900, reserve_tokens=0, safety_margin=0), summaries=Summaries())
+    view, log = await _view(config, steps=12, size=60, summarise=lambda req: " ".join(["password=x"] * 180))  # grows when scrubbed
+    assert sum(C.count(m) for m in view) <= 900
+    assert [e for e in await log.read("acme", "s1", 0) if e.kind == Kind.SUMMARY] == []
